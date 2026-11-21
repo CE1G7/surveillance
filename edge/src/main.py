@@ -3,9 +3,9 @@ from inference import Recognize
 from worker import Worker
 from streaming import RTMPServer
 def main():
-    frame_buffer = FrameBuffer(24,30)
-    rtmp_server = RTMPServer(frame_buffer)
     recognizer = Recognize()
+    frame_buffer = FrameBuffer(24,30,recognizer)
+    rtmp_server = RTMPServer(frame_buffer)
     worker = Worker(recognizer=recognizer,framebuffer=frame_buffer)
     rtmp_server.start()
     worker.start()
