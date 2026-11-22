@@ -1,15 +1,17 @@
 from inference import Recognize
 from framebuffer import FrameBuffer
 from framebuffer import Frame, Obj
+from EventManager import EventManager
 import threading
 import queue
 import requests
 import time
 import cv2
 class Worker:
-    def __init__(self,recognizer: Recognize, framebuffer: FrameBuffer):
+    def __init__(self,recognizer: Recognize, framebuffer: FrameBuffer, eventmanager: EventManager):
         self.recognizer = recognizer
         self.framebuffer = framebuffer
+        self.eventmanager = eventmanager
         self.thread = threading.Thread(target=self._run)
         self._stop = threading.Event()
         self.detections = []
@@ -50,6 +52,6 @@ class Worker:
 
 
     def flush(self):
-        threading.Thread(target=self.framebuffer.get_clip, args=(self.detections,),daemon=True).start()
+        threading.Thread(target=self.eventmanager.event_detection, args=(self.detections,),daemon=True).start()
         self.detections = []
         self.steps_since_valid_detection = 0

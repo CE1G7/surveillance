@@ -2,7 +2,8 @@ import numpy as np
 import cv2
 from collections import deque
 from itertools import islice
-import uuid
+import io
+import av
 import threading
 from inference import Recognize
 from data import Frame, Obj
@@ -47,9 +48,9 @@ class FrameBuffer:
         #If frame are missing, frab them from deque and run the model on each frame
         if(missing > 0):
             detections_post_missing = self.get_missing(detections)
-        self.decode(detections_post_missing)
-        print("finished running get_clip")
-        return True
+        clip = self.decode(detections_post_missing)
+        print(f"finished running get_clip ({len(clip)} bytes)")
+        return clip, detections_post_missing
 
 
     #Get missing frames from buffer and run model on these to fill the gaps
@@ -88,15 +89,24 @@ class FrameBuffer:
 
         return combined
 
-    def decode(self,frames: list[Frame]):
+    #Encode frames into an in-memory H.264 mp4 and return its bytes
+    def decode(self,frames: list[Frame]) -> bytes:
         h, w = frames[0].image.shape[:2]
-        clip_name = uuid.uuid4()
-        out = cv2.VideoWriter(f"out-{clip_name}.mp4", cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w, h))
-        frames_painted = self.paint_objs(frames)
-        for f in frames_painted:
-            out.write(f.image)
-        out.release()
-        return True
+        buf = io.BytesIO()
+        with av.open(buf, mode="w", format="mp4") as container:
+            stream = container.add_stream("h264", rate=self.fps)
+            stream.width = w - (w % 2)  #yuv420p requires even dimensions
+            stream.height = h - (h % 2)
+            stream.pix_fmt = "yuv420p"
+            for f in self.paint_objs(frames):
+                img = f.image[:stream.height, :stream.width]
+                vf = av.VideoFrame.from_ndarray(img, format="bgr24")
+                for packet in stream.encode(vf):
+                    container.mux(packet)
+            #Flush remaining packets from the encoder
+            for packet in stream.encode():
+                container.mux(packet)
+        return buf.getvalue()
 
     def paint_objs(self,frames: list[Frame]):
         painted_frames = []
