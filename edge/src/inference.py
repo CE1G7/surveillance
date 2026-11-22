@@ -7,7 +7,7 @@ class Recognize:
         self.model = YOLO("models/yolo26m.pt") #model fetched from huggingface
 
     def recognize(self,frame: np.ndarray):
-        results = self.model.predict(source=frame,device="cpu", save=True)
+        results = self.model.predict(source=frame,device=0,save=True,half=False)
         return results
 
     def run_async(self, frames: list[Frame]):

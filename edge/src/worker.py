@@ -2,7 +2,9 @@ from inference import Recognize
 from framebuffer import FrameBuffer
 from framebuffer import Frame, Obj
 import threading
+import queue
 import requests
+import time
 import cv2
 class Worker:
     def __init__(self,recognizer: Recognize, framebuffer: FrameBuffer):
@@ -21,20 +23,17 @@ class Worker:
         self.thread.join()
 
     def _run(self):
-        prev_frame = -1
+        stale_count = 0
         while not self._stop.is_set():
-            frame = self.framebuffer.get_frame()
-            if frame is None:
-                print("No frame in buffer. Sleeping for 3...")
-                self._stop.wait(3)
-                continue
-            if(self.steps_since_valid_detection>10 and len(self.detections)>0 or prev_frame == frame.id and len(self.detections)>0):
+            if(self.steps_since_valid_detection>20 and len(self.detections)>1 or stale_count>10 and len(self.detections)>1):
                 self.flush()
-            if frame.id == prev_frame:
-                print("Stale frame. Sleeping for 10...")
-                self._stop.wait(10)
+            try:
+                frame = self.framebuffer.get_frame(timeout=1)
+            except queue.Empty:
+                stale_count+=1
+                print("stale frame...")
+                print(len(self.detections))
                 continue
-            prev_frame = frame.id
             results = self.recognizer.recognize(frame.image)
             if(results):
                 for r in results:

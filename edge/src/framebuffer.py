@@ -6,11 +6,12 @@ import uuid
 import threading
 from inference import Recognize
 from data import Frame, Obj
-
+from concurrent.futures import Future
+import queue
 
 class FrameBuffer:
     def __init__(self,fps,queue_len_s,recognizer):
-        self.current_frame = None
+        self.current_frame = queue.Queue(maxsize=1)
         self.buffer = deque(maxlen=fps*queue_len_s)
         self.ite = -1
         self.fps = fps
@@ -22,18 +23,23 @@ class FrameBuffer:
         with self.lock:
             self.fps = int(fps)
             self.ite +=1
-            self.current_frame = Frame(self.ite,frame_in)
+            try:
+                self.current_frame.get_nowait()
+            except queue.Empty:
+                pass
+            self.current_frame.put(Frame(self.ite,frame_in))
             self.buffer.appendleft(cv2.imencode(".jpg",frame_in)[1])
 
     #Get the newest frame from the video source
-    def get_frame(self):
-        return self.current_frame
+    def get_frame(self,timeout):
+        return self.current_frame.get(timeout=timeout)
 
     #Generate clip from frames 
     def get_clip(self,detections: list[Frame]):
+        print("running get_clip...")
         clip_start = detections[0]
         clip_end = detections[len(detections)-1]
-        total_frames_received = clip_end.id - clip_start.id
+        total_frames_received = clip_end.id - clip_start.id + 1
         total_frames_processed = len(detections)
         missing = total_frames_received - total_frames_processed
         print(f"Missed {missing} frames..")
@@ -42,7 +48,7 @@ class FrameBuffer:
         if(missing > 0):
             detections_post_missing = self.get_missing(detections)
         self.decode(detections_post_missing)
-
+        print("finished running get_clip")
         return True
 
 
