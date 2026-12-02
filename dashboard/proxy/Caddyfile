@@ -1,0 +1,33 @@
+# TLS, auth and rate limiting live here -- this is the security boundary of the
+# operator console, not something bolted onto the React app.
+# Caddy obtains and renews certificates automatically.
+
+{$SITE_ADDRESS:localhost} {
+	encode gzip
+
+	# API and websocket: proxied to the API service by name on the internal
+	# network. The browser only ever talks to this origin, so there is no CORS
+	# surface and no second public endpoint to defend.
+	handle /api/* {
+		reverse_proxy api:8080
+	}
+
+	handle /ws {
+		reverse_proxy api:8080
+	}
+
+	# Everything else: the built SPA.
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000;"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}

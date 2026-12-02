@@ -1,0 +1,32 @@
+# Production overlay for the cloud host.
+# The frontend stops being a running service: it becomes static assets baked
+# into the proxy image. Only the proxy is exposed; everything else talks over
+# the internal network.
+
+services:
+  api:
+    build: ../api-server          # the real one, once #23 lands
+    environment:
+      - NODE_ENV=production
+
+  frontend:
+    build:
+      context: ./frontend
+      target: prod
+    # No ports: Caddy in this image only supplies /srv to the proxy below.
+
+  proxy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - api
+      - frontend
+    restart: unless-stopped
+
+volumes:
+  caddy_data:

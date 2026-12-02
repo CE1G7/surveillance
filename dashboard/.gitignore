@@ -1,0 +1,10 @@
+﻿# Node
+node_modules/
+dist/
+
+# The repo root .gitignore is a Python template. Two of its rules would
+# silently drop files this project needs:
+#   lib/   -> excludes frontend/src/lib (the WebSocket client)
+#   *.mp4  -> excludes the demo footage the dashboard plays
+!frontend/src/lib/
+!frontend/public/media/*.mp4

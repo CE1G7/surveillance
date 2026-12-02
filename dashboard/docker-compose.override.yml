@@ -1,0 +1,19 @@
+# Dev only. Compose loads this automatically on `docker compose up`.
+# Ports are published straight to the host and the proxy is out of the way, so
+# Vite's HMR websocket is not fighting a reverse proxy while you work.
+
+services:
+  api:
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./mock-server/server.js:/app/server.js:ro
+      - ./mock-server/data:/app/data:ro
+
+  frontend:
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend/src:/app/src:ro
+      - ./frontend/index.html:/app/index.html:ro
+      - ./frontend/public:/app/public:ro

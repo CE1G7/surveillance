@@ -1,0 +1,31 @@
+# Base stack for the CLOUD host: proxy + API + frontend assets.
+# One file per machine, not one file per component -- everything here shares a
+# network and a lifecycle, and the proxy routes to the others by service name.
+#
+#   dev   : docker compose up                     (override is auto-loaded)
+#   prod  : docker compose -f docker-compose.yml -f docker-compose.prod.yml up
+#
+# The Jetson gets its own docker-compose.edge.yml: different machine, different
+# architecture, different runtime.
+
+services:
+  api:
+    build: ./mock-server          # prod override swaps this for the real API
+    environment:
+      - PORT=8080
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      target: dev
+    environment:
+      - VITE_WS_URL=ws://localhost:8080/ws
+      - VITE_API_URL=http://localhost:8080
+    expose:
+      - "5173"
+    depends_on:
+      - api
+    restart: unless-stopped
