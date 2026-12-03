@@ -13,4 +13,4 @@ COPY . .
 
 EXPOSE 1935
 
-CMD[ "python", "./main.py" ]
+CMD [ "python", "./main.py" ]
