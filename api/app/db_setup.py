@@ -116,6 +116,8 @@ def seed() -> None:
                     "zone_id": FENCE_ZONE["id"],
                     "config_version": config_version,
                     "starred": i == 0,
+                    "snapshot_path": "snapshots/sample_snapshot.jpg",
+                    "clip_path": "clips/sample_clip.mp4"
                 }
             )
         s.commit()
