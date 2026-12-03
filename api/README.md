@@ -10,7 +10,9 @@
 
 1. Install the requirements: ```pip install -r requirements.txt```
 
-1. Start the api with ```fastapi run main.py```
+1. Seed demo data with ```python -m app.db_setup```
+
+1. Start the api with ```fastapi run app/main.py```
 
 # Endpoints:
 ## Auth
@@ -243,7 +245,7 @@
 | `name` | `string` |  |
 | `kind` | `CameraKind` | Default: `"fixed"` |
 | `area_id` | `integer` |  |
-| `rtsp_url` | `string` |  |
+| `rtsp_url` | `string / null` |  |
 | `enabled` | `boolean` | Default: `true` |
 | `zones` | `array[Zone]` | Default: `[]` |
 
@@ -330,7 +332,7 @@
 | `kind` | `CameraKind` |  |
 | `area_id` | `integer` |  |
 | `enabled` | `boolean` |  |
-| `rtsp_url` | `string` |  |
+| `rtsp_url` | `string / null` |  |
 | `stream_path` | `string` |  |
 | `zones` | `array[Zone]` |  |
 

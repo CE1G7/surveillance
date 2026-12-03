@@ -3,7 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from src.schemas import (
+from app.schemas import (
     AreaOut,
     BBox,
     CameraKind,

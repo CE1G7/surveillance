@@ -1,22 +1,20 @@
 """Pydantic request/response schemas."""
 from datetime import datetime
-from enum import Enum
 from typing import Generic, TypeVar
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+
+from app.enums import CameraKind, Role  # single source of truth, shared with the ORM models
 
 T = TypeVar("T")
 
 
-class Role(str, Enum):
-    operator = "operator"
-    admin = "admin"
+class ORMOut(BaseModel):
+    """Base for response schemas that are built straight from ORM objects (including their
+    @property fields such as area_ids and camera_ids)."""
 
-
-class CameraKind(str, Enum):
-    fixed = "fixed"
-    drone = "drone"
+    model_config = ConfigDict(from_attributes=True)
 
 
 class Page(BaseModel, Generic[T]):
@@ -44,7 +42,7 @@ class TokenPair(BaseModel):
 
 
 # ---------------------------------------------------------------- users
-class UserOut(BaseModel):
+class UserOut(ORMOut):
     id: int
     email: str
     name: str
@@ -80,7 +78,7 @@ class AreaIn(BaseModel):
     description: str | None = None
 
 
-class AreaOut(BaseModel):
+class AreaOut(ORMOut):
     id: int
     name: str
     description: str | None
@@ -100,7 +98,7 @@ class AreaStatus(BaseModel):
     cameras: list[AreaCameraStatus]
 
 
-class AuditLogOut(BaseModel):
+class AuditLogOut(ORMOut):
     id: int
     timestamp: datetime
     user_id: int | None
@@ -122,12 +120,18 @@ class CameraIn(BaseModel):
     name: str
     kind: CameraKind = CameraKind.fixed
     area_id: int
-    rtsp_url: str
+    rtsp_url: str | None = None  # required for fixed cameras; the drone pushes its stream instead
     enabled: bool = True
     zones: list[Zone] = []
 
+    @model_validator(mode="after")
+    def _fixed_camera_needs_url(self):
+        if self.kind == CameraKind.fixed and not self.rtsp_url:
+            raise ValueError("rtsp_url is required for fixed cameras")
+        return self
 
-class CameraOut(BaseModel):
+
+class CameraOut(ORMOut):
     id: int
     name: str
     kind: CameraKind
@@ -217,7 +221,7 @@ class EdgeCameraConfig(BaseModel):
     kind: CameraKind
     area_id: int
     enabled: bool
-    rtsp_url: str
+    rtsp_url: str | None  # None for the drone, which pushes to stream_path
     stream_path: str
     zones: list[Zone]
 
