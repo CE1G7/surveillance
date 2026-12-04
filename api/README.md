@@ -1,6 +1,10 @@
 # API application
 ## To run:
 
+1. Make a copy of ".env.example" and rename it to ".env"
+
+1. Start the database with ```docker compose up -d```
+
 1. Make a Python virtual environment with ```python -m venv venv```
 
 1. Enter the venv:
