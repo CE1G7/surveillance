@@ -15,7 +15,6 @@ class AreaRepository(Repository[Area]):
         return list(self.session.scalars(select(Area).order_by(Area.id)))
 
     def list_for_user(self, user: User) -> list[Area]:
-        """Admins see every area; everyone else only the areas they are assigned to."""
         if user.role == Role.admin:
             return self.list_all()
         stmt = (
@@ -27,8 +26,6 @@ class AreaRepository(Repository[Area]):
         return list(self.session.scalars(stmt))
 
     def accessible_ids(self, user: User) -> list[int] | None:
-        """Area ids the user may see, or None meaning "all areas" (admin). Pass the result as `area_ids`
-        to the event and audit-log queries, which treat None as "no area filter"."""
         if user.role == Role.admin:
             return None
         return [a.id for a in self.list_for_user(user)]

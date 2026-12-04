@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
-from app.api_utils import conflict_on_integrity, page_of
+from app.util import conflict_on_integrity, page_of
 from app.deps import (
     AdminUser,
     AreasDep,
@@ -24,7 +24,6 @@ NAME_TAKEN = "An area with that name already exists"
 
 
 def _get_visible_area(area_id: int, user, areas: AreasDep) -> Area:
-    """The area, or 404 if it doesn't exist or the user isn't assigned to it."""
     ensure_area_access(user, area_id)
     area = areas.get(area_id)
     if area is None:
@@ -79,7 +78,7 @@ def delete_area(area_id: int, admin: AdminUser, session: SessionDep, areas: Area
     # Events keep their area for as long as they exist, so an area with recorded events can't be deleted.
     with conflict_on_integrity(session, "Area still has recorded events and cannot be deleted"):
         areas.delete(area)
-        audit.record("area_deleted", user_id=admin.id, detail=f"area {area_id}")  # area_id would be dangling
+        audit.record("area_deleted", user_id=admin.id, detail=f"area {area_id}")
         session.commit()
     return None
 

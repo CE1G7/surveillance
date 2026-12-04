@@ -1,19 +1,15 @@
-"""Pydantic request/response schemas."""
 from datetime import datetime
 from typing import Generic, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
-from app.enums import CameraKind, Role  # single source of truth, shared with the ORM models
+from app.enums import CameraKind, Role
 
 T = TypeVar("T")
 
 
 class ORMOut(BaseModel):
-    """Base for response schemas that are built straight from ORM objects (including their
-    @property fields such as area_ids and camera_ids)."""
-
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -24,7 +20,6 @@ class Page(BaseModel, Generic[T]):
     limit: int
 
 
-# ---------------------------------------------------------------- auth
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
@@ -41,7 +36,6 @@ class TokenPair(BaseModel):
     expires_in: int
 
 
-# ---------------------------------------------------------------- users
 class UserOut(ORMOut):
     id: int
     email: str
@@ -72,7 +66,6 @@ class PasswordChange(BaseModel):
     new_password: str = Field(min_length=8)
 
 
-# ---------------------------------------------------------------- areas
 class AreaIn(BaseModel):
     name: str
     description: str | None = None
@@ -107,10 +100,8 @@ class AuditLogOut(ORMOut):
     detail: str | None
 
 
-# ---------------------------------------------------------------- cameras
 class Zone(BaseModel):
-    """Restricted-area polygon, coordinates normalised to 0..1."""
-
+    # Restricted-area polygon, coordinates normalised to 0..1.
     id: str | None = None
     name: str
     polygon: list[tuple[float, float]]
@@ -143,7 +134,6 @@ class CameraOut(ORMOut):
     created_at: datetime
 
 
-# ---------------------------------------------------------------- events
 class BBox(BaseModel):
     x: float
     y: float
@@ -168,7 +158,6 @@ class EventOut(BaseModel):
     clip_url: str | None
 
 
-# ---------------------------------------------------------------- media
 class StreamEndpoint(BaseModel):
     whep_url: str
     hls_url: str
@@ -185,7 +174,6 @@ class StreamAccess(BaseModel):
     remote: StreamEndpoint  # via the cloud media server (public network)
 
 
-# ---------------------------------------------------------------- edge
 class EdgeEventCreate(BaseModel):
     camera_id: int
     detected_at: datetime

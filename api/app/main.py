@@ -9,7 +9,7 @@ from app.routers import areas, auth, cameras, edge, events, media, users
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    get_settings()  # fail at startup, not on the first request, if a required secret is missing
+    get_settings()  # fail at startup, if a required secret is missing
     init_engine(database_url())
     yield
     dispose_engine()

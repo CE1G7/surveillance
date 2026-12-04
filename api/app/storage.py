@@ -1,5 +1,3 @@
-"""Where snapshots and clips live. Local disk for now; the database only stores the keys
-(Event.snapshot_path / Event.clip_path), so moving to S3 or similar later means replacing this class."""
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -22,7 +20,7 @@ class LocalStorage:
 
     def path(self, key: str) -> Path:
         full = (self.root / key).resolve()
-        if self.root not in full.parents:  # keys are built from UUIDs, this is a safety net
+        if self.root not in full.parents:
             raise ValueError("invalid storage key")
         return full
 
@@ -39,8 +37,6 @@ class LocalStorage:
         return key
 
     async def save_clip(self, event_id: UUID, chunks: AsyncIterator[bytes], max_bytes: int) -> tuple[str, int]:
-        """Stream an uploaded clip to disk without holding it in memory. Written to a temp file and moved into
-        place when complete, so a failed or oversized upload never leaves a partial clip. Returns (key, size)."""
         key = f"clips/{event_id}.mp4"
         target = self.path(key)
         target.parent.mkdir(parents=True, exist_ok=True)

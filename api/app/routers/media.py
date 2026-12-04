@@ -39,8 +39,7 @@ def _endpoint(base_url: str, path: str, token: str, expires_at, ready: bool) -> 
 def get_stream(
     stream_id: int, user: CurrentUser, session: SessionDep, cameras: CamerasDep, edge: EdgeDep, audit: AuditDep
 ):
-    """Where and how to watch a camera (stream_id is the camera id), with a short-lived token."""
-    camera = cameras.get(stream_id)
+    camera = cameras.get(stream_id) # stream_id = camera id
     if camera is None:
         raise HTTPException(404, "Camera not found")
     ensure_area_access(user, camera.area_id)
@@ -60,8 +59,6 @@ def get_stream(
 
 
 def _authorize_media(kind: str, event_id: UUID, token: str | None, users: UsersDep, events: EventsDep) -> tuple[Event, int]:
-    """Check the signed URL, then that the user still exists and may still see the event's area.
-    Returns (event, user id)."""
     if not token:
         raise HTTPException(401, "Missing token")
     try:
@@ -76,7 +73,6 @@ def _authorize_media(kind: str, event_id: UUID, token: str | None, users: UsersD
     return event, user_id
 
 
-# FileResponse supports HTTP Range requests, so the clip can be seeked in a <video> tag.
 @router.get("/clips/{clip_id}", response_class=FileResponse)
 def get_clip(
     clip_id: UUID, request: Request, session: SessionDep, users: UsersDep, events: EventsDep, audit: AuditDep,

@@ -20,14 +20,13 @@ from app.schemas import (
 from app.storage import ClipTooLarge
 from app.util import utcnow
 
-# Every endpoint here is for the edge device and needs its X-Edge-Key header.
 router = APIRouter(prefix="/edge", tags=["edge"], dependencies=[Depends(require_edge)])
 
 
 @router.get("/config", response_model=EdgeConfig)
 def get_config(request: Request, response: Response, session: SessionDep, edge: EdgeDep, cameras: CamerasDep):
     config = edge.get_config()
-    session.commit()  # the row is created on first use
+    session.commit()
     etag = f'"{config.version}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
@@ -78,7 +77,7 @@ def create_event(
             {
                 "id": event_id,
                 "camera_id": camera.id,
-                "area_id": camera.area_id,  # copied now, so the event stays in this area even if the camera moves
+                "area_id": camera.area_id,
                 "detected_at": body.detected_at,
                 "confidence": body.confidence,
                 "bbox": body.bbox.model_dump() if body.bbox else None,
@@ -105,8 +104,6 @@ def create_event(
     openapi_extra={"requestBody": {"required": True, "content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}}},
 )
 async def upload_clip(event_id: UUID, request: Request, session: SessionDep, events: EventsDep, storage: StorageDep):
-    """Raw video bytes in the body (Content-Type: video/mp4). Streamed to disk, never held in memory.
-    Uploading again replaces the clip."""
     max_bytes = get_settings().max_clip_bytes
     if not request.headers.get("content-type", "").startswith("video/mp4"):
         raise HTTPException(415, "Content-Type must be video/mp4")

@@ -14,6 +14,34 @@
 
 1. Start the api with ```fastapi run app/main.py```
 
+## Security
+
+### Authentication
+- **Passwords** are hashed with Argon2id and never stored or logged in plain text. Login errors are generic, and an unknown email takes the same time as a wrong password, so accounts can't be enumerated.
+- **Access tokens** are short-lived JWTs (15 minutes, HS256, algorithm pinned). Token types (access, refresh, media, stream) can't be used in place of each other.
+- **Refresh tokens** have a server-side record and are single use: every refresh issues a new pair. Reusing an old token ends all of that user's sessions. Logout and password changes revoke them.
+- **Edge device** requests need a shared secret in the `X-Edge-Key` header (compared in constant time).
+
+### Authorization
+- Enforced on the server for every request. The user is loaded from the database each time, so a deleted user, a changed role or changed area assignments take effect at once.
+- Two roles: **operator** (view alerts, streams and clips) and **admin** (also manage users, areas, cameras and read audit logs).
+- Users only see data from the **areas they are assigned to**. Resources outside them return 404, so their existence isn't revealed.
+- Admins can't delete themselves or remove their own admin role.
+
+### Data protection
+- Camera URLs (which can contain credentials) are **encrypted at rest** (Fernet) and returned only to admins and the edge device.
+- Clips and snapshots are served only through **signed, short-lived URLs** (15 minutes), each valid for one file. Access is re-checked on every request.
+- Stream access uses short-lived tokens (5 minutes) signed with a separate secret.
+- Secrets come from environment variables or `.env`. The app refuses to start if a required one is missing.
+
+### Auditing
+- Logins and failed logins, refresh-token reuse, password changes, user/area/camera changes, stream access and clip views are written to the audit log (admin-only).
+
+### Input handling
+- All requests are validated by Pydantic schemas. Database access uses SQLAlchemy with parameterised queries.
+- Uploads are size-limited and type-checked, streamed to a temporary file and moved into place when complete. Storage keys are built from UUIDs, never from user input.
+- Edge events are idempotent (client-generated UUID), so retries after an outage never create duplicates.
+
 # Endpoints:
 ## Auth
 

@@ -1,4 +1,3 @@
-"""Building API response objects from ORM objects, where it takes more than copying attributes."""
 from datetime import datetime, timezone
 
 from app.config import get_settings
@@ -8,18 +7,15 @@ from app.security import create_media_token
 
 
 def aware(dt: datetime) -> datetime:
-    """Treat a naive datetime (some drivers/test databases drop the time zone) as UTC."""
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def camera_out(camera: Camera, *, include_rtsp: bool) -> CameraOut:
-    """rtsp_url can contain camera credentials, so only admins get it."""
     out = CameraOut.model_validate(camera)
     return out if include_rtsp else out.model_copy(update={"rtsp_url": None})
 
 
 def media_url(kind: str, resource_id, user_id: int) -> str:
-    """Signed, short-lived URL for a clip or snapshot, usable directly in a <video>/<img> tag."""
     token = create_media_token(kind, str(resource_id), user_id)
     return f"{get_settings().api_prefix}/media/{kind}s/{resource_id}?token={token}"
 
@@ -44,8 +40,6 @@ def event_out(event: Event, user_id: int) -> EventOut:
 
 
 def edge_state(heartbeat: EdgeHeartbeat | None, now: datetime) -> tuple[bool, dict[int, bool]]:
-    """(is the edge device online, {camera_id: streaming}) from the latest heartbeat.
-    Offline = no heartbeat yet, or none for EDGE_OFFLINE_AFTER_SECONDS."""
     if heartbeat is None:
         return False, {}
     age = (now - aware(heartbeat.received_at)).total_seconds()
@@ -61,7 +55,6 @@ def area_status(area: Area, cameras: list[Camera], heartbeat: EdgeHeartbeat | No
         edge_online=online,
         last_heartbeat=heartbeat.received_at if heartbeat else None,
         cameras=[
-            # None = unknown because the edge device is offline; a camera it doesn't report counts as not streaming
             AreaCameraStatus(camera_id=c.id, name=c.name, streaming=streaming.get(c.id, False) if online else None)
             for c in cameras
         ],

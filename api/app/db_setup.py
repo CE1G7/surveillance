@@ -29,7 +29,6 @@ def _fernet_key() -> str:
     return Fernet.generate_key().decode()
 
 
-# Secrets the app needs. This script makes up any that are missing, for local development.
 APP_SECRETS = {
     "JWT_SECRET": lambda: secrets.token_urlsafe(48),
     "EDGE_API_KEY": lambda: secrets.token_urlsafe(32),
@@ -39,9 +38,6 @@ APP_SECRETS = {
 
 
 def ensure_secrets(engine) -> None:
-    """Generate any missing secret and save it to .env (created if needed), so a new checkout works with one command.
-    A secret that is already set is never touched. Development only: for a real deployment, set the secrets yourself
-    and keep a backup of RTSP_ENCRYPTION_KEY."""
     missing = [name for name in APP_SECRETS if not os.environ.get(name)]
     if not missing:
         return
@@ -54,16 +50,15 @@ def ensure_secrets(engine) -> None:
                 "Restore the key in .env, or run with --reset to delete the data and start over."
             )
     env_file = Path(find_dotenv() or Path.cwd() / ".env")
-    env_file.touch(mode=0o600, exist_ok=True)  # a new .env is readable by you only
+    env_file.touch(mode=0o600, exist_ok=True)
     for name in missing:
         value = APP_SECRETS[name]()
         set_key(str(env_file), name, value)
-        os.environ[name] = value  # this run uses it right away
+        os.environ[name] = value
     print(f"Generated {', '.join(missing)} and saved them to {env_file}")
 
 
 def create_tables(engine, *, reset: bool) -> None:
-    """Create every table, enum type and sequence that doesn't exist yet. With reset, drop them all first."""
     if reset:
         Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
@@ -95,17 +90,17 @@ def seed() -> None:
             if name not in existing:
                 camera = cameras.add(Camera(name=name, kind=kind, area_id=area.id, rtsp_url=rtsp_url, zones=zones,
                                             stream_path=f"pending-{uuid.uuid4().hex}"))
-                camera.stream_path = f"camera-{camera.id}"  # same naming as the API
+                camera.stream_path = f"camera-{camera.id}"
                 existing[name] = camera
                 added_camera = True
         if added_camera:
-            edge.bump_config_version()  # the edge device must re-fetch its configuration
+            edge.bump_config_version()
 
         fence = existing["Fence camera"]
         config_version = edge.get_config().version
         now = utcnow()
         for i, (hours_ago, confidence) in enumerate([(2, 0.93), (26, 0.81), (50, 0.67)]):
-            events.add_if_new(  # same id every run, so repeated runs don't add duplicates
+            events.add_if_new(
                 {
                     "id": uuid.uuid5(EVENT_NAMESPACE, f"demo-event-{i}"),
                     "camera_id": fence.id,

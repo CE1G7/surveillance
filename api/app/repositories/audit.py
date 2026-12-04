@@ -23,7 +23,6 @@ class AuditLogRepository(Repository[AuditLog]):
         user_id: int | None = None,
         action: str | None = None,
     ):
-        """Newest first. area_ids=None means no area filter (admin)."""
         stmt = select(AuditLog)
         if area_ids is not None:
             stmt = stmt.where(AuditLog.area_id.in_(area_ids))

@@ -44,7 +44,6 @@ def login(body: LoginRequest, session: SessionDep, users: UsersDep, tokens: Toke
 
 @router.post("/refresh", response_model=TokenPair)
 def refresh(body: RefreshRequest, session: SessionDep, users: UsersDep, tokens: TokensDep, audit: AuditDep):
-    """Refresh tokens are single use: each call revokes the token and returns a new pair."""
     try:
         user_id, jti = decode_refresh_token(body.refresh_token)
     except TokenError:
@@ -70,7 +69,7 @@ def refresh(body: RefreshRequest, session: SessionDep, users: UsersDep, tokens: 
 
 @router.post("/logout", status_code=204)
 def logout(body: RefreshRequest, session: SessionDep, tokens: TokensDep):
-    """Revoke the refresh token. Always 204, so it can't be used to probe tokens."""
+    # Always 204, so it can't be used to probe tokens.
     try:
         _, jti = decode_refresh_token(body.refresh_token)
     except TokenError:

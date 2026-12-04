@@ -7,7 +7,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from app.api_utils import page_of, scope_area_ids
+from app.util import page_of, scope_area_ids
 from app.db import SessionLocal
 from app.deps import AreasDep, CurrentUser, EventsDep, LimitQ, PageQ, PrincipalDep, SessionDep, ensure_area_access
 from app.models import Event
@@ -42,7 +42,6 @@ def list_events(
     page: PageQ = 1,
     limit: LimitQ = 50,
 ):
-    """Newest first, only from areas the user may see."""
     items, total = events.list_page(
         page, limit,
         area_ids=scope_area_ids(areas.accessible_ids(user), area_id),
@@ -52,7 +51,7 @@ def list_events(
 
 
 def _poll(after: int, area_ids: list[int] | None, user_id: int) -> list[tuple[int, str]]:
-    """Events changed after `after`, as (seq, JSON). Uses a short session of its own."""
+    # Events changed after `after`, as (seq, JSON). Uses a short session of its own.
     with SessionLocal() as session:
         rows = EventRepository(session).list_since(after, area_ids=area_ids, limit=100)
         return [(e.seq, event_out(e, user_id).model_dump_json()) for e in rows]
@@ -63,7 +62,6 @@ def _latest_seq() -> int:
         return EventRepository(session).latest_seq()
 
 
-# Declared before /{event_id} so "stream" is not parsed as an id.
 @router.get("/stream", response_class=StreamingResponse)
 async def stream_events(request: Request, principal: PrincipalDep, last_event_id: Annotated[int | None, Header()] = None):
     """Server-Sent Events: new events, and changes to existing ones (starred, clip uploaded), as they happen.

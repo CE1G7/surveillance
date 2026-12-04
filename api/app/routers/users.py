@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
-from app.api_utils import conflict_on_integrity
+from app.util import conflict_on_integrity
 from app.deps import AdminUser, AuditDep, CurrentUser, SessionDep, TokensDep, UsersDep
 from app.enums import Role
 from app.models import User

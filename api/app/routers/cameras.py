@@ -2,7 +2,7 @@ import uuid
 
 from fastapi import APIRouter, HTTPException
 
-from app.api_utils import conflict_on_integrity, scope_area_ids
+from app.util import conflict_on_integrity, scope_area_ids
 from app.deps import AdminUser, AreasDep, AuditDep, CamerasDep, CurrentUser, EdgeDep, SessionDep, ensure_area_access
 from app.enums import Role
 from app.models import Camera
@@ -13,7 +13,6 @@ router = APIRouter(prefix="/cameras", tags=["cameras"])
 
 
 def _zones_json(zones: list[Zone]) -> list[dict]:
-    """Zones as stored in the database. A zone without an id gets a short random one."""
     out = []
     for zone in zones:
         data = zone.model_dump(mode="json")
@@ -89,7 +88,6 @@ def delete_camera(camera_id: int, admin: AdminUser, session: SessionDep, cameras
     if camera is None:
         raise HTTPException(404, "Camera not found")
     area_id = camera.area_id
-    # Recorded events belong to the camera, so one with history can't be deleted (disable it instead).
     with conflict_on_integrity(session, "Camera has recorded events and cannot be deleted; disable it instead"):
         cameras.delete(camera)
         edge.bump_config_version()
