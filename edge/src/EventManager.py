@@ -1,6 +1,9 @@
 from data import Frame
 from framebuffer import FrameBuffer
 from eventemitter import EventEmitter
+import logging
+
+log = logging.getLogger(__name__)
 
 
 class EventManager:
@@ -8,9 +11,14 @@ class EventManager:
         self.framebuffer = framebuffer
         self.eventemitter = eventemitter
 
-    #Build the clip in memory and send it with the event metadata
     def event_detection(self, detections: list[Frame]):
-        #frames includes the gap-filled frames, so it matches the clip 1:1
+        try:
+            self.send_event(detections)
+        except Exception:
+            ids = f"{detections[0].id}-{detections[-1].id}" if detections else "empty"
+            log.exception("event for frames %s failed and was not sent", ids)
+
+    def send_event(self, detections: list[Frame]):
         clip, frames = self.framebuffer.get_clip(detections=detections)
         data = {
             "type": "person",

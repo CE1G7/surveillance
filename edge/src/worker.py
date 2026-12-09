@@ -7,6 +7,11 @@ import queue
 import requests
 import time
 import cv2
+
+MAX_FRAMES_WITHOUT_PERSON = 20
+MAX_STALE_TIMEOUTS = 10
+
+
 class Worker:
     def __init__(self,recognizer: Recognize, framebuffer: FrameBuffer, eventmanager: EventManager):
         self.recognizer = recognizer
@@ -16,6 +21,7 @@ class Worker:
         self._stop = threading.Event()
         self.detections = []
         self.steps_since_valid_detection = 0
+        self.stale_count = 0
 
     def start(self):
         self.thread.start()
@@ -23,35 +29,47 @@ class Worker:
     def stop(self):
         self._stop.set()
         self.thread.join()
+        if self.detections:
+            detections, self.detections = self.detections, []
+            self.eventmanager.event_detection(detections)
+
+    def _should_flush(self) -> bool:
+        if not self.detections:
+            return False
+        return (self.steps_since_valid_detection > MAX_FRAMES_WITHOUT_PERSON
+                or self.stale_count > MAX_STALE_TIMEOUTS)
 
     def _run(self):
-        stale_count = 0
         while not self._stop.is_set():
-            if(self.steps_since_valid_detection>20 and len(self.detections)>1 or stale_count>10 and len(self.detections)>1):
+            if self._should_flush():
                 self.flush()
             try:
                 frame = self.framebuffer.get_frame(timeout=1)
             except queue.Empty:
-                stale_count+=1
+                self.stale_count += 1
                 print("stale frame...")
                 print(len(self.detections))
                 continue
-            results = self.recognizer.recognize(frame.image)
-            if(results):
-                for r in results:
-                    objs = []
-                    for box in r.boxes:
-                        bcls = int(box.cls[0])
-                        if(bcls == 0):
-                            x1,y1,x2,y2 = box.xyxy[0].tolist()
-                            objs.append(Obj(x1,y1,x2,y2,bcls))
-                    if(len(objs)==0):
-                        self.steps_since_valid_detection +=1
-                        continue
-                    self.detections.append(Frame(frame.id,frame.image,objs))
+            self.stale_count = 0
+            self.process(frame)
+
+    def process(self, frame: Frame):
+        objs = []
+        for r in self.recognizer.recognize(frame.image) or []:
+            for box in r.boxes:
+                bcls = int(box.cls[0])
+                if bcls == 0:
+                    x1, y1, x2, y2 = box.xyxy[0].tolist()
+                    objs.append(Obj(x1, y1, x2, y2, bcls))
+        if objs:
+            self.steps_since_valid_detection = 0
+            self.detections.append(Frame(frame.id, frame.image, objs))
+        else:
+            self.steps_since_valid_detection += 1
 
 
     def flush(self):
         threading.Thread(target=self.eventmanager.event_detection, args=(self.detections,),daemon=True).start()
         self.detections = []
         self.steps_since_valid_detection = 0
+        self.stale_count = 0

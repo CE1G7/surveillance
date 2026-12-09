@@ -9,6 +9,9 @@ from inference import Recognize
 from data import Frame, Obj
 from concurrent.futures import Future
 import queue
+from fractions import Fraction
+
+MIN_FPS, MAX_FPS = 1, 120
 
 class FrameBuffer:
     def __init__(self,fps,queue_len_s,recognizer):
@@ -22,7 +25,8 @@ class FrameBuffer:
     #Set the newest frame from the video source and add to queue
     def set_frame(self,frame_in: np.ndarray,fps):
         with self.lock:
-            self.fps = int(fps)
+            if fps and MIN_FPS <= fps <= MAX_FPS:
+                self.fps = float(fps)
             self.ite +=1
             try:
                 self.current_frame.get_nowait()
@@ -73,11 +77,16 @@ class FrameBuffer:
                     expected_id=det.id+1
 
         with self.lock:
-            clip_index_end_on_queue = self.ite - clip_end_id
             frames = []
+            evicted = 0
             for m in missing_ids:
-                missing_index_on_queue = clip_end_id - m + clip_index_end_on_queue
-                frames.append(Frame(m,self.buffer[missing_index_on_queue]))
+                index = self.ite - m
+                if 0 <= index < len(self.buffer):
+                    frames.append(Frame(m,self.buffer[index]))
+                else:
+                    evicted += 1
+        if evicted:
+            print(f"{evicted} missing frames already dropped from the buffer, clip will skip them")
 
         decoded_frames = []
         for f in frames:
@@ -94,7 +103,7 @@ class FrameBuffer:
         h, w = frames[0].image.shape[:2]
         buf = io.BytesIO()
         with av.open(buf, mode="w", format="mp4") as container:
-            stream = container.add_stream("h264", rate=self.fps)
+            stream = container.add_stream("h264", rate=Fraction(self.fps).limit_denominator(1001))
             stream.width = w - (w % 2)  #yuv420p requires even dimensions
             stream.height = h - (h % 2)
             stream.pix_fmt = "yuv420p"
