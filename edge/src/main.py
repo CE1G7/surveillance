@@ -9,33 +9,23 @@ from streaming import RTMPServer
 from eventemitter import EdgeApi, EventEmitter
 from heartbeat import Heartbeat
 from EventManager import EventManager
-
-
-def require(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        sys.exit(f"{name} is not set (see .env.example)")
-    return value
+from utils import require
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    api = EdgeApi(require("API_URL"), require("EDGE_API_KEY"))
-    camera_id = os.environ.get("CAMERA_ID")
-
-    recognizer = Recognize()
-    gap_recognizer = Recognize()
-    frame_buffer = FrameBuffer(24,30,gap_recognizer)
-    heartbeat = Heartbeat(api, frame_buffer,
-                          camera_id=int(camera_id) if camera_id else None,
-                          interval_s=float(os.environ.get("HEARTBEAT_SECONDS", 30)))
-    event_manager = EventManager(frame_buffer, EventEmitter(api), heartbeat)
-    rtmp_server = RTMPServer(frame_buffer)
-    worker = Worker(recognizer=recognizer,framebuffer=frame_buffer,eventmanager=event_manager)
+    edgeApi = EdgeApi(require("API_URL"),require("EDGE_API_KEY"))
+    heartbeat = Heartbeat(edgeApi,{})
+    event_emitter = EventEmitter(edgeApi)
+    event_manager = EventManager(event_emitter,heartbeat)
+    drone_worker = Worker(eventmanager=event_manager, camera_id=1,rtmp_url="rtmp://0.0.0.0:1935/live/stream")
+    #camera1_worker = Worker(eventmanager=event_manager, camera_id="cam1")
+    #camera2_worker = Worker(eventmanager=event_manager, camera_id="cam2")
+    workers = [drone_worker]
+    heartbeat.cameras = {w.camera_id: w.framebuffer for w in workers}
     heartbeat.start()
-    rtmp_server.start()
-    worker.start()
-
+    for w in workers:
+        w.start()
 
 if __name__ == "__main__":
     main()
