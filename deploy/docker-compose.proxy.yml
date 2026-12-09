@@ -1,0 +1,11 @@
+services:
+  proxy:
+    image: ghcr.io/ce1g7/proxy:latest
+    env_file: .env   # FRONTEND_UPSTREAM, API_UPSTREAM
+    ports:
+      - "80:80"      # redirects to 443; serves Let's Encrypt challenges
+      - "443:443"
+    volumes:
+      - ./certs:/etc/nginx/certs:ro          # fullchain.pem + privkey.pem, never in git or the image
+      - ./acme:/var/www/certbot:ro           # certbot --webroot writes challenges here
+    restart: unless-stopped

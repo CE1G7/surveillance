@@ -1,29 +1,62 @@
 # Reverse proxy: the only public entry point.
 #
-#   user (browser) -> proxy -> frontend   /            static app
-#   user (browser) -> proxy -> api        /api/, /ws   REST, SSE, WebSocket
+#   user (browser) -> proxy -> frontend   /         static app
+#   user (browser) -> proxy -> api        /api/     REST, SSE
 #   edge (Jetson)  -> proxy -> api        /api/v1/edge/
 #
 # ${FRONTEND_UPSTREAM} and ${API_UPSTREAM} are host:port (IP or name), filled
 # in by the nginx image at container start from the environment.
+#
+# TLS: the certificate is NOT in the image. Mount it at
+#   /etc/nginx/certs/fullchain.pem  and  /etc/nginx/certs/privkey.pem
+# (see docker-compose.yml and README.md). Without them nginx will not start.
 
 # Login: slow down password guessing. 10/minute per client IP, small burst.
 limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
 
-# WebSocket: send "Connection: upgrade" only when the client asked for one.
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
+# --- :80 -- redirect only ------------------------------------------------------
 server {
     listen 80;
     server_name _;
     server_tokens off;
 
+    # Let's Encrypt HTTP-01 challenges (certbot --webroot), so certificates can
+    # be issued and renewed while nginx keeps running.
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    # Container healthcheck, local only; everything else goes to HTTPS.
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# --- :443 -- everything ------------------------------------------------------
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name _;
+    server_tokens off;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
     # Default for ordinary requests. Clip uploads raise it below.
     client_max_body_size 10m;
 
+    # Browsers: use HTTPS only for this host for the next year.
+    add_header Strict-Transport-Security "max-age=31536000" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "no-referrer" always;
@@ -66,23 +99,8 @@ server {
         proxy_pass http://${API_UPSTREAM};
     }
 
-    # --- WebSocket (live detections) ---------------------------------------
-    location = /ws {
-        proxy_pass http://${API_UPSTREAM};
-        proxy_set_header Upgrade    $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_read_timeout 1h;
-    }
-
     # --- Frontend -----------------------------------------------------------
     location / {
         proxy_pass http://${FRONTEND_UPSTREAM};
-    }
-
-    # Liveness for the proxy itself, independent of the upstreams.
-    location = /healthz {
-        access_log off;
-        default_type text/plain;
-        return 200 "ok\n";
     }
 }

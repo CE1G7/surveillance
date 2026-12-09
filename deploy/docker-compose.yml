@@ -1,0 +1,7 @@
+services:
+  proxy:
+    image: ghcr.io/ce1g7/proxy:latest
+    env_file: .env   # FRONTEND_UPSTREAM, API_UPSTREAM
+    ports:
+      - "80:80"
+    restart: unless-stopped
