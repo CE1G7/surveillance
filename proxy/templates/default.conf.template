@@ -1,0 +1,88 @@
+# Reverse proxy: the only public entry point.
+#
+#   user (browser) -> proxy -> frontend   /            static app
+#   user (browser) -> proxy -> api        /api/, /ws   REST, SSE, WebSocket
+#   edge (Jetson)  -> proxy -> api        /api/v1/edge/
+#
+# ${FRONTEND_UPSTREAM} and ${API_UPSTREAM} are host:port (IP or name), filled
+# in by the nginx image at container start from the environment.
+
+# Login: slow down password guessing. 10/minute per client IP, small burst.
+limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
+
+# WebSocket: send "Connection: upgrade" only when the client asked for one.
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name _;
+    server_tokens off;
+
+    # Default for ordinary requests. Clip uploads raise it below.
+    client_max_body_size 10m;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection        "";
+
+    # --- API ---------------------------------------------------------------
+    location /api/ {
+        proxy_pass http://${API_UPSTREAM};
+    }
+
+    location = /api/v1/auth/login {
+        limit_req zone=login burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://${API_UPSTREAM};
+    }
+
+    # Server-Sent Events: pass each message through as it is written. The API
+    # sends a keep-alive every 15 s, well inside the read timeout.
+    location = /api/v1/events/stream {
+        proxy_pass http://${API_UPSTREAM};
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+    }
+
+    # --- Edge -> API ---------------------------------------------------------
+    # Clips are up to 200 MB (API MAX_CLIP_BYTES): allow that, and stream the
+    # upload straight through instead of buffering it on the proxy's disk.
+    location /api/v1/edge/ {
+        client_max_body_size 200m;
+        proxy_request_buffering off;
+        proxy_read_timeout 5m;
+        proxy_send_timeout 5m;
+        proxy_pass http://${API_UPSTREAM};
+    }
+
+    # --- WebSocket (live detections) ---------------------------------------
+    location = /ws {
+        proxy_pass http://${API_UPSTREAM};
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 1h;
+    }
+
+    # --- Frontend -----------------------------------------------------------
+    location / {
+        proxy_pass http://${FRONTEND_UPSTREAM};
+    }
+
+    # Liveness for the proxy itself, independent of the upstreams.
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+}

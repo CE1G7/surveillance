@@ -35,6 +35,6 @@ class Recognize:
                     if class_id not in classes:
                         continue
                     x1,y1,x2,y2 = box.xyxy[0].tolist()
-                    objs.append(Obj(x1,y1,x2,y2,class_id))
-                detections.append(Frame(frame.id,frame.image,objs))
+                    objs.append(Obj(x1,y1,x2,y2,class_id,float(box.conf[0])))
+                detections.append(Frame(frame.id,frame.image,objs,frame.ts))
         return detections

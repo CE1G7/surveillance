@@ -1,221 +1,159 @@
-import { useEffect, useRef, useState } from "react";
-import { useDetectionStream } from "./lib/useDetectionStream";
+import { useEffect, useMemo, useState } from "react";
+import { getJson, logout, mediaUrl, restoreSession, useAuth, type ApiEvent, type Camera, type User } from "./api";
+import { useEvents } from "./lib/useEvents";
+import { useAreaStatus } from "./lib/useAreaStatus";
 import { CameraPane } from "./components/CameraPane";
-import type { CameraId, DetectionFrame, Role, Session } from "./types";
-
-const WS_URL = import.meta.env.VITE_WS_URL ?? "ws://localhost:8080/ws";
-const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8080";
-
-/** QR-04: 95 % of alerts shown within 5 s of a person entering the zone. */
-const QR04_BUDGET_S = 5;
-const FIXED: CameraId[] = ["cam-plaza-west", "cam-plaza-east"];
-
-type Zones = Record<string, {
-  id: string;
-  x: [number, number];
-  shared: [number, number];
-  label: string;
-}>;
+import { EventDetail } from "./components/EventDetail";
+import { Login } from "./components/Login";
+import { ago, btn, colors, deliverySeconds, mono, Panel, Pill, QR04_BUDGET_S, Row } from "./components/ui";
 
 export default function App() {
-  const { node, uplink, connected, staleMs, events, framesFor } = useDetectionStream(WS_URL);
+  const auth = useAuth();
+  useEffect(() => { restoreSession(); }, []);
+
+  if (auth.status === "loading") {
+    return <div style={{ height: "100vh", background: colors.bg }} />;
+  }
+  if (auth.status === "signed-out") return <Login />;
+  return <Console user={auth.user} />;
+}
+
+function Console({ user }: { user: User }) {
+  const [cameras, setCameras] = useState<Camera[] | null>(null);
+  const [camerasError, setCamerasError] = useState<string | null>(null);
+  const { events, stream, setAcknowledged, reload } = useEvents();
   const [minConf, setMinConf] = useState(0.4);
-  const [overlay, setOverlay] = useState(true);
-  const [session, setSession] = useState<Session | null>(null);
-  const [zones, setZones] = useState<Zones>({});
-  const [frames, setFrames] = useState<Record<string, DetectionFrame | null>>({});
-  const [now, setNow] = useState(Date.now() / 1000);
+  const [showZones, setShowZones] = useState(true);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now());
 
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now() / 1000), 500);
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
 
   useEffect(() => {
-    fetch(`${API_URL}/api/zones`).then((r) => r.json()).then(setZones).catch(() => {});
+    getJson<Camera[]>("/cameras")
+      .then(setCameras)
+      .catch((e) => setCamerasError(e instanceof Error ? e.message : "failed"));
   }, []);
 
-  const signIn = (role: Role) =>
-    fetch(`${API_URL}/api/session`, { headers: { Authorization: `Bearer ${role}-token` } })
-      .then((r) => (r.ok ? r.json() : null)).then(setSession).catch(() => setSession(null));
-  useEffect(() => { signIn("operator"); }, []);
+  const areaIds = useMemo(() => [...new Set((cameras ?? []).map((c) => c.area_id))], [cameras]);
+  const { status: areas, error: areasError } = useAreaStatus(areaIds);
 
-  const raf = useRef<number>();
-  useEffect(() => {
-    const loop = () => {
-      setFrames({
-        "cam-plaza-west": framesFor("cam-plaza-west", 0),
-        "cam-plaza-east": framesFor("cam-plaza-east", 0),
-      });
-      raf.current = requestAnimationFrame(loop);
-    };
-    raf.current = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf.current!);
-  }, [framesFor]);
+  const cameraName = (id: number) => cameras?.find((c) => c.id === id)?.name ?? `camera ${id}`;
+  const streamingOf = (cameraId: number, areaId: number) =>
+    areas[areaId]?.cameras.find((c) => c.camera_id === cameraId)?.streaming;
 
-  const offline = uplink === "offline";
-  const newCount = events.filter((e) => e.status === "new").length;
-  const breaching = events.filter((e) => e.status === "new" && now - e.ts > QR04_BUDGET_S).length;
+  const visible = events.filter((e) => e.confidence >= minConf);
+  const unacked = visible.filter((e) => !e.starred).length;
+  const latestByCamera = useMemo(() => {
+    const latest = new Map<number, ApiEvent>();
+    for (const e of events) if (!latest.has(e.camera_id)) latest.set(e.camera_id, e); // events are newest first
+    return latest;
+  }, [events]);
 
-  const ack = (id: string) =>
-    fetch(`${API_URL}/api/events/${id}/status`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.role ?? "operator"}-token` },
-      body: JSON.stringify({ status: "acknowledged" }),
-    }).catch(() => {});
+  const areaList = Object.values(areas);
+  const offlineAreas = areaList.filter((a) => !a.edge_online);
+  const edge = !areaList.length ? (areasError ? ["EDGE ?", colors.faint] : ["EDGE …", colors.faint])
+    : offlineAreas.length ? ["EDGE OFFLINE", "#FF6B6B"] : ["EDGE ONLINE", colors.ok];
+  const live = stream === "live" ? ["LIVE", colors.ok] : stream === "connecting" ? ["CONNECTING", colors.faint] : ["RECONNECTING", colors.warn];
+
+  const opened = openId ? events.find((e) => e.id === openId) : undefined;
 
   return (
     <div style={{ height: "100vh", display: "flex", flexDirection: "column", overflow: "hidden",
-                  background: "#0E1116", color: "#E6EAEF", fontFamily: "Inter, system-ui, sans-serif" }}>
+                  background: colors.bg, color: colors.text, fontFamily: "Inter, system-ui, sans-serif" }}>
       <header style={{ display: "flex", alignItems: "center", gap: 14, padding: "10px 18px", flex: "0 0 auto",
-                       borderBottom: "1px solid #262E38", background: "#11161D" }}>
+                       borderBottom: "1px solid #262E38", background: colors.panel }}>
         <strong style={{ fontSize: 14 }}>Operator console</strong>
-        <span style={{ fontSize: 10, color: "#6B7683", fontFamily: "ui-monospace, monospace" }}>
-          {node?.node_id ?? "edge-site-—"} · {node?.model_version ?? "—"}
-        </span>
+        <span style={{ fontSize: 10, color: colors.faint, fontFamily: mono }}>{user.name} · {user.role}</span>
         <div style={{ flex: 1 }} />
         <label style={{ fontSize: 11, color: "#A8B3BF", display: "flex", alignItems: "center", gap: 6 }}>
           conf ≥ {minConf.toFixed(2)}
-          <input type="range" min={0.3} max={0.95} step={0.05} value={minConf}
+          <input type="range" min={0} max={0.95} step={0.05} value={minConf}
                  onChange={(e) => setMinConf(Number(e.target.value))} style={{ width: 90 }} />
         </label>
-        <button onClick={() => setOverlay((o) => !o)} style={btn(overlay)}>overlay {overlay ? "on" : "off"}</button>
-        <select value={session?.role ?? "operator"} onChange={(e) => signIn(e.target.value as Role)} style={btn(false)}>
-          <option value="operator">operator</option>
-          <option value="admin">admin</option>
-        </select>
-        <Pill uplink={uplink} connected={connected} />
+        <button onClick={() => setShowZones((z) => !z)} style={btn(showZones)}>zones {showZones ? "on" : "off"}</button>
+        <Pill label={edge[0]} color={edge[1]} />
+        <Pill label={live[0]} color={live[1]} />
+        <button onClick={() => logout()} style={btn()}>Sign out</button>
       </header>
 
-      {uplink !== "online" && (
+      {offlineAreas.length > 0 && (
         <div style={{ padding: "7px 18px", fontSize: 12, flex: "0 0 auto", borderBottom: "1px solid #3A2A2A",
-                      background: offline ? "#2A1416" : "#2A2314", color: offline ? "#FF9B9B" : "#E7C66B" }}>
-          {offline
-            ? `Uplink down — no data for ${staleMs < 0 ? "—" : (staleMs / 1000).toFixed(1)}s. Cameras keep recording on site; events queue and arrive when the link returns.`
-            : "Uplink degraded — alerts may exceed the 5 s budget."}
+                      background: "#2A1416", color: "#FF9B9B" }}>
+          No heartbeat from the edge device
+          {offlineAreas[0].last_heartbeat ? ` since ${ago(offlineAreas[0].last_heartbeat, nowMs)}` : " yet"}.
+          {" "}New detections will not reach this console until it is back.
         </div>
       )}
 
-      {node?.priority_mode && (
-        <div style={{ padding: "7px 18px", fontSize: 12, flex: "0 0 auto", background: "#15202B",
-                      borderBottom: "1px solid #24313F", color: "#9FC6E8" }}>
-          Priority mode — drone stream prioritised. Fixed cameras analysed at{" "}
-          {node.analysed_fps["cam-plaza-west"]?.toFixed(1)} fps (QR-02 floor 1.0), still recording.
-        </div>
-      )}
-
-      <main style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "1fr 300px",
-                     gap: 12, padding: 12 }}>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, alignContent: "start", minWidth: 0 }}>
-          {FIXED.map((cam) => (
-            <CameraPane key={cam} cam={cam} frame={frames[cam] ?? null} minConf={minConf} overlay={overlay}
-                        zoneX={zones[cam]?.x} sharedX={zones[cam]?.shared}
-                        zoneId={zones[cam]?.id} label={zones[cam]?.label}
-                        analysedFps={node?.analysed_fps[cam]} offline={offline} />
+      <main style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "1fr 320px", gap: 12, padding: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(360px, 1fr))", gap: 12,
+                      alignContent: "start", minWidth: 0, overflowY: "auto" }}>
+          {camerasError && <p style={{ fontSize: 12, color: "#FF9B9B" }}>Cameras could not be loaded: {camerasError}</p>}
+          {cameras?.length === 0 && <p style={{ fontSize: 12, color: colors.muted }}>No cameras in your areas.</p>}
+          {cameras?.map((c) => (
+            <CameraPane key={c.id} camera={c} latest={latestByCamera.get(c.id)} showZones={showZones}
+                        streaming={streamingOf(c.id, c.area_id)} nowMs={nowMs} onOpen={(e) => setOpenId(e.id)} />
           ))}
         </div>
 
-        <aside style={{ display: "grid", gridTemplateRows: "auto auto 1fr", gap: 12, minHeight: 0 }}>
-          <Panel title="Edge node">
-            {node ? (
+        <aside style={{ display: "grid", gridTemplateRows: "auto 1fr", gap: 12, minHeight: 0 }}>
+          <Panel title="Edge">
+            {areaList.length ? (
               <dl style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: "5px 10px", margin: 0, fontSize: 11 }}>
-                <Row k="UPLINK" v={uplink} warn={uplink !== "online"} />
-                <Row k="ROUND TRIP" v={node.uplink_ms == null ? "—" : `${node.uplink_ms} ms`} />
-                <Row k="QUEUED" v={String(node.queued_events)} warn={node.queued_events > 0} />
-                <Row k="PRIORITY" v={node.priority_mode ? "active" : "off"} />
-                <Row k="RECORDING" v={`${node.recording.length} cams`} />
+                {areaList.map((a) => (
+                  <Row key={a.area_id} k={`AREA ${a.area_id}`}
+                       v={a.edge_online ? `online · ${a.cameras.filter((c) => c.streaming).length}/${a.cameras.length} streaming`
+                                        : `offline${a.last_heartbeat ? ` · ${ago(a.last_heartbeat, nowMs)}` : ""}`}
+                       warn={!a.edge_online} />
+                ))}
               </dl>
-            ) : <p style={{ margin: 0, fontSize: 11, color: "#6B7683" }}>awaiting node status…</p>}
+            ) : <p style={{ margin: 0, fontSize: 11, color: colors.faint }}>
+                  {areasError ? "status unavailable" : "awaiting status…"}
+                </p>}
           </Panel>
 
-          <Panel title="Coverage">
-            <p style={{ margin: 0, fontSize: 10, color: "#8A94A0", lineHeight: 1.5 }}>
-              Two fixed cameras, partly overlapping. The hatched strip is ground
-              both see. A person crossing it gets a different track id from each
-              tracker, so the edge associates them by position and time and
-              raises <strong style={{ color: "#C7D0DA" }}>one</strong> alert.
-              Outside the strip each camera is the only witness.
-            </p>
-          </Panel>
-
-          <Panel title={`Events · ${newCount} new`} scroll>
-            {breaching > 0 && (
-              <p style={{ margin: "0 0 7px", fontSize: 10, color: "#E7C66B" }}>
-                {breaching} past the {QR04_BUDGET_S}s budget
-              </p>
-            )}
+          <Panel title={`Events · ${unacked} unacknowledged`} scroll>
             <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 6 }}>
-              {events.slice(0, 40).map((e) => {
-                const age = now - e.ts;
-                const stale = e.status === "new" && age > QR04_BUDGET_S;
+              {visible.slice(0, 100).map((e) => {
+                const slow = deliverySeconds(e) > QR04_BUDGET_S;
                 return (
-                  <li key={e.event_id} onClick={() => e.status === "new" && ack(e.event_id)}
-                      style={{ fontSize: 11, padding: 7, borderRadius: 5, background: "#141A22",
-                               cursor: e.status === "new" ? "pointer" : "default",
-                               opacity: e.status === "new" ? 1 : 0.5,
-                               borderLeft: `3px solid ${e.status !== "new" ? "#3B4654" : stale ? "#E7C66B" : "#E24B4A"}` }}>
-                    <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}>
-                      <span>{e.zone_id} · {(e.conf * 100).toFixed(0)}%</span>
-                      {e.track_id != null && <span style={{ fontWeight: 400, color: "#8A94A0" }}>#{e.track_id}</span>}
-                      {!!e.also_seen_by?.length && (
-                        <span title="Same person seen by both cameras — one alert, not two"
-                              style={{ fontWeight: 600, fontSize: 9, padding: "1px 5px", borderRadius: 3,
-                                       background: "#15202B", border: "1px solid #24313F", color: "#9FC6E8" }}>
-                          2 CAMS
-                        </span>
-                      )}
-                      {e.delivered_late && <span style={{ color: "#9FC6E8", fontWeight: 400 }}>late</span>}
-                    </div>
-                    <div style={{ color: "#8A94A0", marginTop: 1 }}>
-                      {e.camera_id.replace("cam-", "")}
-                      {!!e.also_seen_by?.length && ` + ${e.also_seen_by.map((c) => c.replace("cam-", "")).join(", ")}`}
-                      {" · "}{age < 90 ? `${age.toFixed(0)}s ago` : "—"} · {e.status}
+                  <li key={e.id} onClick={() => setOpenId(e.id)}
+                      style={{ display: "flex", gap: 8, fontSize: 11, padding: 6, borderRadius: 5, cursor: "pointer",
+                               background: colors.card, opacity: e.starred ? 0.55 : 1,
+                               borderLeft: `3px solid ${e.starred ? "#3B4654" : colors.alert}` }}>
+                    {e.snapshot_url ? (
+                      <img src={mediaUrl(e.snapshot_url)} alt="" loading="lazy"
+                           style={{ width: 64, height: 36, objectFit: "cover", borderRadius: 3, flex: "0 0 auto" }} />
+                    ) : <span style={{ width: 64, height: 36, borderRadius: 3, background: "#070A0E", flex: "0 0 auto" }} />}
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, display: "flex", gap: 5, alignItems: "center" }}>
+                        <span>{e.zone_id ?? "no zone"} · {(e.confidence * 100).toFixed(0)}%</span>
+                        {slow && <span title={`Delivered ${deliverySeconds(e).toFixed(0)} s after detection (QR-04 budget ${QR04_BUDGET_S} s)`}
+                                       style={{ color: colors.warn, fontWeight: 400 }}>late</span>}
+                        {!e.has_clip && <span style={{ color: colors.faint, fontWeight: 400 }}>no clip</span>}
+                      </div>
+                      <div style={{ color: colors.muted, marginTop: 1, whiteSpace: "nowrap", overflow: "hidden",
+                                    textOverflow: "ellipsis" }}>
+                        {cameraName(e.camera_id)} · {ago(e.detected_at, nowMs)} · {e.starred ? "acknowledged" : "new"}
+                      </div>
                     </div>
                   </li>
                 );
               })}
-              {!events.length && <li style={{ fontSize: 11, color: "#6B7683" }}>no events</li>}
+              {!visible.length && <li style={{ fontSize: 11, color: colors.faint }}>no events</li>}
             </ul>
           </Panel>
         </aside>
       </main>
+
+      {opened && (
+        <EventDetail event={opened} cameraName={cameraName(opened.camera_id)} onClose={() => setOpenId(null)}
+                     onAcknowledge={setAcknowledged} reload={reload} />
+      )}
     </div>
-  );
-}
-
-const btn = (on: boolean): React.CSSProperties => ({
-  padding: "5px 10px", fontSize: 11, borderRadius: 5, border: "1px solid #2E3845",
-  background: on ? "#1C2530" : "transparent", color: on ? "#fff" : "#A8B3BF", cursor: "pointer",
-  fontFamily: "inherit",
-});
-
-function Panel({ title, children, scroll }: { title: string; children: React.ReactNode; scroll?: boolean }) {
-  return (
-    <section style={{ border: "1px solid #1C232C", borderRadius: 8, background: "#11161D",
-                      display: "flex", flexDirection: "column", minHeight: 0 }}>
-      <h2 style={{ margin: 0, padding: "8px 10px", fontSize: 10, letterSpacing: ".06em", textTransform: "uppercase",
-                   color: "#8A94A0", borderBottom: "1px solid #1C232C", flex: "0 0 auto" }}>{title}</h2>
-      <div style={{ padding: 10, overflowY: scroll ? "auto" : "visible", minHeight: 0 }}>{children}</div>
-    </section>
-  );
-}
-
-function Row({ k, v, warn }: { k: string; v: string; warn?: boolean }) {
-  return (
-    <>
-      <dt style={{ color: "#8A94A0", fontFamily: "ui-monospace, monospace", fontSize: 9 }}>{k}</dt>
-      <dd style={{ margin: 0, fontWeight: 600, textAlign: "right", color: warn ? "#E7C66B" : undefined }}>{v}</dd>
-    </>
-  );
-}
-
-function Pill({ uplink, connected }: { uplink: string; connected: boolean }) {
-  const color = uplink === "online" ? "#4FC3C7" : uplink === "degraded" ? "#E7C66B" : "#FF6B6B";
-  return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 10px", borderRadius: 999,
-                   background: "#10161C", border: `1px solid ${color}44`, fontSize: 11, fontWeight: 600, color }}>
-      <span style={{ width: 6, height: 6, borderRadius: 999, background: color }} />
-      {connected ? uplink.toUpperCase() : "RECONNECTING"}
-    </span>
   );
 }
