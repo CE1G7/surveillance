@@ -14,7 +14,3 @@ COPY package.json ./
 RUN npm install
 COPY . .
 RUN npm run build
-
-# --- prod: the proxy serves dist/, no node runtime in production ----------
-FROM caddy:2-alpine AS prod
-COPY --from=build /app/dist /srv
