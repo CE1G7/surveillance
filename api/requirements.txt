@@ -1,5 +1,6 @@
 fastapi[standard]
 sqlalchemy == 2.1.*
+alembic == 1.20.*
 pydantic[email]
 pwdlib[argon2]
 pyjwt

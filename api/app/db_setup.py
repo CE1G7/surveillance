@@ -3,11 +3,17 @@ import os
 import secrets
 import sys
 import uuid
+import warnings
 from datetime import timedelta
+from getpass import GetPassWarning, getpass
 from pathlib import Path
 
 from dotenv import find_dotenv, set_key
+from psycopg.errors import UndefinedTable
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import ProgrammingError
 
 from app.config import database_url
 from app.db import SessionLocal, dispose_engine, init_engine
@@ -118,9 +124,47 @@ def seed() -> None:
         s.commit()
 
 
+def create_admin() -> None:
+    try:
+        email = TypeAdapter(EmailStr).validate_python(input("Admin email: ").strip()).lower()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            password = getpass("Admin password: ")
+            if not password.strip():
+                sys.exit("Password cannot be blank.")
+            if password != getpass("Confirm admin password: "):
+                sys.exit("Passwords do not match.")
+    except ValidationError:
+        sys.exit("Enter a valid email address.")
+    except GetPassWarning:
+        sys.exit("Use an interactive terminal for hidden password entry.")
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Admin creation cancelled.")
+
+    statement = (
+        pg_insert(User)
+        .values(email=email, name="Admin", role=Role.admin, password_hash=hash_password(password))
+        .on_conflict_do_nothing(index_elements=[User.email])
+        .returning(User.id)
+    )
+    try:
+        with SessionLocal.begin() as session:
+            user_id = session.scalar(statement)
+    except ProgrammingError as exc:
+        if isinstance(exc.orig, UndefinedTable):
+            sys.exit("The users table is missing. Run alembic upgrade head first.")
+        raise
+
+    if user_id is None:
+        sys.exit(f"An account already exists for {email}.")
+    print(f"Created admin account for {email}.")
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Create the tables and add demo data.")
-    parser.add_argument("--reset", action="store_true", help="drop and recreate all tables first (deletes all data)")
+    parser = argparse.ArgumentParser(description="Set up demo data or create an admin account.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reset", action="store_true", help="drop and recreate all tables first (deletes all data)")
+    mode.add_argument("--admin-only", action="store_true", help="prompt for one admin account on an existing schema")
     args = parser.parse_args()
 
     url = database_url()
@@ -131,9 +175,13 @@ if __name__ == "__main__":
 
     engine = init_engine(url)
     try:
-        create_tables(engine, reset=args.reset)
-        ensure_secrets(engine)
-        seed()
+        if args.admin_only:
+            create_admin()
+            ensure_secrets(engine)
+        else:
+            create_tables(engine, reset=args.reset)
+            ensure_secrets(engine)
+            seed()
+            print(f"Seeded. Log in as admin@example.com or user@example.com with password: {PASSWORD}")
     finally:
         dispose_engine()
-    print(f"Seeded. Log in as admin@example.com or user@example.com with password: {PASSWORD}")
