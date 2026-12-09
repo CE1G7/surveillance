@@ -89,3 +89,15 @@ def test_event_detection_builds_payload():
     assert data["fps"] == 24
     assert [f["id"] for f in data["frames"]] == [5, 6, 9]
     json.dumps(data)  # payload must be JSON-serialisable
+
+
+def test_event_failure_is_logged_not_raised(caplog):
+
+    class BrokenBuffer:
+        def get_clip(self, detections):
+            raise IndexError("deque index out of range")
+
+    em = EventManager(BrokenBuffer(), eventemitter=None)
+    em.event_detection([Frame(3, None, []), Frame(9, None, [])])  # must not raise
+
+    assert "frames 3-9 failed" in caplog.text

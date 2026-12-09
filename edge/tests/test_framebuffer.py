@@ -41,7 +41,22 @@ def test_ids_increase_from_zero(recognizer):
 def test_set_frame_updates_fps(recognizer):
     fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
     fb.set_frame(make_image(), fps=29.97)
-    assert fb.fps == 29
+    assert fb.fps == pytest.approx(29.97)  # not truncated to 29
+
+
+@pytest.mark.parametrize("bad_fps", [0, 0.0, None, 1000, -5])
+def test_set_frame_ignores_unusable_fps(recognizer, bad_fps):
+    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
+    fb.set_frame(make_image(), fps=25)
+    fb.set_frame(make_image(), fps=bad_fps)
+    assert fb.fps == 25
+
+
+def test_clip_encodes_at_fractional_fps(recognizer):
+    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
+    fb.set_frame(make_image(), fps=29.97)
+    clip = fb.decode([Frame(i, make_image(i), []) for i in range(3)])
+    assert decode_mp4(clip)[0] == 3
 
 
 def test_buffer_is_capped_and_stores_jpegs(recognizer):
@@ -114,6 +129,18 @@ def test_get_missing_fetches_correct_frames(recognizer):
 
     filled = next(f for f in result if f.id == 4)
     assert filled.image[0, 0, 0] == pytest.approx(4, abs=2)  # JPEG is lossy
+
+
+def test_get_missing_skips_frames_dropped_from_buffer(recognizer):
+    # Regression: an event longer than the buffer raised IndexError.
+    fb = FrameBuffer(fps=5, queue_len_s=2, recognizer=recognizer)  # maxlen 10
+    fill(fb, 30)  # ids 0..29, only 20..29 still buffered
+    detections = [Frame(i, make_image(), []) for i in (5, 25)]
+
+    result = fb.get_missing(detections)
+
+    assert recognizer.seen_ids == [20, 21, 22, 23, 24]
+    assert [f.id for f in result] == [5, 20, 21, 22, 23, 24, 25]
 
 
 def test_get_clip_without_gaps_skips_recognizer(recognizer):
