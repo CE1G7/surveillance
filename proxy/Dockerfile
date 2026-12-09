@@ -10,6 +10,6 @@ ENV NGINX_ENVSUBST_FILTER=_UPSTREAM \
 RUN rm /etc/nginx/conf.d/default.conf
 COPY templates/ /etc/nginx/templates/
 
-EXPOSE 80
+EXPOSE 80 443
 
 HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1/healthz || exit 1
