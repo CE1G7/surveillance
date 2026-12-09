@@ -14,9 +14,15 @@
 
 1. Install the requirements: ```pip install -r requirements.txt```
 
-1. Seed demo data with ```python -m app.db_setup```
-
 1. Start the api with ```fastapi run app/main.py```
+
+## Seeding the DB
+
+- Create only an admin account with ```python -m app.db_setup --admin-only```
+
+**OR**
+
+- Seed demo data with ```python -m app.db_setup```
 
 ## Security
 
