@@ -1,16 +1,24 @@
-from data import Frame
-from framebuffer import FrameBuffer
-from eventemitter import EventEmitter
+import base64
 import logging
+import uuid
+from datetime import datetime, timezone
+
+import cv2
+
+from data import Frame, Obj
+from eventemitter import EventEmitter
+from framebuffer import FrameBuffer
 
 log = logging.getLogger(__name__)
 
 
 class EventManager:
-    def __init__(self, framebuffer: FrameBuffer, eventemitter: EventEmitter):
+    def __init__(self, framebuffer: FrameBuffer, eventemitter: EventEmitter, heartbeat):
         self.framebuffer = framebuffer
         self.eventemitter = eventemitter
+        self.heartbeat = heartbeat  # source of camera_id and config_version
 
+    #Runs on a daemon thread: log a failure instead of letting the event vanish
     def event_detection(self, detections: list[Frame]):
         try:
             self.send_event(detections)
@@ -18,13 +26,56 @@ class EventManager:
             ids = f"{detections[0].id}-{detections[-1].id}" if detections else "empty"
             log.exception("event for frames %s failed and was not sent", ids)
 
+    #Build the clip in memory and send it with the event to the API
     def send_event(self, detections: list[Frame]):
-        clip, frames = self.framebuffer.get_clip(detections=detections)
-        data = {
-            "type": "person",
-            "start_frame": frames[0].id,
-            "end_frame": frames[-1].id,
-            "fps": self.framebuffer.fps,
-            "frames": [f.to_dict() for f in frames],
+        camera_id = self.heartbeat.camera_id
+        if camera_id is None:
+            log.error("no camera id (set CAMERA_ID, or add a drone camera in the API): event dropped")
+            return
+        best_frame, best = _best_detection(detections)
+        clip, _ = self.framebuffer.get_clip(detections=detections)
+        event = {
+            "camera_id": camera_id,
+            "detected_at": _iso(detections[0].ts),
+            "confidence": _clamp(best.conf if best.conf is not None else 0.0),
+            "bbox": _normalised_bbox(best, best_frame.image),
+            "zone_id": None,  # the edge does no zone test yet
+            "config_version": self.heartbeat.config_version or 0,
+            "snapshot_base64": _snapshot(best_frame, best),
         }
-        self.eventemitter.emit(data, clip)
+        self.eventemitter.emit(uuid.uuid4(), event, clip)
+
+
+def _best_detection(detections: list[Frame]) -> tuple[Frame, Obj]:
+    """The most confident box across the event, and the frame it is in."""
+    pairs = [(f, o) for f in detections for o in (f.objs or [])]
+    if not pairs:
+        raise ValueError("event has no detections")
+    return max(pairs, key=lambda p: p[1].conf if p[1].conf is not None else -1)
+
+
+def _iso(ts: float | None) -> str:
+    moment = datetime.fromtimestamp(ts, timezone.utc) if ts is not None else datetime.now(timezone.utc)
+    return moment.isoformat()
+
+
+def _clamp(v: float) -> float:
+    return min(1.0, max(0.0, float(v)))
+
+
+def _normalised_bbox(obj: Obj, image) -> dict:
+    """Pixels -> 0..1 of the frame, top-left origin, as x/y/w/h."""
+    h, w = image.shape[:2]
+    x1, y1 = _clamp(obj.x1 / w), _clamp(obj.y1 / h)
+    x2, y2 = _clamp(obj.x2 / w), _clamp(obj.y2 / h)
+    return {"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1}
+
+
+def _snapshot(frame: Frame, obj: Obj) -> str:
+    """JPEG of the best frame with its box drawn, base64 for the JSON body."""
+    image = frame.image.copy()
+    cv2.rectangle(image, (int(obj.x1), int(obj.y1)), (int(obj.x2), int(obj.y2)), color=(0, 0, 255), thickness=2)
+    ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise ValueError("could not encode snapshot")
+    return base64.b64encode(jpg.tobytes()).decode("ascii")

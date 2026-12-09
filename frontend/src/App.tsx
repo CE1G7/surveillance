@@ -2,9 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useDetectionStream } from "./lib/useDetectionStream";
 import { CameraPane } from "./components/CameraPane";
 import type { CameraId, DetectionFrame, Role, Session } from "./types";
-
-const WS_URL = import.meta.env.VITE_WS_URL ?? "ws://localhost:8080/ws";
-const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8080";
+import { API_URL, WS_URL } from "./config";
 
 /** QR-04: 95 % of alerts shown within 5 s of a person entering the zone. */
 const QR04_BUDGET_S = 5;

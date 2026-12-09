@@ -11,6 +11,7 @@ PERSON, EMPTY, TIMEOUT = "person", "empty", "timeout"
 class FakeBox:
     def __init__(self, cls):
         self.cls = [cls]
+        self.conf = [0.9]
         self.xyxy = [FakeTensor([1.0, 2.0, 3.0, 4.0])]
 
 

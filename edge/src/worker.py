@@ -60,10 +60,10 @@ class Worker:
                 bcls = int(box.cls[0])
                 if bcls == 0:
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
-                    objs.append(Obj(x1, y1, x2, y2, bcls))
+                    objs.append(Obj(x1, y1, x2, y2, bcls, float(box.conf[0])))
         if objs:
             self.steps_since_valid_detection = 0
-            self.detections.append(Frame(frame.id, frame.image, objs))
+            self.detections.append(Frame(frame.id, frame.image, objs, frame.ts))
         else:
             self.steps_since_valid_detection += 1
 

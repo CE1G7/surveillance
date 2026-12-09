@@ -1,0 +1,5 @@
+node_modules/
+dist/
+# A local .env would bake dev VITE_* values into the prod build.
+.env
+.env.*

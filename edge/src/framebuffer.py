@@ -9,6 +9,7 @@ from inference import Recognize
 from data import Frame, Obj
 from concurrent.futures import Future
 import queue
+import time
 from fractions import Fraction
 
 MIN_FPS, MAX_FPS = 1, 120
@@ -21,6 +22,7 @@ class FrameBuffer:
         self.fps = fps
         self.lock = threading.Lock()
         self.recognizer = recognizer
+        self.last_frame_at = None  # time.monotonic() of the newest frame
 
     #Set the newest frame from the video source and add to queue
     def set_frame(self,frame_in: np.ndarray,fps):
@@ -32,7 +34,8 @@ class FrameBuffer:
                 self.current_frame.get_nowait()
             except queue.Empty:
                 pass
-            self.current_frame.put(Frame(self.ite,frame_in))
+            self.last_frame_at = time.monotonic()
+            self.current_frame.put(Frame(self.ite,frame_in,ts=time.time()))
             self.buffer.appendleft(cv2.imencode(".jpg",frame_in)[1])
 
     #Get the newest frame from the video source
