@@ -21,7 +21,7 @@ class Frame:
         self.id = id
         self.image = image
         self.objs = objs
-        self.ts = ts  # wall-clock time the frame arrived (time.time()), None if unknown
+        self.ts = ts  # timestamp
 
     #Metadata only; the image is sent separately as the encoded clip
     def to_dict(self):

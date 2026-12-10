@@ -68,6 +68,7 @@ class EventEmitter:
     def emit(self, event_id: UUID, event: dict, clip: bytes | None = None) -> bool:
         try:
             ack = self.api.create_event(event_id, event)
+            print(ack)
             if clip and not ack.get("has_clip"):
                 self.api.upload_clip(ack["clip_upload_url"], clip)
         except requests.RequestException as e:

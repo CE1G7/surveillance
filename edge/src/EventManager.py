@@ -8,32 +8,27 @@ import cv2
 from data import Frame, Obj
 from eventemitter import EventEmitter
 from framebuffer import FrameBuffer
+from heartbeat import Heartbeat
 
 log = logging.getLogger(__name__)
 
 
 class EventManager:
-    def __init__(self, framebuffer: FrameBuffer, eventemitter: EventEmitter, heartbeat):
-        self.framebuffer = framebuffer
+    def __init__(self, eventemitter: EventEmitter, heartbeat: Heartbeat):
         self.eventemitter = eventemitter
-        self.heartbeat = heartbeat  # source of camera_id and config_version
+        self.heartbeat = heartbeat  
 
-    #Runs on a daemon thread: log a failure instead of letting the event vanish
-    def event_detection(self, detections: list[Frame]):
+    def event_detection(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int):
         try:
-            self.send_event(detections)
+            self.send_event(detections,framebuffer,camera_id)
         except Exception:
             ids = f"{detections[0].id}-{detections[-1].id}" if detections else "empty"
             log.exception("event for frames %s failed and was not sent", ids)
 
     #Build the clip in memory and send it with the event to the API
-    def send_event(self, detections: list[Frame]):
-        camera_id = self.heartbeat.camera_id
-        if camera_id is None:
-            log.error("no camera id (set CAMERA_ID, or add a drone camera in the API): event dropped")
-            return
+    def send_event(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int):
         best_frame, best = _best_detection(detections)
-        clip, _ = self.framebuffer.get_clip(detections=detections)
+        clip, _ = framebuffer.get_clip(detections=detections)
         event = {
             "camera_id": camera_id,
             "detected_at": _iso(detections[0].ts),

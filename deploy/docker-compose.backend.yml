@@ -1,0 +1,39 @@
+services:
+  api:
+    image: ghcr.io/ce1g7/api:latest
+    env_file: backend.env
+    environment:
+      POSTGRES_HOST: db          # the service below, on this compose network
+      POSTGRES_PORT: "5432"
+    ports:
+      - "8000:8000"              # the proxy connects here; firewall: proxy's IP only
+    volumes:
+      - media:/usr/src/app/media_data   # clips and snapshots
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    image: ghcr.io/ce1g7/frontend:latest
+    environment:
+      API_URL: ""                # same origin: the browser calls /api on the proxy
+    ports:
+      - "80:80"                  # the proxy connects here; firewall: proxy's IP only
+    restart: unless-stopped
+
+  db:
+    image: postgres:18
+    env_file: backend.env        # POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped      # no ports: reachable only by the api
+
+volumes:
+  pgdata:
+  media:
