@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: appleboy/ssh-action@v1
         with:
-          host: ${{ vars.DEPLOY_HOST }}
+          host: ${{ vars.DEPLOY_HOST_BACKEND }}
           username: ${{ vars.DEPLOY_USER }}
           key: ${{ secrets.BACKEND_SECREY_KEY }}
           script: |
