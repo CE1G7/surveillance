@@ -1,5 +1,4 @@
 name: api
-
 on:
   push:
     branches: [main]
@@ -25,3 +24,17 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ghcr.io/ce1g7/api:latest
+  deploy:
+    needs: build-push
+    runs-on: ubuntu-latest
+    concurrency: deploy-prod
+    steps:
+      - uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ vars.DEPLOY_HOST }}
+          username: ${{ vars.DEPLOY_USER }}
+          key: ${{ secrets.BACKEND_SECREY_KEY }}
+          script: |
+            cd /home/ubuntu/deploy
+            docker compose pull
+            docker compose up -d

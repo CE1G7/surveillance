@@ -1,5 +1,4 @@
 name: proxy
-
 on:
   push:
     branches: [main]
@@ -26,3 +25,16 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ghcr.io/ce1g7/proxy:latest
+  deploy:
+    needs: build-push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ vars.DEPLOY_HOST_EDGE }}
+          username: ${{ vars.DEPLOY_USER }}
+          key: ${{ secrets.EDGE_SERVER_KEY }}
+          script: |
+            cd /home/ubuntu/deploy
+            docker compose pull
+            docker compose up -d
