@@ -68,16 +68,27 @@ class RecordingEventManager:
         self.events = []
         self.lock = threading.Lock()
 
-    def event_detection(self, detections):
+    def event_detection(self, detections, framebuffer, camera_id):
         with self.lock:
             self.events.append([f.id for f in detections])
+
+
+class FakeRtmpServer:
+    def stop(self):
+        pass
+
+
+def make_worker(recognizer, fb, em):
+    worker = Worker(em, camera_id=2, rtmp_url="rtmp://test", recognizer=recognizer, framebuffer=fb)
+    worker.rtmp_server = FakeRtmpServer()  # never started, so the real one could not be stopped
+    return worker
 
 
 def run(script):
     recognizer = ScriptedRecognizer()
     fb = ScriptedFrameBuffer(script, recognizer)
     em = RecordingEventManager()
-    worker = Worker(recognizer, fb, em)
+    worker = make_worker(recognizer, fb, em)
     fb.worker = worker
     worker._run()  # synchronously, on this thread
     for t in threading.enumerate():  # flush() hands off to daemon threads
@@ -131,7 +142,7 @@ def test_single_frame_detection_is_sent():
 def test_stop_sends_pending_detections():
     recognizer = ScriptedRecognizer()
     em = RecordingEventManager()
-    worker = Worker(recognizer, ScriptedFrameBuffer([], recognizer), em)
+    worker = make_worker(recognizer, ScriptedFrameBuffer([], recognizer), em)
     worker.process(Frame(0, make_image(0), []))  # no person: nothing pending
     recognizer.person_ids.add(1)
     worker.process(Frame(1, make_image(1), []))
