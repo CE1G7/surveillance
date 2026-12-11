@@ -8,6 +8,7 @@ import requests
 
 import eventemitter
 from data import Frame, Obj
+from eventbuffer import EventBuffer
 from eventemitter import EdgeApi, EventEmitter
 from EventManager import EventManager
 from heartbeat import Heartbeat
@@ -105,6 +106,88 @@ def test_gives_up_after_retries(http):
     fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(502)]})
     assert EventEmitter(api()).emit(EVENT_ID, {}, None) is False
     assert len(fake.calls) == 4  # 1 + 3 retries
+
+
+# --- EventBuffer: holding events while the API is unreachable --------------
+
+def test_unreachable_api_buffers_event_and_flush_sends_it_later(http, tmp_path):
+    buffer = EventBuffer(tmp_path)
+    emitter = EventEmitter(api(), buffer)
+    http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down")]})
+
+    assert emitter.emit(EVENT_ID, {"camera_id": 1}, b"video") is False
+    assert len(buffer) == 1
+
+    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(201, ACK)],
+                 ("PUT", "/clip"): [FakeResponse(200, {})]})
+    assert emitter.flush() == 1
+    assert len(buffer) == 0
+    assert fake.calls[0][2]["json"] == {"camera_id": 1}  # same id, same body
+    assert fake.calls[1][2]["data"] == b"video"
+
+
+def test_clip_lost_after_event_created_is_uploaded_on_flush(http, tmp_path):
+    buffer = EventBuffer(tmp_path)
+    emitter = EventEmitter(api(), buffer)
+    http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(201, ACK)],
+          ("PUT", "/clip"): [requests.ConnectionError("down")]})
+    assert emitter.emit(EVENT_ID, {}, b"video") is False
+    assert len(buffer) == 1
+
+    # The API already has the event: it answers 200 created=false, without the clip yet.
+    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(200, {**ACK, "created": False})],
+                 ("PUT", "/clip"): [FakeResponse(200, {})]})
+    assert emitter.flush() == 1
+    assert [(m, url) for m, url, _ in fake.calls] == [
+        ("POST", f"http://proxy/api/v1/edge/events/{EVENT_ID}"),
+        ("PUT", f"http://proxy/api/v1/edge/events/{EVENT_ID}/clip")]
+    assert fake.calls[1][2]["data"] == b"video"
+    assert len(buffer) == 0
+
+
+def test_while_offline_new_events_are_queued_without_trying(http, tmp_path):
+    buffer = EventBuffer(tmp_path)
+    emitter = EventEmitter(api(), buffer)
+    http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down")]})
+    emitter.emit(EVENT_ID, {}, None)
+
+    fake = http({})
+    other = uuid.uuid4()
+    assert emitter.emit(other, {}, None) is False
+    assert fake.calls == []
+    assert [i.event_id for i in buffer.pending()] == [EVENT_ID, other]  # oldest first
+
+
+def test_flush_stops_at_first_unreachable_and_keeps_the_rest(http, tmp_path):
+    buffer = EventBuffer(tmp_path)
+    buffer.put(EVENT_ID, {}, None)
+    buffer.put(uuid.uuid4(), {}, None)
+    fake = http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down")]})
+
+    assert EventEmitter(api(), buffer).flush() == 0
+    assert len(buffer) == 2
+    assert {url for _, url, _ in fake.calls} == {f"http://proxy/api/v1/edge/events/{EVENT_ID}"}
+
+
+def test_rejected_events_are_not_buffered(http, tmp_path):
+    buffer = EventBuffer(tmp_path)
+    http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(422)]})
+    assert EventEmitter(api(), buffer).emit(EVENT_ID, {}, None) is False
+    assert len(buffer) == 0
+
+
+def test_buffer_drops_oldest_when_full_and_survives_restart(tmp_path):
+    ids = [uuid.uuid4() for _ in range(3)]
+    buffer = EventBuffer(tmp_path, max_events=2)
+    for i in ids:
+        buffer.put(i, {"n": str(i)}, b"clip")
+    (tmp_path / ".half-written").mkdir()  # as if the edge died mid-write
+
+    reopened = EventBuffer(tmp_path, max_events=2)
+    items = reopened.pending()
+    assert [i.event_id for i in items] == ids[1:]
+    assert items[0].load() == ({"n": str(ids[1])}, b"clip")
+    assert not (tmp_path / ".half-written").exists()
 
 
 # --- Heartbeat ---------------------------------------------------------------
