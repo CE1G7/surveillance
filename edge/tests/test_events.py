@@ -192,10 +192,6 @@ def test_buffer_drops_oldest_when_full_and_survives_restart(tmp_path):
 
 # --- Heartbeat ---------------------------------------------------------------
 
-CONFIG = {"version": 7, "cameras": [{"id": 3, "kind": "fixed", "enabled": True},
-                                     {"id": 9, "kind": "drone", "enabled": True}]}
-
-
 class FakeFrameBuffer:
     fps = 24
     last_frame_at = None
@@ -204,46 +200,33 @@ class FakeFrameBuffer:
         return b"clip", detections
 
 
-def test_heartbeat_fetches_config_and_reports_drone_camera(http):
+def test_heartbeat_reports_cameras_and_stores_latest_config_version(http):
     import time
-    fake = http({("GET", "/edge/config"): [FakeResponse(200, CONFIG)],
-                 ("POST", "/edge/heartbeat"): [FakeResponse(200, {"config_changed": False})]})
-    fb = FakeFrameBuffer()
-    fb.last_frame_at = time.monotonic()
-    hb = Heartbeat(api(), fb)
+    fake = http({("POST", "/edge/heartbeat"): [FakeResponse(200, {"latest_config_version": 7, "config_changed": True})]})
+    live, idle = FakeFrameBuffer(), FakeFrameBuffer()
+    live.last_frame_at = time.monotonic()
+    hb = Heartbeat(api(), {2: live, 1: idle})
 
     hb.beat()
 
-    assert hb.config_version == 7 and hb.camera_id == 9
-    body = fake.calls[1][2]["json"]
-    assert body["config_version"] == 7
-    assert body["cameras"] == [{"camera_id": 9, "streaming": True}]
+    assert hb.config_version == 7
+    body = fake.calls[0][2]["json"]
+    assert body["config_version"] == 0  # what the edge had before this beat
+    assert body["cameras"] == [{"camera_id": 2, "streaming": True},
+                               {"camera_id": 1, "streaming": False}]  # no frames yet
 
 
-def test_heartbeat_refetches_config_when_api_says_changed(http):
-    fake = http({("GET", "/edge/config"): [FakeResponse(200, CONFIG), FakeResponse(200, {**CONFIG, "version": 8})],
-                 ("POST", "/edge/heartbeat"): [FakeResponse(200, {"config_changed": True})]})
-    hb = Heartbeat(api(), FakeFrameBuffer())
-    hb.beat()
-    assert hb.config_version == 8
-    assert hb._cameras() == [{"camera_id": 9, "streaming": False}]  # no frames yet
-
-
-def test_camera_id_env_overrides_config(http):
-    hb = Heartbeat(api(), FakeFrameBuffer(), camera_id=4)
-    hb.config = CONFIG
-    assert hb.camera_id == 4
-
-
-def test_heartbeat_survives_api_down(http):
-    http({("GET", "/edge/config"): [requests.ConnectionError("down")]})
-    Heartbeat(api(), FakeFrameBuffer()).beat()  # must not raise
+def test_heartbeat_api_down_is_raised_for_the_loop_to_log(http):
+    http({("POST", "/edge/heartbeat"): [requests.ConnectionError("down")]})
+    hb = Heartbeat(api(), {})
+    with pytest.raises(requests.ConnectionError):
+        hb.beat()
+    assert hb.config_version == 0
 
 
 # --- EventManager: building the API's EdgeEventCreate ----------------------
 
 class FakeHeartbeat:
-    camera_id = 9
     config_version = 7
 
 
@@ -266,7 +249,7 @@ def test_event_matches_api_schema():
         Frame(6, image(), [Obj(50, 25, 150, 75, 0, conf=0.9)], ts=1_700_000_001.0),
     ]
 
-    EventManager(FakeFrameBuffer(), emitter, FakeHeartbeat()).event_detection(detections)
+    EventManager(emitter, FakeHeartbeat()).event_detection(detections, FakeFrameBuffer(), 9)
 
     event_id, event, clip = emitter.sent
     assert isinstance(event_id, uuid.UUID) and clip == b"clip"
@@ -282,18 +265,10 @@ def test_event_matches_api_schema():
 
 def test_each_event_gets_a_new_id():
     emitter = FakeEmitter()
-    em = EventManager(FakeFrameBuffer(), emitter, FakeHeartbeat())
+    em = EventManager(emitter, FakeHeartbeat())
     dets = [Frame(1, image(), [Obj(0, 0, 10, 10, 0, conf=0.5)], ts=1.0)]
-    em.event_detection(dets); first = emitter.sent[0]
-    em.event_detection(dets); assert emitter.sent[0] != first
-
-
-def test_event_without_camera_id_is_dropped_not_sent():
-    emitter = FakeEmitter()
-    hb = FakeHeartbeat(); hb.camera_id = None
-    EventManager(FakeFrameBuffer(), emitter, hb).event_detection(
-        [Frame(1, image(), [Obj(0, 0, 10, 10, 0, conf=0.5)], ts=1.0)])
-    assert emitter.sent is None
+    em.event_detection(dets, FakeFrameBuffer(), 9); first = emitter.sent[0]
+    em.event_detection(dets, FakeFrameBuffer(), 9); assert emitter.sent[0] != first
 
 
 def test_event_failure_is_logged_not_raised(caplog):
@@ -301,7 +276,7 @@ def test_event_failure_is_logged_not_raised(caplog):
         def get_clip(self, detections):
             raise IndexError("deque index out of range")
 
-    em = EventManager(BrokenBuffer(), FakeEmitter(), FakeHeartbeat())
-    em.event_detection([Frame(3, image(), [Obj(0, 0, 1, 1, 0, conf=0.5)]), Frame(9, image(), [])])
+    em = EventManager(FakeEmitter(), FakeHeartbeat())
+    em.event_detection([Frame(3, image(), [Obj(0, 0, 1, 1, 0, conf=0.5)]), Frame(9, image(), [])], BrokenBuffer(), 9)
 
     assert "frames 3-9 failed" in caplog.text

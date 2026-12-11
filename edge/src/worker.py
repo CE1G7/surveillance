@@ -11,9 +11,10 @@ MAX_STALE_TIMEOUTS = 10
 
 
 class Worker:
-    def __init__(self,eventmanager: EventManager,camera_id: int,rtmp_url: int):
-        self.recognizer = Recognize()
-        self.framebuffer = FrameBuffer(24,30,Recognize())
+    def __init__(self, eventmanager: EventManager, camera_id: int, rtmp_url: str,
+                 recognizer: Recognize | None = None, framebuffer: FrameBuffer | None = None):
+        self.recognizer = recognizer or Recognize()
+        self.framebuffer = framebuffer or FrameBuffer(24,30,Recognize())
         self.rtmp_server = RTMPServer(self.framebuffer,rtmp_url)
         self.eventmanager = eventmanager
         self.thread = threading.Thread(target=self._run)
