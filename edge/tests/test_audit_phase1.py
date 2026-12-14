@@ -1146,3 +1146,154 @@ def test_p1_16_worker_stamps_the_promoted_alert_with_the_applied_version():
         decisions += ep_cam.frame(P(2, x=0.3 - 0.05 * k, y=0.7), dt=1.0)[0]
     rig.worker._execute([d for d in decisions if d.kind == "confirm"])
     assert [m["config_version"] for m in rig.em.meta] == [2]
+
+
+# --- Final 3 audit edge-case regressions (P0 #3 begin/legacy sync, P1 #7 deferred bytes, P1 #11 _cv race) ---
+
+def test_p0_3_sync_eio_after_begin_rename_indexes_entry_and_recovers(tmp_path, clock, monkeypatch):
+    real_sync = eventbuffer.sync_dir
+    fail_sync = {"on": True}
+
+    def flaky_sync(directory):
+        if Path(directory) == tmp_path and fail_sync["on"]:
+            raise OSError(errno.EIO, "directory fsync failed")
+        return real_sync(directory)
+
+    monkeypatch.setattr(eventbuffer, "sync_dir", flaky_sync)
+    buffer = EventBuffer(tmp_path, clock=clock)
+    uid = uuid.uuid4()
+    assert buffer.begin(uid, BODY) is True
+    assert buffer.state(uid) is not None
+    assert buffer.degraded is True
+    assert buffer.stats["recovery_io_errors"] >= 1
+    assert buffer.reserve("post", uid) is not None
+
+    fail_sync["on"] = False
+    assert buffer.retry_recovery() is True
+    assert buffer.degraded is False
+    assert buffer.state(uid) is not None
+
+
+def test_p0_3_sync_eio_during_legacy_migration_indexes_and_recovers(tmp_path, clock, monkeypatch):
+    uid = uuid.uuid4()
+    legacy_dir = tmp_path / f"{1_700_000_000_000_000_000}_{uid}"
+    legacy_dir.mkdir()
+    (legacy_dir / "event.json").write_text(json.dumps(BODY))
+
+    real_sync = eventbuffer.sync_dir
+    fail_sync = {"on": True}
+
+    def flaky_sync(directory):
+        if Path(directory) == tmp_path and fail_sync["on"]:
+            raise OSError(errno.EIO, "directory fsync failed")
+        return real_sync(directory)
+
+    monkeypatch.setattr(eventbuffer, "sync_dir", flaky_sync)
+    buffer = EventBuffer(tmp_path, clock=clock)
+    assert buffer.state(uid) is not None
+    assert buffer.degraded is True
+
+    fail_sync["on"] = False
+    assert buffer.retry_recovery() is True
+    assert buffer.degraded is False
+    assert buffer.state(uid) is not None
+    job = buffer.reserve("post", uid)
+    assert job is not None and job.uid == uid
+
+
+def test_p1_7_deferred_recovery_reserves_bytes_and_never_exceeds_max_bytes(tmp_path, clock, mp4, monkeypatch):
+    import av
+    budget = 65_536
+    first = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
+    uid = uuid.uuid4()
+    first.begin(uid, BODY)
+    for idx in range(20):
+        first.append(uid, idx, tiny_noise_jpeg(idx), {"t": idx / 10})
+    first.close(uid)
+    assert first.publish(first.reserve("encode", uid), mp4)
+    assert first.complete(first.reserve("post", uid), event_ack(uid))
+    assert first.used_bytes() <= budget
+
+    real_info = eventbuffer.clip_file_info
+    fail_av = {"on": True}
+
+    def flaky_info(path):
+        if fail_av["on"]:
+            raise av.error.OSError(errno.EIO, "transient pyav io error")
+        return real_info(path)
+
+    monkeypatch.setattr(eventbuffer, "clip_file_info", flaky_info)
+    reopened = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
+    assert reopened.degraded is True
+    assert reopened.used_bytes() <= budget
+
+    admitted = 0
+    for _ in range(2):
+        try:
+            reopened.begin(uuid.uuid4(), BODY)
+            admitted += 1
+        except BufferError:
+            pass
+    assert admitted < 2  # deferred entry's ~37 KiB footprint prevents admitting both 16 KiB alerts
+
+    fail_av["on"] = False
+    assert reopened.retry_recovery() is True
+    assert reopened.degraded is False
+    assert reopened.state(uid) is not None
+    assert reopened.used_bytes() <= budget
+
+
+def test_p1_11_confirm_blocked_on_cv_never_admits_after_stop_returns_false(tmp_path, server):
+    buf = EventBuffer(tmp_path)
+    em = EventManager(buf, None)
+    cv_entered = threading.Event()
+    real_confirm = em.confirm
+
+    def notify_confirm(*args, **kwargs):
+        cv_entered.set()
+        return real_confirm(*args, **kwargs)
+
+    em.confirm = notify_confirm
+    server.raw = raw_config(detection={"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1})
+    made = []
+
+    def factory(runtime, source):
+        fb = FrameBuffer(10, 30, camera_id=runtime.camera.id)
+        w = Worker(em, runtime.camera.id, recognizer=ScriptedRecognizer({0}), framebuffer=fb,
+                   runtime=runtime, poll_s=0.01)
+        made.append(w)
+        return w
+
+    hb = Heartbeat(api(), {})
+    supervisor = CameraSupervisor(factory, hb, stop_timeout=0.05)
+    hb.listeners.append(supervisor.apply)
+    held = False
+    try:
+        hb.beat()
+        (worker,) = made
+        em._cv.acquire()
+        held = True
+        worker.framebuffer.set_frame(make_image(0))
+        assert cv_entered.wait(2)
+        time.sleep(0.05)  # let worker reach em._cv.acquire() inside confirm()
+
+        disabled = raw_config(version=3, detection={"confidence_threshold": 0.5, "cooldown_seconds": 20,
+                                                    "min_frames": 1})
+        camera(disabled, 7)["enabled"] = False
+        server.raw = disabled
+        hb.beat()
+        assert worker.fenced and worker.thread.is_alive()
+        assert hb.applied_config_version == 2 and hb.degraded
+
+        em._cv.release()
+        held = False
+        worker.thread.join(2)
+        assert not worker.thread.is_alive()
+        em.stop(timeout=2)
+        assert buf.reserve("post") is None
+        assert worker.stats["alerts"] == 0 and worker.stats["fenced"] >= 1
+    finally:
+        if held:
+            em._cv.release()
+        supervisor.stop_all(2)
+        em.stop(timeout=2)

@@ -24,6 +24,7 @@ capture became stale *during* inference or tracking (new stream epoch, another
 capture session) is discarded before it can touch the episodes: the capture is
 checked again after the tracker, right before the episodes decide.
 """
+import inspect
 import logging
 import queue
 import threading
@@ -101,6 +102,7 @@ class Worker:
             from streaming import RTMPServer
             self.rtmp_server = RTMPServer(self.framebuffer, rtmp_url)
         self.eventmanager = eventmanager
+        self._confirm_admit = self._supports_admit(eventmanager)
         self.monotonic = monotonic
         self.poll_s = poll_s
         self.tracker = tracker or CameraTracker(camera_id, self.kind)
@@ -348,10 +350,16 @@ class Worker:
                     ep.session = _REFUSED
                     self.stats["fenced"] += 1
                     continue
-                session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames),
-                                     zone_id=ep.zone_id, config_version=ep.version)
-                ep.session = _REFUSED if session is None else session
-                self.stats["alerts" if session is not None else "refused"] += 1
+                kwargs = dict(zone_id=ep.zone_id, config_version=ep.version)
+                if self._confirm_admit:
+                    kwargs["admit"] = lambda: not self._stop.is_set()
+                session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames), **kwargs)
+                accepted = session is not None and not getattr(session, "rejected", False)
+                ep.session = session if accepted else _REFUSED
+                if not accepted and self._stop.is_set():
+                    self.stats["fenced"] += 1
+                else:
+                    self.stats["alerts" if accepted else "refused"] += 1
             elif d.kind == "extend":
                 if ep.session is not None and ep.session is not _REFUSED:
                     self._call(em.extend, ep.session, d.frames[0])
@@ -363,6 +371,17 @@ class Worker:
     def _close(self):
         with self._lock:
             self._execute(self.machine.close(self.monotonic()))
+
+    @staticmethod
+    def _supports_admit(em) -> bool:
+        fn = getattr(em, "confirm", None)
+        if fn is None:
+            return False
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "admit" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     def _call(self, method, *args, **kwargs):
         try:

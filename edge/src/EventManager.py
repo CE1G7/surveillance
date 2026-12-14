@@ -218,14 +218,19 @@ class EventManager:
     # --- decisions from the worker (inference thread: no disk, no network) -----------
 
     def confirm(self, camera_id: int, framebuffer, detections: list[Frame], *, zone_id: str | None = None,
-                config_version: int | None = None) -> Session:
+                config_version: int | None = None, admit=None) -> Session:
         """Accept a confirmed episode. Never raises: the inference loop must go on.
 
         ``detections`` are the hits that confirmed it, oldest first (the first one
         is ``detected_at``); ``zone_id`` and ``config_version`` are those of the
-        configuration the decision was taken under."""
+        configuration the decision was taken under. Optional ``admit`` is checked
+        atomically under ``_cv`` right before enqueueing, so a fenced worker never
+        admits an alert after ``stop()`` has set its fence."""
         session = Session(uuid.uuid4(), camera_id, framebuffer,
                           detections[-1].id if detections else -1, self.monotonic())
+        if admit is not None and not admit():
+            session.rejected = True
+            return session
         window = snap_ref = None
         try:
             best_frame, best = best_detection(detections)
@@ -258,6 +263,9 @@ class EventManager:
                 session.rejected = True
                 self.stats["lost_alerts"] += 1
                 log.error("event %s refused: shutting down", session.uid)
+            elif admit is not None and not admit():
+                session.rejected = True
+                log.info("event %s refused: camera %s fenced before admission", session.uid, camera_id)
             elif len(self._pending) >= self.max_pending_sessions:
                 session.rejected = True
                 self.stats["lost_alerts"] += 1

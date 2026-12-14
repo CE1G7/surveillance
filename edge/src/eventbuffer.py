@@ -257,6 +257,7 @@ class EventBuffer:
         self._index = {}
         self._reserved = 0
         self._deferred = {}           # directory -> "entry" | "legacy" | "sync": recovery to retry (I/O)
+        self._deferred_sizes = {}     # directory -> reserved bytes while deferred and not yet indexed
         self._retry_at = 0.0
         self.stats = dict(rejected_alerts=0, evicted=0, dropped_frames=0, archived=0, corrupt=0,
                           linked_frames=0, recovery_io_errors=0, encode_budget_failures=0)
@@ -297,12 +298,46 @@ class EventBuffer:
             return math.ceil(state["bytes"] * OUTPUT_MARGIN)
         return 0
 
+    def _entry_disk_bytes(self, path, kind="entry"):
+        """Best-effort byte size of a deferred directory not yet in ``_index``."""
+        try:
+            if kind == "legacy":
+                clip = path / CLIP
+                body = clip.stat().st_size if clip.exists() else 0
+            else:
+                body = sum(f.stat().st_size for f in path.iterdir() if f.is_file() and f.name != MANIFEST)
+            return 2 * SLOT + body
+        except OSError:
+            return 2 * SLOT
+
+    def _deferred_hard(self):
+        """Disk bytes already committed by unindexed deferred entries so new alerts
+        cannot consume space that deferred recovery needs."""
+        total = 0
+        for p, kind in self._deferred.items():
+            if p in self._index:
+                continue
+            if kind == "legacy":
+                try:
+                    _, key = p.name.lstrip(".").split("_", 1)
+                    dest = self.dir / str(UUID(key))
+                    if dest in self._index or dest in self._deferred:
+                        continue
+                except (ValueError, IndexError):
+                    pass
+            total += self._deferred_sizes.get(p, 2 * SLOT)
+        return total
+
+    def _deferred_entry_count(self):
+        return sum(1 for p, kind in self._deferred.items() if p not in self._index and kind != "legacy")
+
     def _used(self, margins=True):
-        """Bytes in use: manifests, evidence, MP4s and reservations in flight (the
-        *hard* part) plus, with ``margins``, the MP4 margins of open recordings. A
-        margin is soft: a new alert may take it, so only what is still free beyond
-        the hard part is counted for them (never more than ``max_bytes`` in all)."""
-        hard = sum(2 * SLOT + s["bytes"] for s in self._index.values()) + self._reserved
+        """Bytes in use: manifests, evidence, MP4s, deferred unindexed entries and
+        reservations in flight (the *hard* part) plus, with ``margins``, the MP4
+        margins of open recordings. A margin is soft: a new alert may take it, so
+        only what is still free beyond the hard part is counted for them (never more
+        than ``max_bytes`` in all)."""
+        hard = sum(2 * SLOT + s["bytes"] for s in self._index.values()) + self._deferred_hard() + self._reserved
         if not margins:
             return hard
         soft = sum(self._output_reserve(s) for s in self._index.values())
@@ -462,10 +497,10 @@ class EventBuffer:
         with self._lock:
             if path in self._index or path.exists():
                 return False
-            while ((len(self._index) >= self.max_events or not self._room(2 * SLOT, False))
-                   and self._evict()):
+            while ((len(self._index) + self._deferred_entry_count() >= self.max_events
+                    or not self._room(2 * SLOT, False)) and self._evict()):
                 pass
-            if len(self._index) >= self.max_events or not self._room(2 * SLOT, False):
+            if len(self._index) + self._deferred_entry_count() >= self.max_events or not self._room(2 * SLOT, False):
                 self.stats["rejected_alerts"] += 1
                 raise BufferError("event capacity exceeded")
             if len(data) > SNAPSHOT_LIMIT or not self._room(2 * SLOT + len(data)):
@@ -478,16 +513,25 @@ class EventBuffer:
                          leases={}, attempts={}, due={}, errors={}, acks={})
             tmp = self.dir / f".new-{uid}"
             tmp.mkdir()
+            promoted = False
             try:
                 if data:
                     atomic_write(tmp / SNAPSHOT, data, durable_dir=False)
                 self._save(tmp, state)
                 tmp.rename(path)
-                sync_dir(self.dir)
+                promoted = True
             except BaseException:
-                shutil.rmtree(tmp, ignore_errors=True)
+                if not promoted:
+                    shutil.rmtree(tmp, ignore_errors=True)
                 raise
+            # The directory now lives under its canonical UUID name: index it immediately.
+            # If the directory fsync fails, keep it indexed and degraded until sync succeeds
+            # (same promotion-recovery semantics as _recover_entry).
             self._index[path] = state
+            try:
+                sync_dir(self.dir)
+            except OSError as e:
+                self._defer(path, "sync", e)
             self.notify()
             return True
 
@@ -909,7 +953,7 @@ class EventBuffer:
                 except OSError as e:
                     unsynced = e
             self._restore(path)
-            self._deferred.pop(path, None)
+            self._undefer(path)
             if unsynced is not None:
                 # Indexed and served, but the rename may not survive a power cut yet:
                 # degraded until the directory fsync succeeds.
@@ -918,7 +962,7 @@ class EventBuffer:
         except (KeyError, ValueError, TypeError, AttributeError) as e:  # JSONDecodeError included
             log.error("isolating unreadable event directory %s: %s", name, short(e))
             self._index.pop(path, None)
-            self._deferred.pop(path, None)
+            self._undefer(path)
             if path.exists():
                 try:
                     self._archive(path, "corrupt")
@@ -940,13 +984,21 @@ class EventBuffer:
         except OSError as e:
             self._defer(path, "sync", e)
             return False
-        self._deferred.pop(path, None)
+        self._undefer(path)
         if path not in self._index:
             return self._recover_entry(path)
         return True
 
+    def _undefer(self, path):
+        self._deferred.pop(path, None)
+        self._deferred_sizes.pop(path, None)
+
     def _defer(self, path, kind, error):
         self._deferred[path] = kind
+        if path not in self._index:
+            self._deferred_sizes[path] = self._entry_disk_bytes(path, kind)
+        else:
+            self._deferred_sizes.pop(path, None)
         self.stats["recovery_io_errors"] += 1
         self._retry_at = self.clock() + RECOVERY_RETRY_S
         log.error("event directory %s kept in place after an I/O error (degraded, retried in %.0fs): %s",
@@ -981,12 +1033,12 @@ class EventBuffer:
     def _recover_legacy(self, path):
         try:
             self._migrate(path)
-            self._deferred.pop(path, None)
+            self._undefer(path)
         except BufferError:
             log.error("legacy event %s kept for later: event buffer full", path.name)
         except (KeyError, ValueError, TypeError) as e:
             log.error("isolating unreadable legacy event %s: %s", path.name, short(e))
-            self._deferred.pop(path, None)
+            self._undefer(path)
             if path.exists():
                 try:
                     self._archive(path, "corrupt")
@@ -1002,7 +1054,7 @@ class EventBuffer:
             self._retry_at = self.clock() + RECOVERY_RETRY_S
             for path, kind in sorted(pending, key=lambda item: item[1] == "legacy"):
                 if not path.exists():
-                    self._deferred.pop(path, None)
+                    self._undefer(path)
                 elif kind == "legacy":
                     self._recover_legacy(path)
                 elif kind == "sync":
@@ -1035,10 +1087,15 @@ class EventBuffer:
             data = clip.read_bytes()
             clip_info(data)
         if dest not in self._index:
-            if dest.exists() or dest in self._deferred:
+            if dest in self._deferred:
                 raise _Later("canonical entry not recovered yet")
-            if not self.begin(uid, body, created=int(stamp) / 1e9):
-                raise _Later("canonical entry not available yet")
+            if dest.exists():
+                self._recover_entry(dest)
+                if dest not in self._index:
+                    raise _Later("canonical entry not recovered yet")
+            else:
+                if not self.begin(uid, body, created=int(stamp) / 1e9):
+                    raise _Later("canonical entry not available yet")
         current = self._index.get(dest)
         if current is None:
             raise _Later("canonical entry not available")
