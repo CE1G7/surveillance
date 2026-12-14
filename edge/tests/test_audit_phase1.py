@@ -1201,7 +1201,8 @@ def test_p0_3_sync_eio_during_legacy_migration_indexes_and_recovers(tmp_path, cl
     assert job is not None and job.uid == uid
 
 
-def test_p1_7_deferred_recovery_reserves_bytes_and_never_exceeds_max_bytes(tmp_path, clock, mp4, monkeypatch):
+@pytest.mark.parametrize("fail_stat", [False, True])
+def test_p1_7_deferred_recovery_reserves_bytes_and_never_exceeds_max_bytes(tmp_path, clock, mp4, monkeypatch, fail_stat):
     import av
     budget = 65_536
     first = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
@@ -1216,13 +1217,20 @@ def test_p1_7_deferred_recovery_reserves_bytes_and_never_exceeds_max_bytes(tmp_p
 
     real_info = eventbuffer.clip_file_info
     fail_av = {"on": True}
+    real_measure = EventBuffer._entry_disk_bytes
 
     def flaky_info(path):
         if fail_av["on"]:
             raise av.error.OSError(errno.EIO, "transient pyav io error")
         return real_info(path)
 
+    def flaky_measure(self, path, kind="entry"):
+        if fail_stat and fail_av["on"]:
+            return 2 * eventbuffer.SLOT, False
+        return real_measure(self, path, kind)
+
     monkeypatch.setattr(eventbuffer, "clip_file_info", flaky_info)
+    monkeypatch.setattr(EventBuffer, "_entry_disk_bytes", flaky_measure)
     reopened = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
     assert reopened.degraded is True
     assert reopened.used_bytes() <= budget
@@ -1234,7 +1242,7 @@ def test_p1_7_deferred_recovery_reserves_bytes_and_never_exceeds_max_bytes(tmp_p
             admitted += 1
         except BufferError:
             pass
-    assert admitted < 2  # deferred entry's ~37 KiB footprint prevents admitting both 16 KiB alerts
+    assert admitted == (0 if fail_stat else 1)
 
     fail_av["on"] = False
     assert reopened.retry_recovery() is True
@@ -1246,14 +1254,28 @@ def test_p1_7_deferred_recovery_reserves_bytes_and_never_exceeds_max_bytes(tmp_p
 def test_p1_11_confirm_blocked_on_cv_never_admits_after_stop_returns_false(tmp_path, server):
     buf = EventBuffer(tmp_path)
     em = EventManager(buf, None)
-    cv_entered = threading.Event()
-    real_confirm = em.confirm
+    inside_account = threading.Event()
+    release_account = threading.Event()
+    real_account = em._account
 
-    def notify_confirm(*args, **kwargs):
-        cv_entered.set()
-        return real_confirm(*args, **kwargs)
+    def paused_account(*args, **kwargs):
+        inside_account.set()
+        release_account.wait(5)
+        return real_account(*args, **kwargs)
 
-    em.confirm = notify_confirm
+    # Also test blocking right before _cv via _open_window barrier
+    before_cv = threading.Event()
+    release_before_cv = threading.Event()
+    real_open = em._open_window
+
+    def paused_open(*args, **kwargs):
+        res = real_open(*args, **kwargs)
+        before_cv.set()
+        release_before_cv.wait(5)
+        return res
+
+    em._open_window = paused_open
+    em._account = paused_account
     server.raw = raw_config(detection={"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1})
     made = []
 
@@ -1267,33 +1289,30 @@ def test_p1_11_confirm_blocked_on_cv_never_admits_after_stop_returns_false(tmp_p
     hb = Heartbeat(api(), {})
     supervisor = CameraSupervisor(factory, hb, stop_timeout=0.05)
     hb.listeners.append(supervisor.apply)
-    held = False
     try:
         hb.beat()
         (worker,) = made
-        em._cv.acquire()
-        held = True
         worker.framebuffer.set_frame(make_image(0))
-        assert cv_entered.wait(2)
-        time.sleep(0.05)  # let worker reach em._cv.acquire() inside confirm()
-
+        assert before_cv.wait(2)  # deterministic barrier: worker is inside confirm(), before _cv
+        release_before_cv.set()
+        # Let worker enter _cv and pause deterministically inside _account (if snap_ref exists) or hold _cv
         disabled = raw_config(version=3, detection={"confidence_threshold": 0.5, "cooldown_seconds": 20,
                                                     "min_frames": 1})
         camera(disabled, 7)["enabled"] = False
         server.raw = disabled
+        assert inside_account.wait(2)
         hb.beat()
         assert worker.fenced and worker.thread.is_alive()
         assert hb.applied_config_version == 2 and hb.degraded
 
-        em._cv.release()
-        held = False
+        release_account.set()
         worker.thread.join(2)
         assert not worker.thread.is_alive()
         em.stop(timeout=2)
         assert buf.reserve("post") is None
         assert worker.stats["alerts"] == 0 and worker.stats["fenced"] >= 1
     finally:
-        if held:
-            em._cv.release()
+        release_before_cv.set()
+        release_account.set()
         supervisor.stop_all(2)
         em.stop(timeout=2)

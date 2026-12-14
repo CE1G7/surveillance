@@ -117,6 +117,7 @@ class Worker:
         self._config_ok = True       # outcome of that swap
         self.config_error = None     # why the last reconfiguration failed, if it did
         self._lock = threading.RLock()   # state machine: inference thread vs. stop()
+        self._fence_lock = threading.Lock()  # leaf lock: orders _stop.set() with EventManager admission
         self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}", daemon=True)
         self._stop = threading.Event()
         self.max_errors = max(1, int(max_errors))
@@ -145,7 +146,8 @@ class Worker:
         already on disk), candidates are never promoted. The worker is fenced at once:
         a frame still being analysed raises no alert, even when this returns False."""
         deadline = time.monotonic() + max(0.0, timeout)
-        self._stop.set()
+        with self._fence_lock:
+            self._stop.set()
         if self.rtmp_server is not None:
             self.rtmp_server.stop(timeout=timeout)
         if self.thread.is_alive() or self.thread.ident is not None:
@@ -353,6 +355,7 @@ class Worker:
                 kwargs = dict(zone_id=ep.zone_id, config_version=ep.version)
                 if self._confirm_admit:
                     kwargs["admit"] = lambda: not self._stop.is_set()
+                    kwargs["admit_lock"] = self._fence_lock
                 session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames), **kwargs)
                 accepted = session is not None and not getattr(session, "rejected", False)
                 ep.session = session if accepted else _REFUSED

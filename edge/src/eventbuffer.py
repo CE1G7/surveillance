@@ -258,6 +258,7 @@ class EventBuffer:
         self._reserved = 0
         self._deferred = {}           # directory -> "entry" | "legacy" | "sync": recovery to retry (I/O)
         self._deferred_sizes = {}     # directory -> reserved bytes while deferred and not yet indexed
+        self._deferred_unmeasured = set()  # deferred unindexed dirs whose size could not be stat'd
         self._retry_at = 0.0
         self.stats = dict(rejected_alerts=0, evicted=0, dropped_frames=0, archived=0, corrupt=0,
                           linked_frames=0, recovery_io_errors=0, encode_budget_failures=0)
@@ -299,16 +300,21 @@ class EventBuffer:
         return 0
 
     def _entry_disk_bytes(self, path, kind="entry"):
-        """Best-effort byte size of a deferred directory not yet in ``_index``."""
+        """Best-effort byte size of a deferred directory not yet in ``_index``.
+        Returns ``(bytes, measured)``; when ``measured`` is False, capacity is
+        reserved conservatively so new alerts cannot overrun ``max_bytes``."""
         try:
             if kind == "legacy":
                 clip = path / CLIP
                 body = clip.stat().st_size if clip.exists() else 0
             else:
                 body = sum(f.stat().st_size for f in path.iterdir() if f.is_file() and f.name != MANIFEST)
-            return 2 * SLOT + body
+            return 2 * SLOT + body, True
         except OSError:
-            return 2 * SLOT
+            return 2 * SLOT, False
+
+    def _has_unmeasured_deferred(self):
+        return any(p in self._deferred and p not in self._index for p in self._deferred_unmeasured)
 
     def _deferred_hard(self):
         """Disk bytes already committed by unindexed deferred entries so new alerts
@@ -338,6 +344,8 @@ class EventBuffer:
         only what is still free beyond the hard part is counted for them (never more
         than ``max_bytes`` in all)."""
         hard = sum(2 * SLOT + s["bytes"] for s in self._index.values()) + self._deferred_hard() + self._reserved
+        if self._has_unmeasured_deferred():
+            hard = max(hard, self.max_bytes)
         if not margins:
             return hard
         soft = sum(self._output_reserve(s) for s in self._index.values())
@@ -992,13 +1000,20 @@ class EventBuffer:
     def _undefer(self, path):
         self._deferred.pop(path, None)
         self._deferred_sizes.pop(path, None)
+        self._deferred_unmeasured.discard(path)
 
     def _defer(self, path, kind, error):
         self._deferred[path] = kind
         if path not in self._index:
-            self._deferred_sizes[path] = self._entry_disk_bytes(path, kind)
+            size, measured = self._entry_disk_bytes(path, kind)
+            self._deferred_sizes[path] = size
+            if measured:
+                self._deferred_unmeasured.discard(path)
+            else:
+                self._deferred_unmeasured.add(path)
         else:
             self._deferred_sizes.pop(path, None)
+            self._deferred_unmeasured.discard(path)
         self.stats["recovery_io_errors"] += 1
         self._retry_at = self.clock() + RECOVERY_RETRY_S
         log.error("event directory %s kept in place after an I/O error (degraded, retried in %.0fs): %s",

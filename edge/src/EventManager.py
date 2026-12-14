@@ -34,6 +34,7 @@ frames may only use the budget minus ``alert_reserve_bytes``, which is kept for
 the snapshots of new alerts, and the persistence thread always writes pending
 alerts before evidence frames.
 """
+import contextlib
 import logging
 import os
 import threading
@@ -218,14 +219,14 @@ class EventManager:
     # --- decisions from the worker (inference thread: no disk, no network) -----------
 
     def confirm(self, camera_id: int, framebuffer, detections: list[Frame], *, zone_id: str | None = None,
-                config_version: int | None = None, admit=None) -> Session:
+                config_version: int | None = None, admit=None, admit_lock=None) -> Session:
         """Accept a confirmed episode. Never raises: the inference loop must go on.
 
         ``detections`` are the hits that confirmed it, oldest first (the first one
         is ``detected_at``); ``zone_id`` and ``config_version`` are those of the
-        configuration the decision was taken under. Optional ``admit`` is checked
-        atomically under ``_cv`` right before enqueueing, so a fenced worker never
-        admits an alert after ``stop()`` has set its fence."""
+        configuration the decision was taken under. Optional ``admit`` (guarded by
+        optional leaf lock ``admit_lock``) is checked atomically with enqueueing
+        under ``_cv``, so a fenced worker never admits an alert after ``stop()``."""
         session = Session(uuid.uuid4(), camera_id, framebuffer,
                           detections[-1].id if detections else -1, self.monotonic())
         if admit is not None and not admit():
@@ -258,14 +259,13 @@ class EventManager:
             session.rejected = True
             self.stats["lost_alerts"] += 1
             return session
+        dropped_snap = False
+        fenced = False
         with self._cv:
             if not self._accepting:
                 session.rejected = True
                 self.stats["lost_alerts"] += 1
                 log.error("event %s refused: shutting down", session.uid)
-            elif admit is not None and not admit():
-                session.rejected = True
-                log.info("event %s refused: camera %s fenced before admission", session.uid, camera_id)
             elif len(self._pending) >= self.max_pending_sessions:
                 session.rejected = True
                 self.stats["lost_alerts"] += 1
@@ -273,21 +273,37 @@ class EventManager:
                 log.error("event %s refused: %d alerts already waiting for the disk", session.uid,
                           len(self._pending))
             else:
-                if snap_ref is not None and not self._account(snap_ref, priority=True):
-                    # Not even the alert reserve has room: the alert goes on without it.
-                    framebuffer.unpin([snap_ref])
-                    snap_ref = None
-                    self.stats["dropped_snapshots"] += 1
-                    log.warning("event %s: snapshot dropped, persistence queue full", session.uid)
-                self._pending.add(session)
-                self._alerts.append(("begin", session, (body, best_frame, best, snap_ref, fps)))
-                if window is not None:
-                    session.window = window
-                    self._windows.append(session)
-                for frame in frames:
-                    self._enqueue(session, ("image", frame))
-                self._cv.notify_all()
-                return session
+                accounted_snap = None
+                if snap_ref is not None:
+                    if self._account(snap_ref, priority=True):
+                        accounted_snap = snap_ref
+                    else:
+                        # Not even the alert reserve has room: the alert goes on without it.
+                        framebuffer.unpin([snap_ref])
+                        snap_ref = None
+                        self.stats["dropped_snapshots"] += 1
+                        dropped_snap = True
+                with (admit_lock if admit_lock is not None else contextlib.nullcontext()):
+                    if admit is not None and not admit():
+                        fenced = True
+                        session.rejected = True
+                        if accounted_snap is not None:
+                            self._unaccount(accounted_snap)
+                    else:
+                        self._pending.add(session)
+                        self._alerts.append(("begin", session, (body, best_frame, best, snap_ref, fps)))
+                        if window is not None:
+                            session.window = window
+                            self._windows.append(session)
+                        for frame in frames:
+                            self._enqueue(session, ("image", frame))
+                        self._cv.notify_all()
+        if dropped_snap:
+            log.warning("event %s: snapshot dropped, persistence queue full", session.uid)
+        if not session.rejected:
+            return session
+        if fenced:
+            log.info("event %s refused: camera %s fenced before admission", session.uid, camera_id)
         self._release_window(window)
         if snap_ref is not None:
             framebuffer.unpin([snap_ref])
