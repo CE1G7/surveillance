@@ -1,57 +1,84 @@
-import logging
 import os
-import signal
-import threading
+from pathlib import Path
 
-from framebuffer import FrameBuffer
-from inference import Recognize
-from worker import Worker
-from streaming import RTMPServer
-from eventbuffer import EventBuffer
-from eventemitter import EdgeApi, EventEmitter
-from heartbeat import Heartbeat
-from EventManager import EventManager
-from utils import require
+# Configuration first: every module below may read the environment at import time.
+# A variable already exported wins over the file. Exception: OPENCV_FFMPEG_CAPTURE_OPTIONS
+# is forced by streaming.py for the RTMP listener, whatever .env says.
+from dotenv import load_dotenv
+
+load_dotenv(os.environ.get("EDGE_ENV_FILE") or Path(__file__).resolve().parent.parent / ".env")
+os.environ["YOLO_AUTOINSTALL"] = "False"  # never pip-install from inside the service
+
+import logging  # noqa: E402
+import signal  # noqa: E402
+import threading  # noqa: E402
+
+from config import ConfigError, ConfigStore, DEFAULT_CACHE, heartbeat_seconds, parse_override  # noqa: E402
+from eventbuffer import EventBuffer  # noqa: E402
+from eventemitter import EdgeApi, EventEmitter  # noqa: E402
+from EventManager import EventManager  # noqa: E402
+from heartbeat import Heartbeat  # noqa: E402
+from supervisor import DRONE_STREAM, CameraSupervisor  # noqa: E402
+from utils import require  # noqa: E402
 
 log = logging.getLogger("edge")
 
 # Docker sends SIGKILL 10 s after SIGTERM by default: stay below that in total.
 STOP_TIMEOUT_S = float(os.environ.get("EDGE_STOP_TIMEOUT_S", "8"))
+RTMP_URL = os.environ.get("RTMP_URL", "rtmp://0.0.0.0:1935/live/stream")
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    edgeApi = EdgeApi(require("API_URL"),require("EDGE_API_KEY"))
-    heartbeat = Heartbeat(edgeApi,{})
+    api = EdgeApi(require("API_URL"), require("EDGE_API_KEY"))
+    try:
+        override = parse_override(os.environ.get("CAMERA_ID"))
+    except ConfigError as e:
+        raise SystemExit(str(e)) from None
+    interval = heartbeat_seconds(os.environ.get("HEARTBEAT_SECONDS"))
+    store = ConfigStore(os.environ.get("EDGE_CONFIG_CACHE", DEFAULT_CACHE))
+    heartbeat = Heartbeat(api, {}, interval, store=store)
     # EVENT_BUFFER_MAX / EVENT_BUFFER_MAX_BYTES bound entries and bytes on disk.
     event_buffer = EventBuffer(os.environ.get("EVENT_BUFFER_DIR", "event_buffer"))
-    event_emitter = EventEmitter(edgeApi, event_buffer)
+    event_emitter = EventEmitter(api, event_buffer)
     event_manager = EventManager(event_buffer, heartbeat)
     event_manager.start()
     event_emitter.start()
-    drone_worker = Worker(eventmanager=event_manager, camera_id=2,rtmp_url="rtmp://0.0.0.0:1935/live/stream")
-    #camera1_worker = Worker(eventmanager=event_manager, camera_id="cam1")
-    #camera2_worker = Worker(eventmanager=event_manager, camera_id="cam2")
-    workers = [drone_worker]
-    heartbeat.cameras = {w.camera_id: w.framebuffer for w in workers}
-    heartbeat.start()
-    for w in workers:
-        w.start()
+
+    from inference import Recognize
+    from worker import Worker
+    recognizer = Recognize()  # one detector per process, shared by the cameras
+
+    def make_worker(runtime, source):
+        if source[0] == DRONE_STREAM:
+            return Worker(event_manager, runtime.camera.id, rtmp_url=RTMP_URL, recognizer=recognizer,
+                          runtime=runtime)
+        log.warning("camera %s: RTSP ingestion is not available in this build", runtime.camera.id)
+        return None
+
+    supervisor = CameraSupervisor(make_worker, heartbeat, override=override,
+                                  serve_fixed=os.environ.get("EDGE_SERVE_FIXED", "0") == "1")
+    heartbeat.listeners.append(supervisor.apply)
+    if not heartbeat.load_offline():
+        log.warning("no stored configuration: waiting for the API (degraded, no camera attributed)")
+    heartbeat.start()  # first beat now: downloads the configuration when needed
 
     stopping = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())
     stopping.wait()
-    shutdown(workers, event_manager, event_emitter, STOP_TIMEOUT_S)
+    shutdown(supervisor, event_manager, event_emitter, STOP_TIMEOUT_S, heartbeat)
 
 
-def shutdown(workers, event_manager, event_emitter, timeout):
-    """Stop admission and capture, seal open episodes, persist what is queued and
-    drain encoder and network within ``timeout``. The rest resumes on restart."""
+def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None):
+    """Stop configuration changes, admission and capture, seal open episodes,
+    persist what is queued and drain encoder and network within ``timeout``.
+    The rest resumes on restart."""
     budget = timeout / 4
     log.info("stopping (budget %.1fs)", timeout)
-    for w in workers:
-        w.stop(timeout=budget)
+    if heartbeat is not None:
+        heartbeat.stop(timeout=min(1.0, budget))
+    supervisor.stop_all(timeout=budget)
     event_manager.stop(timeout=budget)
     event_emitter.stop(timeout=budget)
     log.info("stopped")

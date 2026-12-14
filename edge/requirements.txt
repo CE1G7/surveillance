@@ -1,5 +1,9 @@
-ultralytics
+# Runtime of the edge service and its CPU-only CI (Python 3.12, amd64 and arm64).
+# No TensorRT, ONNX or export tooling here: those live in separate Jetson profiles.
+ultralytics==8.4.210  # tracking.py adapts to this tracker API (BOTSORT/BYTETracker args, idx column)
 numpy
 opencv-python
 av
 requests
+python-dotenv==1.2.1  # edge/.env is loaded by main.py
+lap==0.5.12           # linear assignment of the trackers; pinned so Ultralytics never installs it at import

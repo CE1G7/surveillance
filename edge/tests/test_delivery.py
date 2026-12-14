@@ -391,7 +391,7 @@ def test_worker_to_api_end_to_end(http, tmp_path):
             if i == 2:  # confirmed at the second hit: the alert goes out before the episode ends
                 wait_until(lambda: len(server.created) == 1)
                 assert server.events[server.created[0]]["clip"] is None
-        worker.flush()
+        assert worker.stop(timeout=1)  # end of the episode; the window records its post-roll
         wait_until(lambda: server.events[server.created[0]]["clip"] is not None)
         wait_until(lambda: len(buffer) == 0)
     finally:

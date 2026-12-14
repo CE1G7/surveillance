@@ -67,8 +67,14 @@ class EdgeApi:
             time.sleep(delay)
         raise AssertionError("unreachable")
 
-    def get_config(self) -> dict:
-        return self.request("GET", f"{EDGE_PREFIX}/config").json()
+    def get_config(self, version: int | None = None) -> dict | None:
+        """The configuration, or None on ``304 Not Modified`` for ``version`` (whose
+        quoted ETag is sent as ``If-None-Match``); a 304 body is never parsed."""
+        headers = {"If-None-Match": f'"{int(version)}"'} if version is not None else {}
+        response = self.request("GET", f"{EDGE_PREFIX}/config", headers=headers)
+        if response.status_code == 304:
+            return None
+        return response.json()
 
     def heartbeat(self, config_version: int | None, uptime_seconds: int, cameras: list[dict]) -> dict:
         body = {"config_version": config_version, "uptime_seconds": uptime_seconds, "cameras": cameras}

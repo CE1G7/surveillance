@@ -1,138 +1,228 @@
+"""Inference loop of one camera.
+
+Per new analysed frame: detector (input threshold ``EDGE_CONF_LOW``) -> tracker of
+this camera and stream epoch -> zones -> temporal state machine -> decisions for
+the EventManager. Disk, encoder and network never run here, so none of them can
+hold up the next frame.
+
+The applied configuration is an immutable :class:`CameraRuntime` swapped in only
+*between* frames: the frame being analysed finishes under the snapshot it started
+with, and its decisions carry that snapshot's ``config_version``.
+"""
 import logging
-import os
 import queue
 import threading
+import time
+from dataclasses import dataclass
 
-from data import Frame, Obj
+from config import CameraConfig, Detection, EdgeConfig
+from data import Frame
 from EventManager import EventManager
+from episodes import EpisodeMachine, Params
 from framebuffer import FrameBuffer
-from inference import Recognize
-from streaming import RTMPServer
+from tracking import TRACK_HIGH, CameraTracker, Detections
+from zones import ZoneMap
 
 log = logging.getLogger(__name__)
 
-# An episode ends after more than this many analysed frames without a person,
-# or more than this many 1 s waits without any new frame.
-MAX_FRAMES_WITHOUT_PERSON = 20
-MAX_STALE_TIMEOUTS = 10
+POLL_SECONDS = 0.25   # wait for a frame at most this long, then run the timers
+ANNOTATE_CONF = TRACK_HIGH  # boxes drawn in the recording (weak ones only feed the tracker)
 
 
-def default_min_frames() -> int:
-    return max(1, int(os.environ.get("EDGE_MIN_FRAMES", "1")))
+@dataclass(frozen=True)
+class CameraRuntime:
+    """Everything a worker decides with, from one applied configuration version."""
+    version: int | None
+    camera: CameraConfig
+    detection: Detection
+    zonemap: ZoneMap
+    params: Params
+
+
+def runtime_for(config: EdgeConfig, camera_id: int, kind: str | None = None, **param_overrides) -> CameraRuntime:
+    """The runtime of ``camera_id`` under ``config``. ``kind`` overrides the camera's
+    kind (a drone stream filed under a fixed camera keeps drone semantics only if asked)."""
+    cam = config.camera(camera_id)
+    if cam is None:
+        raise KeyError(camera_id)
+    kind = kind or cam.kind
+    zonemap = ZoneMap(kind, cam.zones)
+    return CameraRuntime(config.version, cam, config.detection, zonemap,
+                         Params.for_camera(config.detection, kind, **param_overrides))
+
+
+def default_runtime(camera_id, kind="drone", min_frames=3, confidence_threshold=0.5, cooldown_s=20.0,
+                    zones=(), version=None, **param_overrides) -> CameraRuntime:
+    """A runtime without an API configuration (tests, tools)."""
+    detection = Detection(confidence_threshold, cooldown_s, int(min_frames))
+    cam = CameraConfig(camera_id, f"camera-{camera_id}", kind, 0, True, None, None,
+                       None if zones is None else tuple(zones))
+    return CameraRuntime(version, cam, detection, ZoneMap(kind, cam.zones),
+                         Params.for_camera(detection, kind, **param_overrides))
 
 
 class Worker:
-    """Inference loop of one camera. It only decides: confirmation, recording and
-    delivery belong to the EventManager, so neither disk, encoder nor network can
-    hold up the next frame."""
-
-    def __init__(self, eventmanager: EventManager, camera_id: int, rtmp_url: str,
-                 recognizer: Recognize | None = None, framebuffer: FrameBuffer | None = None,
-                 min_frames: int | None = None):
-        self.recognizer = recognizer or Recognize()
-        # No second model: frames between analysed ones are recorded without boxes.
-        self.framebuffer = framebuffer or FrameBuffer(camera_id=camera_id)
-        self.rtmp_server = RTMPServer(self.framebuffer, rtmp_url)
-        self.eventmanager = eventmanager
-        self.min_frames = default_min_frames() if min_frames is None else max(1, int(min_frames))
-        self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}")
-        self._stop = threading.Event()
-        self._episode = threading.Lock()
-        self.detections = []   # unconfirmed candidate hits: metadata and boxes, never images
-        self.session = None    # the confirmed episode's alert, if any
-        self.steps_since_valid_detection = 0
-        self.stale_count = 0
+    def __init__(self, eventmanager: EventManager, camera_id: int, rtmp_url: str | None = None,
+                 recognizer=None, framebuffer: FrameBuffer | None = None, min_frames: int | None = None, *,
+                 runtime: CameraRuntime | None = None, tracker=None, monotonic=time.monotonic,
+                 poll_s: float = POLL_SECONDS):
+        if runtime is None:
+            runtime = default_runtime(camera_id, min_frames=3 if min_frames is None else max(1, int(min_frames)))
+        if runtime.camera.id != camera_id:
+            raise ValueError(f"runtime of camera {runtime.camera.id} given to worker {camera_id}")
+        if recognizer is None:
+            from inference import Recognize
+            recognizer = Recognize()
+        self.recognizer = recognizer
         self.camera_id = camera_id
+        self.kind = runtime.zonemap.kind
+        self.framebuffer = framebuffer or FrameBuffer(camera_id=camera_id)
+        self.rtmp_server = None
+        if rtmp_url is not None:
+            from streaming import RTMPServer
+            self.rtmp_server = RTMPServer(self.framebuffer, rtmp_url)
+        self.eventmanager = eventmanager
+        self.monotonic = monotonic
+        self.poll_s = poll_s
+        self.tracker = tracker or CameraTracker(camera_id, self.kind)
+        self.runtime = runtime
+        self.machine = EpisodeMachine(camera_id, runtime.zonemap, runtime.params, runtime.version)
+        self._warn(runtime)
+        self._pending = None
+        self._config_lock = threading.Lock()
+        self._lock = threading.RLock()   # state machine: inference thread vs. stop()
+        self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}", daemon=True)
+        self._stop = threading.Event()
+        self.stats = dict(frames=0, analysed=0, repeated=0, stale=0, alerts=0, refused=0, config_swaps=0)
+
+    # --- lifecycle --------------------------------------------------------------------
 
     def start(self):
         self.thread.start()
-        self.rtmp_server.start()
+        if self.rtmp_server is not None:
+            self.rtmp_server.start()
 
     def stop(self, timeout: float = 5.0) -> bool:
-        """Stop within ``timeout``: a confirmed episode is sealed (its alert is
-        already on disk), unconfirmed candidates are not promoted."""
+        """Stop within ``timeout``: confirmed episodes are sealed (their alerts are
+        already on disk), candidates are never promoted."""
         self._stop.set()
-        self.rtmp_server.stop(timeout=timeout)
-        self.thread.join(timeout)
+        if self.rtmp_server is not None:
+            self.rtmp_server.stop(timeout=timeout)
+        if self.thread.is_alive() or self.thread.ident is not None:
+            self.thread.join(timeout)
         if self.thread.is_alive():
             log.warning("camera %s: inference still busy at shutdown", self.camera_id)
-            return False  # the loop seals the episode itself when it returns
-        self._end_episode()
+            return False  # the loop seals the episodes itself when it returns
+        self._close()
         return True
 
-    def _should_flush(self) -> bool:
-        if not self.detections and self.session is None:
-            return False
-        return (self.steps_since_valid_detection > MAX_FRAMES_WITHOUT_PERSON
-                or self.stale_count > MAX_STALE_TIMEOUTS)
+    def apply_config(self, runtime: CameraRuntime):
+        """Called from the configuration thread; takes effect before the next frame."""
+        if runtime.camera.id != self.camera_id:
+            raise ValueError(f"runtime of camera {runtime.camera.id} given to worker {self.camera_id}")
+        with self._config_lock:
+            self._pending = runtime
+
+    # --- loop ----------------------------------------------------------------------------
 
     def _run(self):
         try:
             while not self._stop.is_set():
-                if self._should_flush():
-                    self.flush()
+                self._apply_pending()
+                self.tick()
                 try:
-                    frame = self.framebuffer.get_frame(timeout=1)
+                    frame = self.framebuffer.get_frame(timeout=self.poll_s)
                 except queue.Empty:
-                    self.stale_count += 1
                     continue
-                self.stale_count = 0
                 self.process(frame)
         finally:
-            self._end_episode()
+            self._close()
+
+    def tick(self, now: float | None = None):
+        """Timers without a new frame: stable exits expire even if the stream stops."""
+        with self._lock:
+            self._execute(self.machine.tick(self.monotonic() if now is None else now))
+
+    def _apply_pending(self):
+        with self._config_lock:
+            runtime, self._pending = self._pending, None
+        if runtime is None or runtime is self.runtime:
+            return
+        with self._lock:
+            decisions = self.machine.reconfigure(runtime.zonemap, runtime.params, runtime.version,
+                                                 self.monotonic())
+            self.runtime = runtime
+            self.stats["config_swaps"] += 1
+            self._execute(decisions)
+        self._warn(runtime)
+        log.info("camera %s: configuration v%s applied", self.camera_id, runtime.version)
+
+    def _warn(self, runtime):
+        if runtime.zonemap.warning:
+            log.warning("camera %s: %s", self.camera_id, runtime.zonemap.warning)
+        if runtime.camera.zones_error:
+            log.warning("camera %s: zone configuration rejected (%s)", self.camera_id, runtime.camera.zones_error)
 
     def process(self, frame: Frame):
-        objs = []
-        for r in self.recognizer.recognize(frame.image) or []:
-            for box in r.boxes:
-                bcls = int(box.cls[0])
-                if bcls == 0:
-                    x1, y1, x2, y2 = box.xyxy[0].tolist()
-                    objs.append(Obj(x1, y1, x2, y2, bcls, float(box.conf[0])))
-        if objs:
-            self.steps_since_valid_detection = 0
-            self._hit(frame, objs)
+        """One frame. A repeated frame (or a late one of an old epoch) is neither
+        analysed nor counted."""
+        self._apply_pending()
+        self.stats["frames"] += 1
+        meta = getattr(frame, "meta", None)
+        if meta is not None:
+            epoch, frame_id, now, size = meta.stream_epoch, meta.frame_id, meta.captured_mono, meta.size
         else:
-            self.steps_since_valid_detection += 1
-        # The result belongs to exactly this capture. Reported after the episode
-        # decision, so a recording never sees a hit before its episode does.
-        annotate = getattr(self.framebuffer, "annotate", None)
-        if annotate is not None and getattr(frame, "meta", None) is not None:
-            self._call(annotate, frame.meta, objs)
-
-    def _hit(self, frame: Frame, objs):
-        # No BGR image in the episode history: the evidence is the JPEG ring (P1-01).
-        hit = Frame(frame.id, None, objs, frame.ts, meta=getattr(frame, "meta", None))
-        with self._episode:
-            if self.session is not None:
-                self._call(self.eventmanager.extend, self.session, hit)
+            epoch, frame_id, now = 0, frame.id, self.monotonic()
+            h, w = frame.image.shape[:2]
+            size = (w, h)
+        if not self.tracker.accepts(epoch, frame_id):
+            self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
+            return
+        results = self.recognizer.recognize(frame.image)
+        detections = results if isinstance(results, Detections) else Detections.from_results(results)
+        with self._lock:
+            result = self.tracker.update(self.camera_id, epoch, frame_id, now, detections, frame.image, size)
+            if result is None:
                 return
-            self.detections.append(hit)
-            if len(self.detections) >= self.min_frames:
-                candidates, self.detections = self.detections, []
-                session = self._call(self.eventmanager.confirm, self.camera_id, self.framebuffer, candidates)
-                self.session = _REFUSED if session is None else session
+            self.stats["analysed"] += 1
+            self._execute(self.machine.observe(frame, size, result.tracked, now))
+        # The result belongs to exactly this capture. Reported after the decision,
+        # so a recording never sees a hit before its episode does.
+        annotate = getattr(self.framebuffer, "annotate", None)
+        if annotate is not None and meta is not None:
+            objs = [o for o in result.objs if (o.conf or 0) >= ANNOTATE_CONF]
+            self._call(annotate, meta, objs)
 
-    def flush(self):
-        self._end_episode()
-        self.steps_since_valid_detection = 0
-        self.stale_count = 0
+    def _execute(self, decisions):
+        em = self.eventmanager
+        for d in decisions:
+            ep = d.episode
+            if d.kind == "confirm":
+                session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames),
+                                     zone_id=ep.zone_id, config_version=ep.version)
+                ep.session = _REFUSED if session is None else session
+                self.stats["alerts" if session is not None else "refused"] += 1
+            elif d.kind == "extend":
+                if ep.session is not None and ep.session is not _REFUSED:
+                    self._call(em.extend, ep.session, d.frames[0])
+            elif d.kind == "exit":
+                if ep.session is not None and ep.session is not _REFUSED:
+                    session, ep.session = ep.session, None
+                    self._call(em.finish, session)
 
-    def _end_episode(self):
-        with self._episode:
-            session, self.session = self.session, None
-            candidates, self.detections = self.detections, []
-        if session is not None and session is not _REFUSED:
-            self._call(self.eventmanager.finish, session)
-        elif candidates:
-            log.debug("camera %s: %d unconfirmed hits discarded", self.camera_id, len(candidates))
+    def _close(self):
+        with self._lock:
+            self._execute(self.machine.close(self.monotonic()))
 
-    def _call(self, method, *args):
+    def _call(self, method, *args, **kwargs):
         try:
-            return method(*args)
+            return method(*args, **kwargs)
         except Exception:
             log.exception("camera %s: %s failed", self.camera_id, getattr(method, "__name__", method))
             return None
+
+    def metrics(self) -> dict:
+        return dict(self.stats, tracker=dict(self.tracker.stats), episodes=self.machine.metrics())
 
 
 _REFUSED = object()  # confirmation failed: keep the episode, do not re-alert it

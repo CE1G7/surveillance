@@ -445,8 +445,8 @@ def test_p1_03_hostile_timeline_decodes_with_exact_pts_duration_and_boxes(tmp_pa
 # --- P1-01: a long episode with a stalled encoder and no network ---------------------------------
 
 def test_p1_01_long_episodes_stalled_encoder_and_network_down_stay_bounded(tmp_path, http, monkeypatch):
-    from test_worker import FakeBox, FakeResult, FakeRtmpServer
-    from worker import Worker
+    from tracking import Detections
+    from worker import Worker, default_runtime
 
     http({("POST", ""): [requests.ConnectionError("network down")]})
     queue = Encoder(max_jobs=2, max_bytes=1_000_000)  # never started: the encoder is stalled
@@ -457,10 +457,11 @@ def test_p1_01_long_episodes_stalled_encoder_and_network_down_stay_bounded(tmp_p
 
     class Detector:
         def recognize(self, image):
-            return [FakeResult([FakeBox(0 if present["on"] else 2)])]
+            # A person when present, else a car (not a person): the real tracker runs.
+            return Detections([[10, 10, 40, 70]], [0.9], [0 if present["on"] else 2])
 
-    worker = Worker(rig.manager, 1, "", recognizer=Detector(), framebuffer=rig.fb, min_frames=3)
-    worker.rtmp_server = FakeRtmpServer()
+    worker = Worker(rig.manager, 1, recognizer=Detector(), framebuffer=rig.fb,
+                    runtime=default_runtime(1, min_frames=3), monotonic=rig.mono)
     emitter = EventEmitter(EdgeApi("http://proxy", KEY), rig.buffer, clock=rig.wall, rand=lambda: 1.0)
     peaks = dict(resident=0, outside=0, ring=0, frames=0, queue_bytes=0, disk=0, jobs=0, enc_bytes=0)
     on_disk_peak = 0
@@ -472,8 +473,7 @@ def test_p1_01_long_episodes_stalled_encoder_and_network_down_stay_bounded(tmp_p
         rig.capture(image, 0.1)
         if i % 4:  # inference slower than capture: one frame in four is never analysed
             worker.process(rig.fb.get_frame(timeout=0))
-            if worker._should_flush():
-                worker.flush()
+        worker.tick()  # stable exits expire on the monotonic timer
         if i % 5 == 0:
             rig.manager.record_once()
             m = rig.manager.metrics()
@@ -493,9 +493,10 @@ def test_p1_01_long_episodes_stalled_encoder_and_network_down_stay_bounded(tmp_p
         if i % 100 == 0:
             on_disk_peak = max(on_disk_peak, sum(f.stat().st_size for f in rig.buffer.dir.rglob("*")
                                                  if f.is_file()))
-        # Zero BGR arrays in the episode history (BUG-08).
-        assert all(d.image is None for d in worker.detections) and len(worker.detections) < 3
-    worker.flush()
+        # Zero BGR arrays in the episode history (BUG-08); candidacies stay within N-of-M.
+        votes = [v for c in worker.machine.candidates.values() for v in c.votes]
+        assert all(hit is None or hit.image is None for _, hit in votes) and len(votes) <= 5
+    worker.stop()
     rig.mono.advance(10)
     rig.pump()
 

@@ -121,20 +121,29 @@ class FakeFrameBuffer:
     last_frame_at = None
 
 
-def test_heartbeat_reports_cameras_and_stores_latest_config_version(http):
+CONFIG_V7 = {"version": 7, "cameras": [
+    {"id": 2, "name": "Drone", "kind": "drone", "area_id": 1, "enabled": True, "rtsp_url": None,
+     "stream_path": "camera-2", "zones": []}],
+    "detection": {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 3}, "retention_days": 90}
+
+
+def test_heartbeat_reports_cameras_applied_version_and_uptime(http):
     import time
-    fake = http({("POST", "/edge/heartbeat"): [FakeResponse(200, {"latest_config_version": 7, "config_changed": True})]})
+    fake = http({("POST", "/edge/heartbeat"): [FakeResponse(200, {"latest_config_version": 7, "config_changed": True})],
+                 ("GET", "/edge/config"): [FakeResponse(200, CONFIG_V7)]})
     live, idle = FakeFrameBuffer(), FakeFrameBuffer()
     live.last_frame_at = time.monotonic()
     hb = Heartbeat(api(), {2: live, 1: idle})
 
     hb.beat()
 
-    assert hb.config_version == 7
+    assert hb.latest_config_version == 7 and hb.applied_config_version == 7 and hb.config_version == 7
     body = fake.calls[0][2]["json"]
-    assert body["config_version"] == 0  # what the edge had before this beat
+    assert body["config_version"] is None  # nothing applied before this beat
+    assert isinstance(body["uptime_seconds"], int) and body["uptime_seconds"] >= 0
     assert body["cameras"] == [{"camera_id": 2, "streaming": True},
                                {"camera_id": 1, "streaming": False}]  # no frames yet
+    assert "If-None-Match" not in fake.calls[1][2]["headers"]  # no valid copy yet
 
 
 def test_heartbeat_api_down_is_raised_for_the_loop_to_log(http):
@@ -142,7 +151,7 @@ def test_heartbeat_api_down_is_raised_for_the_loop_to_log(http):
     hb = Heartbeat(api(), {})
     with pytest.raises(requests.ConnectionError):
         hb.beat()
-    assert hb.config_version == 0
+    assert hb.applied_config_version is None and hb.latest_config_version is None and hb.degraded
 
 
 # --- EventManager: building the API's EdgeEventCreate ----------------------

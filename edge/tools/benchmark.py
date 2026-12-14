@@ -477,9 +477,85 @@ def historical_source():
                            "of c16a24c:edge/src (git archive c16a24c edge/src | tar -x -C DIR)")
 
 
+MAX_FRAMES_WITHOUT_PERSON = 20  # c16a24c worker: the episode closed on the 21st empty frame
+MAX_STALE_TIMEOUTS = 10         # ... or on the 11th 1 s wait without a frame
+
+
+class HistoricalWorker:
+    """The c16a24c/1B episode rule, frozen for the 0B reference: every analysed frame
+    with a person is a hit, ``min_frames`` hits confirm, and the episode closes after
+    more than 20 analysed frames without a person or more than 10 empty 1 s waits.
+    The live worker (1C tracking, zones and N-of-M) is deliberately not used here, so
+    the historical replay stays reproducible."""
+
+    def __init__(self, eventmanager, framebuffer, recognizer, min_frames=1):
+        self.eventmanager = eventmanager
+        self.framebuffer = framebuffer
+        self.recognizer = recognizer
+        self.min_frames = max(1, int(min_frames))
+        self._stop = threading.Event()
+        self.detections = []
+        self.session = None
+        self.steps_since_valid_detection = 0
+        self.stale_count = 0
+
+    def _should_flush(self):
+        if not self.detections and self.session is None:
+            return False
+        return (self.steps_since_valid_detection > MAX_FRAMES_WITHOUT_PERSON
+                or self.stale_count > MAX_STALE_TIMEOUTS)
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                if self._should_flush():
+                    self.flush()
+                try:
+                    frame = self.framebuffer.get_frame(timeout=1)
+                except queue.Empty:
+                    self.stale_count += 1
+                    continue
+                self.stale_count = 0
+                self.process(frame)
+        finally:
+            self._end_episode()
+
+    def process(self, frame):
+        from data import Frame, Obj
+
+        objs = []
+        for r in self.recognizer.recognize(frame.image) or []:
+            for box in r.boxes:
+                if int(box.cls[0]) == 0:
+                    x1, y1, x2, y2 = np.asarray(box.xyxy).reshape(-1, 4)[0].tolist()
+                    objs.append(Obj(x1, y1, x2, y2, 0, float(box.conf[0])))
+        if not objs:
+            self.steps_since_valid_detection += 1
+            return
+        self.steps_since_valid_detection = 0
+        hit = Frame(frame.id, None, objs, frame.ts)
+        if self.session is not None:
+            self.eventmanager.extend(self.session, hit)
+            return
+        self.detections.append(hit)
+        if len(self.detections) >= self.min_frames:
+            candidates, self.detections = self.detections, []
+            self.session = self.eventmanager.confirm(1, self.framebuffer, candidates)
+
+    def flush(self):
+        self._end_episode()
+        self.steps_since_valid_detection = 0
+        self.stale_count = 0
+
+    def _end_episode(self):
+        session, self.session = self.session, None
+        self.detections = []
+        if session is not None:
+            self.eventmanager.finish(session)
+
+
 def closure_probe():
-    """Exercise _run with queue.Empty, recording the first real flush boundary."""
-    from worker import Worker
+    """Exercise the historical loop with queue.Empty, recording the first flush boundary."""
     from data import Frame, Obj
 
     results = {}
@@ -499,8 +575,7 @@ def closure_probe():
             results[kind] = count
             w._stop.set()
 
-        w = Worker(None, 0, "", SimpleNamespace(recognize=lambda im: []),
-                   SimpleNamespace(get_frame=get_frame))
+        w = HistoricalWorker(None, SimpleNamespace(get_frame=get_frame), SimpleNamespace(recognize=lambda im: []))
         w.detections.append(Frame(0, None, [Obj(0, 0, 1, 1, 0, .9)]))
         w.flush = flush
         w._run()
@@ -846,14 +921,9 @@ class TraceSource:
         event["close_s"] = self.now
 
     def play(self):
-        from worker import Worker
-
         # Historical rule: one hit confirms; the episode closes at the original boundaries.
-        self.worker = Worker(self, 1, "", recognizer=self, framebuffer=self, min_frames=1)
-        self.worker.rtmp_server = SimpleNamespace(stop=lambda **kw: None)
-        self.worker.thread = SimpleNamespace(join=lambda *a: None, is_alive=lambda: False)
+        self.worker = HistoricalWorker(self, self, self, min_frames=1)
         self.worker._run()
-        self.worker.stop()
         if self.index != len(self.frames) or not self.worker._stop.is_set():
             raise RuntimeError("trace replay failed")
         if sum(e["hits"] for e in self.events) != sum(bool(f["boxes"]) for f in self.frames):

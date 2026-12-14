@@ -193,8 +193,13 @@ class EventManager:
 
     # --- decisions from the worker (inference thread: no disk, no network) -----------
 
-    def confirm(self, camera_id: int, framebuffer, detections: list[Frame]) -> Session:
-        """Accept a confirmed episode. Never raises: the inference loop must go on."""
+    def confirm(self, camera_id: int, framebuffer, detections: list[Frame], *, zone_id: str | None = None,
+                config_version: int | None = None) -> Session:
+        """Accept a confirmed episode. Never raises: the inference loop must go on.
+
+        ``detections`` are the hits that confirmed it, oldest first (the first one
+        is ``detected_at``); ``zone_id`` and ``config_version`` are those of the
+        configuration the decision was taken under."""
         session = Session(uuid.uuid4(), camera_id, framebuffer,
                           detections[-1].id if detections else -1, self.monotonic())
         window = snap_ref = None
@@ -205,8 +210,9 @@ class EventManager:
                 "detected_at": iso(detections[0].ts),
                 "confidence": clamp(best.conf if best.conf is not None else 0.0),
                 "bbox": normalised_bbox(best, frame_size(best_frame)),
-                "zone_id": None,  # zones arrive in 1C
-                "config_version": int(getattr(self.heartbeat, "config_version", 0) or 0),
+                "zone_id": zone_id,
+                "config_version": int(config_version if config_version is not None
+                                      else getattr(self.heartbeat, "config_version", 0) or 0),
                 "snapshot_base64": None,
             }
             fps = float(getattr(framebuffer, "fps", 0) or 24)
