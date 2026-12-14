@@ -2,8 +2,7 @@
  * Server-Sent Events over fetch(). The browser's EventSource can't send an
  * Authorization header, which /api/v1/events/stream requires.
  */
-export interface SseMessage {
-  id?: string;
+interface SseMessage {
   event?: string;
   data: string;
 }
@@ -12,7 +11,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let msg: Partial<SseMessage> & { data?: string } = {};
+  let msg: Partial<SseMessage> = {};
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -23,7 +22,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
         const line = buffer.slice(0, nl).replace(/\r$/, "");
         buffer = buffer.slice(nl + 1);
         if (line === "") {                       // blank line ends a message
-          if (msg.data !== undefined) yield { id: msg.id, event: msg.event, data: msg.data };
+          if (msg.data !== undefined) yield { event: msg.event, data: msg.data };
           msg = {};
           continue;
         }
@@ -32,11 +31,11 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
         const field = colon < 0 ? line : line.slice(0, colon);
         const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
         if (field === "data") msg.data = msg.data === undefined ? value : `${msg.data}\n${value}`;
-        else if (field === "id") msg.id = value;
         else if (field === "event") msg.event = value;
       }
     }
   } finally {
+    await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

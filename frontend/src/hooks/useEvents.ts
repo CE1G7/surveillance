@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, apiFetch, getJson, type ApiEvent, type Page } from "../api";
-import { readSse } from "./sse";
+import { ApiError } from "../api/client";
+import { acknowledgeEvent, listEvents, openEventStream } from "../api/events";
+import type { ApiEvent } from "../api/types";
+import { readSse } from "../utils/sse";
 
-export type StreamState = "connecting" | "live" | "reconnecting";
+type StreamState = "connecting" | "live" | "reconnecting";
 
 const KEEP = 200;
 
@@ -26,7 +28,10 @@ export function useEvents() {
         const old = next.get(e.id);
         if (!old || e.seq >= old.seq) next.set(e.id, e);
       }
-      return next;
+      if (next.size <= KEEP) return next;
+      return new Map(
+        [...next].sort(([, a], [, b]) => compareEvents(a, b)).slice(0, KEEP),
+      );
     });
   }, []);
 
@@ -36,29 +41,31 @@ export function useEvents() {
 
     (async () => {
       try {
-        const page = await getJson<Page<ApiEvent>>(`/events?limit=${KEEP}`, { signal: ctrl.signal });
+        const page = await listEvents(KEEP, ctrl.signal);
+        if (ctrl.signal.aborted) return;
         merge(page.items);
-        if (page.items.length) lastSeq = Math.max(...page.items.map((e) => e.seq));
+        lastSeq = Math.max(0, ...page.items.map((e) => e.seq));
       } catch {
         if (ctrl.signal.aborted) return;
       }
 
       for (let attempt = 0; !ctrl.signal.aborted; ) {
         try {
-          const r = await apiFetch("/events/stream", {
-            signal: ctrl.signal,
-            headers: lastSeq != null ? { "Last-Event-ID": String(lastSeq) } : {},
-          });
+          const body = await openEventStream(lastSeq, ctrl.signal);
+          if (ctrl.signal.aborted) return;
           setStream("live");
-          attempt = 0;
-          for await (const msg of readSse(r.body!)) {
-            if (msg.id) lastSeq = Number(msg.id);
-            if (msg.event === "event") merge([JSON.parse(msg.data)]);
+          for await (const msg of readSse(body)) {
+            if (msg.event !== "event") continue;
+            const event: ApiEvent = JSON.parse(msg.data);
+            merge([event]);
+            lastSeq = event.seq;
+            attempt = 0;
           }
         } catch (e) {
           if (ctrl.signal.aborted) return;
           if (e instanceof ApiError && e.status === 401) return; // signed out
         }
+        if (ctrl.signal.aborted) return;
         setStream("reconnecting");
         await sleep(Math.min(1000 * 2 ** attempt++, 15_000), ctrl.signal);
       }
@@ -69,30 +76,33 @@ export function useEvents() {
 
   const events = useMemo(
     () => [...byId.values()]
-      .sort((a, b) => b.detected_at.localeCompare(a.detected_at) || b.seq - a.seq)
-      .slice(0, KEEP),
+      .sort(compareEvents),
     [byId],
   );
 
   /** Acknowledge = star (until the API has an event status). */
   const setAcknowledged = useCallback(async (id: string, acknowledged: boolean) => {
-    const r = await apiFetch(`/events/${id}/star`, { method: acknowledged ? "PUT" : "DELETE" });
-    merge([await r.json()]);
+    const saved = await acknowledgeEvent(id, acknowledged);
+    merge([saved]);
+    return saved;
   }, [merge]);
 
-  /** Re-read one event: its media URLs are signed for 15 minutes only. */
-  const reload = useCallback(async (id: string) => {
-    const e = await getJson<ApiEvent>(`/events/${id}`);
-    merge([e]);
-    return e;
-  }, [merge]);
+  return { events, stream, setAcknowledged };
+}
 
-  return { events, stream, setAcknowledged, reload };
+function compareEvents(a: ApiEvent, b: ApiEvent) {
+  return Date.parse(b.detected_at) - Date.parse(a.detected_at) || b.seq - a.seq;
 }
 
 function sleep(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve) => {
-    const t = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+    if (signal.aborted) return resolve();
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
   });
 }
