@@ -40,7 +40,7 @@ def get_stream(
     stream_id: int, user: CurrentUser, session: SessionDep, cameras: CamerasDep, edge: EdgeDep, audit: AuditDep
 ):
     camera = cameras.get(stream_id) # stream_id = camera id
-    if camera is None:
+    if camera is None or not camera.enabled:
         raise HTTPException(404, "Camera not found")
     ensure_area_access(user, camera.area_id)
     settings = get_settings()

@@ -2,7 +2,7 @@ from collections.abc import Collection, Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.models import Event
@@ -17,7 +17,13 @@ def _filter_areas(stmt, area_ids: Collection[int] | None):
 class EventRepository(Repository[Event]):
     model = Event
 
+    def _lock_event_changes(self) -> None:
+        # SSE advances by sequence number, so event changes must commit in the
+        # same order their numbers are allocated.
+        self.session.execute(select(func.pg_advisory_xact_lock(1937075308, 2)))
+
     def add_if_new(self, values: dict) -> bool:
+        self._lock_event_changes()
         stmt = pg_insert(Event).values(**values).on_conflict_do_nothing(index_elements=["id"]).returning(Event.id)
         return self.session.execute(stmt).scalar_one_or_none() is not None
 
@@ -51,6 +57,13 @@ class EventRepository(Repository[Event]):
         stmt = _filter_areas(select(Event).where(Event.seq > seq), area_ids)
         return self.session.scalars(stmt.order_by(Event.seq).limit(limit)).all()
 
+    def latest_seq(self) -> int:
+        return self.session.scalar(select(func.max(Event.seq))) or 0
+
+    def get_for_update(self, event_id: UUID) -> Event | None:
+        self._lock_event_changes()
+        return self.session.get(Event, event_id, with_for_update=True, populate_existing=True)
+
     def set_starred(self, event: Event, starred: bool) -> None:
         event.starred = starred
         self.session.flush()
@@ -59,6 +72,3 @@ class EventRepository(Repository[Event]):
         event.clip_path = clip_path
         event.clip_size_bytes = size_bytes
         self.session.flush()
-
-    def get_many(self, ids: Sequence[UUID]) -> list[Event]:
-        return list(self.session.scalars(select(Event).where(Event.id.in_(ids))))

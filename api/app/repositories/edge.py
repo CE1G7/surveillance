@@ -1,27 +1,22 @@
 from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert
 
 from app.models import EdgeConfigRecord, EdgeHeartbeat
 from app.repositories.base import Repository
 from app.util import utcnow
 
-DEFAULT_DETECTION = {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 3}
-DEFAULT_RETENTION_DAYS = 90
-
 
 class EdgeRepository(Repository[EdgeConfigRecord]):
     model = EdgeConfigRecord
 
-    def get_config(self) -> EdgeConfigRecord:
-        config = self.get(1)
+    def get_config(self, *, shared_lock: bool = False) -> EdgeConfigRecord:
+        config = self.session.get(EdgeConfigRecord, 1, with_for_update={"read": True} if shared_lock else None)
         if config is None:
-            config = self.add(
-                EdgeConfigRecord(id=1, version=1, detection=dict(DEFAULT_DETECTION), retention_days=DEFAULT_RETENTION_DAYS)
-            )
+            raise RuntimeError("The edge configuration row is missing; check the database migrations.")
         return config
 
     def bump_config_version(self) -> int:
         # Call after any change the edge device must pick up (camera added/edited/removed, settings changed).
-        self.get_config()  # make sure the row exists
         new_version = self.session.execute(
             update(EdgeConfigRecord)
             .where(EdgeConfigRecord.id == 1)
@@ -35,13 +30,14 @@ class EdgeRepository(Repository[EdgeConfigRecord]):
         return self.session.get(EdgeHeartbeat, 1)
 
     def record_heartbeat(self, config_version: int | None, uptime_seconds: int | None, cameras: list[dict]) -> EdgeHeartbeat:
-        heartbeat = self.get_heartbeat()
-        if heartbeat is None:
-            heartbeat = EdgeHeartbeat(id=1)
-            self.session.add(heartbeat)
-        heartbeat.received_at = utcnow()
-        heartbeat.config_version = config_version
-        heartbeat.uptime_seconds = uptime_seconds
-        heartbeat.cameras = cameras
-        self.session.flush()
-        return heartbeat
+        values = {
+            "received_at": utcnow(),
+            "config_version": config_version,
+            "uptime_seconds": uptime_seconds,
+            "cameras": cameras,
+        }
+        stmt = insert(EdgeHeartbeat).values(id=1, **values)
+        return self.session.scalars(
+            stmt.on_conflict_do_update(index_elements=[EdgeHeartbeat.id], set_=values).returning(EdgeHeartbeat),
+            execution_options={"populate_existing": True},
+        ).one()

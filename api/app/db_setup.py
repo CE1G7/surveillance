@@ -8,6 +8,7 @@ from datetime import timedelta
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 
+from alembic import command
 from dotenv import find_dotenv, set_key
 from psycopg.errors import UndefinedTable
 from pydantic import EmailStr, TypeAdapter, ValidationError
@@ -16,7 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import ProgrammingError
 
 from app.config import database_url
-from app.db import SessionLocal, dispose_engine, init_engine
+from app.db import SessionLocal, dispose_engine, init_engine, migration_config
 from app.enums import CameraKind, Role
 from app.models import Area, Base, Camera, User
 from app.repositories import AreaRepository, CameraRepository, EdgeRepository, EventRepository, UserRepository
@@ -65,9 +66,11 @@ def ensure_secrets(engine) -> None:
 
 
 def create_tables(engine, *, reset: bool) -> None:
+    config = migration_config()
     if reset:
         Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+        command.stamp(config, "base", purge=True)
+    command.upgrade(config, "head")
 
 
 def seed() -> None:

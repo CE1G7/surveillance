@@ -16,6 +16,11 @@
 
 1. Start the api with ```fastapi run app/main.py```
 
+Startup applies the checked-in Alembic migrations. You can apply them ahead of startup with
+`alembic upgrade head`. An older database created directly by the demo setup may have tables
+but no Alembic revision. After verifying that its schema matches `0001_initial_schema`, baseline
+it with `alembic stamp 0001_initial_schema`, then run `alembic upgrade head`.
+
 ## Seeding the DB
 
 - Create only an admin account with ```python -m app.db_setup --admin-only```
@@ -23,6 +28,17 @@
 **OR**
 
 - Seed demo data with ```python -m app.db_setup```
+
+## Integration tests
+
+From `api/`, run the suite against a PostgreSQL test database:
+
+```sh
+TEST_DATABASE_URL=postgresql+psycopg://user:password@localhost/testdb python -m unittest discover -s tests -v
+```
+
+The test user needs permission to create a schema. The suite applies migrations to a fresh,
+temporary schema and removes it when finished.
 
 ## Security
 
@@ -104,7 +120,7 @@
 
 | Method | Endpoint | Notes |
 | --- | --- | --- |
-| `GET` | `/api/v1/events?from&to&area_id` | Filterable by time range and area |
+| `GET` | `/api/v1/events?from&to&area_id` | Filter by time range, area, `camera_id`, `starred`, or `has_clip`; newest detections first |
 | `GET` | `/api/v1/events/{id}` |  |
 | `PUT` | `/api/v1/events/{id}/star` | Add star status |
 | `DELETE` | `/api/v1/events/{id}/star` | Remove star status |
@@ -116,7 +132,7 @@
 
 | Method | Endpoint |
 | --- | --- |
-| `GET` | `/api/v1/media/streams/{id}` |
+| `GET` | `/api/v1/media/streams/{id}` | Returns `404` for disabled cameras; recorded media remains available |
 | `GET` | `/api/v1/media/clips/{id}` |
 | `GET` | `/api/v1/media/snapshots/{id}` |
 

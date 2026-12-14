@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 from app.config import get_settings
 from app.models import Area, Camera, EdgeHeartbeat, Event
-from app.schemas import AreaCameraStatus, AreaStatus, BBox, CameraOut, EventOut
+from app.schemas import AreaCameraStatus, AreaStatus, BBox, CameraOut, EventOut, Zone
 from app.security import create_media_token
 
 
@@ -11,8 +11,17 @@ def aware(dt: datetime) -> datetime:
 
 
 def camera_out(camera: Camera, *, include_rtsp: bool) -> CameraOut:
-    out = CameraOut.model_validate(camera)
-    return out if include_rtsp else out.model_copy(update={"rtsp_url": None})
+    return CameraOut(
+        id=camera.id,
+        name=camera.name,
+        kind=camera.kind,
+        area_id=camera.area_id,
+        enabled=camera.enabled,
+        stream_path=camera.stream_path,
+        zones=[Zone.model_validate(zone) for zone in camera.zones],
+        rtsp_url=camera.rtsp_url if include_rtsp else None,
+        created_at=camera.created_at,
+    )
 
 
 def media_url(kind: str, resource_id, user_id: int) -> str:

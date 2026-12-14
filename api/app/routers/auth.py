@@ -48,6 +48,9 @@ def refresh(body: RefreshRequest, session: SessionDep, users: UsersDep, tokens: 
         user_id, jti = decode_refresh_token(body.refresh_token)
     except TokenError:
         raise _invalid_refresh() from None
+    # Serialize rotations for this user, including reuse detection and revocation.
+    if users.get_for_update(user_id) is None:
+        raise _invalid_refresh()
     record = tokens.get(jti)
     if record is None or record.user_id != user_id:
         raise _invalid_refresh()
@@ -59,8 +62,6 @@ def refresh(body: RefreshRequest, session: SessionDep, users: UsersDep, tokens: 
         raise _invalid_refresh()
     if aware(record.expires_at) <= utcnow():
         raise _invalid_refresh()
-    if users.get(user_id) is None:
-        raise _invalid_refresh()
     record.revoked = True
     pair = _issue_pair(user_id, tokens)
     session.commit()
@@ -68,12 +69,12 @@ def refresh(body: RefreshRequest, session: SessionDep, users: UsersDep, tokens: 
 
 
 @router.post("/logout", status_code=204)
-def logout(body: RefreshRequest, session: SessionDep, tokens: TokensDep):
+def logout(body: RefreshRequest, session: SessionDep, tokens: TokensDep, users: UsersDep):
     # Always 204, so it can't be used to probe tokens.
     try:
-        _, jti = decode_refresh_token(body.refresh_token)
+        user_id, jti = decode_refresh_token(body.refresh_token)
     except TokenError:
         return None
-    if tokens.revoke(jti):
+    if users.get_for_update(user_id) is not None and tokens.revoke(jti):
         session.commit()
     return None
