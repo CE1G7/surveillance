@@ -364,3 +364,74 @@ def test_calibration_hash_and_separation(tmp_path):
     same.write_text("path: .\ntrain: images\nval: images\n")
     with pytest.raises(ex.PolicyError, match="same images"):
         ex.calibration_hash(same, forbidden=[tmp_path / "eval"])
+
+
+# --- P1 #18 (audit): idempotence checks the real bytes; --force never leaves the target missing ---
+
+
+def test_p1_18_idempotent_publish_recomputes_the_engine_hash(tmp_path, monkeypatch):
+    first, _ = run_build(tmp_path, monkeypatch, b"E")
+    dest, m = Path(first["published"]), first["manifest"]
+    good = tmp_path / "good.engine"
+    good.write_bytes((dest / "model.engine").read_bytes())
+    (dest / "model.engine").write_bytes(b"tampered")           # the manifest still claims the old hash
+    with pytest.raises(FileExistsError, match="altered"):
+        ex.publish(good, m, dest.parent)                        # never reported as "already published"
+    (dest / "model.engine").unlink()                            # incomplete artefact: same answer
+    with pytest.raises(FileExistsError):
+        ex.publish(good, m, dest.parent)
+    assert ex.publish(good, m, dest.parent, force=True) == dest  # repaired explicitly
+    assert ex.sha256_file(dest / "model.engine") == m["engine"]["sha256"]
+    assert ex.publish(good, m, dest.parent) == dest             # now truly identical: no-op
+
+
+def test_p1_18_forced_replacement_is_one_atomic_switch(tmp_path, monkeypatch):
+    first, _ = run_build(tmp_path, monkeypatch, b"E")
+    dest, m = Path(first["published"]), first["manifest"]
+    original = (dest / "model.engine").read_bytes()
+    other = tmp_path / "other.engine"
+    other.write_bytes(b"different")
+    changed = dict(m, engine=dict(m["engine"], sha256=ex.sha256_file(other)))
+
+    def complete(manifest):
+        on_disk = json.loads((dest / "model.engine.json").read_text())
+        return (on_disk["engine"]["sha256"] == manifest["engine"]["sha256"]
+                == ex.sha256_file(dest / "model.engine"))
+
+    class Death(BaseException):
+        pass
+
+    # 1) the process dies at the switch: the previous artefact is still complete in place
+    def dies(a, b):
+        raise Death()
+
+    with pytest.raises(Death):
+        ex.publish(other, changed, dest.parent, force=True, swap=dies)
+    assert complete(m) and not list(dest.parent.glob(".staging-*"))
+
+    # 2) it dies right after the switch, before the old one is put aside: the new one is live
+    seen = []
+
+    def watched(a, b):
+        seen.append((a.exists(), b.exists()))
+        ex.exchange(a, b)
+        seen.append((a.exists(), b.exists()))
+
+    real_rename = ex.os.rename
+
+    def rename(src, dst, *a, **kw):
+        if Path(dst).name.startswith(".retired-"):
+            raise Death()
+        return real_rename(src, dst, *a, **kw)
+
+    monkeypatch.setattr(ex.os, "rename", rename)
+    with pytest.raises(Death):
+        ex.publish(other, changed, dest.parent, force=True, swap=watched)
+    monkeypatch.setattr(ex.os, "rename", real_rename)
+    assert complete(changed) and seen == [(True, True), (True, True)]  # both names exist throughout
+
+    # 3) the normal path: replaced in one exchange, previous artefact kept aside
+    back = tmp_path / "back.engine"
+    back.write_bytes(original)
+    assert ex.publish(back, m, dest.parent, force=True) == dest
+    assert complete(m) and list(dest.parent.glob(".retired-*"))

@@ -389,34 +389,93 @@ def make_manifest(*, name, engine_sha, engine_size, weights, weights_sha, valida
                                                             "load+inference"]))
 
 
-def publish(engine: Path, manifest: dict, output_dir: Path, force=False) -> Path:
+def _published_ok(dest: Path, sha: str) -> bool:
+    """``dest`` holds exactly the engine ``sha``: manifest *and* the real bytes."""
+    try:
+        old = json.loads((dest / "model.engine.json").read_text())
+    except (OSError, ValueError):
+        return False
+    if old.get("engine", {}).get("sha256") != sha:
+        return False
+    try:
+        return sha256_file(dest / "model.engine") == sha  # never trust the manifest alone
+    except OSError:
+        return False
+
+
+_RENAME_EXCHANGE = 2  # linux/fs.h
+
+
+def exchange(a: Path, b: Path):
+    """Swap two paths atomically (``renameat2(RENAME_EXCHANGE)``): at every instant
+    both names exist. Raises OSError where the kernel or filesystem cannot do it."""
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+    fn = getattr(libc, "renameat2", None)
+    if fn is None:
+        raise OSError(38, "renameat2 not available")
+    AT_FDCWD = -100
+    if fn(AT_FDCWD, os.fsencode(str(a)), AT_FDCWD, os.fsencode(str(b)), _RENAME_EXCHANGE) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(a))
+
+
+def _fsync_dir(path: Path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish(engine: Path, manifest: dict, output_dir: Path, force=False, *, swap=None) -> Path:
     """Stage ``model.engine`` + ``model.engine.json`` in a hidden directory on the same
-    filesystem and rename it into place: readers see all of it or none of it."""
+    filesystem and move it into place: readers see all of it or none of it.
+
+    * Idempotent: an artefact is "already published" only if its manifest *and* the
+      SHA-256 of the engine file on disk match; an altered engine is never reused.
+    * ``force`` replaces a published artefact with one atomic exchange of the fully
+      prepared staging directory and the live one: the destination never disappears,
+      even if the process dies at any point. The previous artefact is kept aside as
+      ``.retired-*``; without an atomic exchange the replacement is refused."""
     output_dir = outside_repo(output_dir, "--output-dir")
     output_dir.mkdir(parents=True, exist_ok=True)
     dest = output_dir / manifest["name"]
+    sha = manifest["engine"]["sha256"]
     if dest.exists() and not force:
-        old = dest / "model.engine.json"
-        if old.exists() and json.loads(old.read_text()).get("engine", {}).get("sha256") == manifest["engine"]["sha256"]:
+        if _published_ok(dest, sha):
             return dest  # identical artefact already published
-        raise FileExistsError(f"{dest} exists with a different engine (use --force to replace it)")
+        raise FileExistsError(f"{dest} exists with a different or altered engine (use --force to replace it)")
+    swap = swap or exchange
     stage = output_dir / f".staging-{uuid.uuid4().hex}"
     stage.mkdir()
     try:
         shutil.copy2(engine, stage / "model.engine")
-        if sha256_file(stage / "model.engine") != manifest["engine"]["sha256"]:
+        if sha256_file(stage / "model.engine") != sha:
             raise RuntimeError("copy of the engine does not match its hash")
         (stage / "model.engine.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
         for f in stage.iterdir():
             with open(f, "rb") as fh:
                 os.fsync(fh.fileno())
+        _fsync_dir(stage)
         if dest.exists():
-            retired = output_dir / f".retired-{manifest['name']}-{uuid.uuid4().hex[:8]}"
-            os.rename(dest, retired)
-        os.rename(stage, dest)
+            swap(stage, dest)             # one atomic step: dest is the new artefact
+            replaced = True
+        else:
+            os.rename(stage, dest)        # nothing to replace: a plain atomic rename
+            replaced = False
+        _fsync_dir(output_dir)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
+    if replaced:  # the staging name now holds the previous artefact
+        retired = output_dir / f".retired-{manifest['name']}-{uuid.uuid4().hex[:8]}"
+        try:
+            os.rename(stage, retired)
+            _fsync_dir(output_dir)
+        except OSError as e:
+            log.warning("previous artefact left in %s (%s)", stage, e)
     return dest
 
 

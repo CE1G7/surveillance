@@ -36,3 +36,94 @@ test("star does not reload video, equal seq can renew an expired signature", () 
   assert.equal(state.opened, signed);
   assert.equal(videoSource(star, signed, clip.clip_url), "movie?fresh");
 });
+
+// --- P1 #17: initial GET failure and reconciliation after an SSE interruption ---------
+import { advanceCursor, backoffMs, streamHeaders, syncEvents } from "../src/lib/eventSync.ts";
+
+const ev = (id, seq) => ({ ...photo, id, seq, detected_at: new Date(seq * 1000).toISOString() });
+
+async function* messages(list) {
+  for (const msg of list) yield msg;
+}
+
+function harness({ lists, streams, fatal = () => false }) {
+  const ctrl = new AbortController();
+  const log = [];
+  const merged = [];
+  const deps = {
+    signal: ctrl.signal,
+    async list() {
+      log.push("list");
+      const next = lists.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    },
+    async openStream(headers) {
+      log.push(["stream", headers]);
+      const next = streams.shift();
+      if (!next) return (async function* () { ctrl.abort(); })();  // the test ends here
+      if (next instanceof Error) throw next;
+      return messages(next);
+    },
+    merge(items) { merged.push(...items.map(e => e.seq)); },
+    setStream(state) { log.push(state); },
+    async sleep(ms) { log.push(["sleep", ms]); },
+    onReconnected() { log.push("reconnected"); },
+    isFatal: fatal,
+  };
+  return { deps, log, merged, ctrl };
+}
+
+test("a failed initial GET is retried before any stream: never a stream without a baseline", async () => {
+  const h = harness({
+    lists: [new Error("502"), new Error("timeout"), [ev("a", 7), ev("b", 3)]],
+    streams: [],
+  });
+  await syncEvents(h.deps);
+  const firstStream = h.log.findIndex(x => Array.isArray(x) && x[0] === "stream");
+  assert.deepEqual(h.log.slice(0, firstStream), ["list", "reconnecting", ["sleep", 1000], "list",
+    "reconnecting", ["sleep", 2000], "list"]);
+  assert.deepEqual(h.log[firstStream], ["stream", { "Last-Event-ID": "7" }]);  // cursor from the baseline
+  assert.deepEqual(h.merged, [7, 3]);
+});
+
+test("after an SSE interruption the list is reconciled and the confirmed cursor is kept", async () => {
+  const h = harness({
+    lists: [[ev("a", 7)], [ev("late", 9), ev("a", 7)]],
+    streams: [[{ event: "event", id: "8", data: JSON.stringify(ev("b", 8)) }]],  // then the stream ends
+  });
+  await syncEvents(h.deps);
+  const streams = h.log.filter(x => Array.isArray(x) && x[0] === "stream").map(x => x[1]);
+  assert.deepEqual(streams, [{ "Last-Event-ID": "7" }, { "Last-Event-ID": "8" }]);
+  assert.equal(h.log.filter(x => x === "list").length, 2);             // initial + reconciliation
+  const reconnect = h.log.indexOf("reconnecting");
+  assert.equal(h.log[reconnect + 2], "list");                           // listed again before resuming
+  assert.deepEqual(h.merged, [7, 8, 9, 7]);                             // the missed event is merged
+  assert.ok(h.log.includes("reconnected"));
+});
+
+test("a failed reconciliation resumes from the confirmed cursor; 401 stops everything", async () => {
+  const h = harness({
+    lists: [[ev("a", 4)], new Error("down")],
+    streams: [[{ event: "event", id: "5", data: JSON.stringify(ev("b", 5)) }]],
+  });
+  await syncEvents(h.deps);
+  const streams = h.log.filter(x => Array.isArray(x) && x[0] === "stream").map(x => x[1]);
+  assert.deepEqual(streams, [{ "Last-Event-ID": "4" }, { "Last-Event-ID": "5" }]);
+
+  const unauthorized = Object.assign(new Error("401"), { status: 401 });
+  const dead = harness({ lists: [unauthorized], streams: [[]], fatal: e => e.status === 401 });
+  await syncEvents(dead.deps);
+  assert.deepEqual(dead.log, ["list"]);                                 // no stream, no retry loop
+});
+
+test("cursor helpers: monotonic, empty area has a cursor, bounded backoff", () => {
+  assert.equal(advanceCursor(null, []), null);
+  assert.equal(advanceCursor(0, []), 0);
+  assert.equal(advanceCursor(8, [3, Number.NaN, 5]), 8);
+  assert.equal(advanceCursor(8, [9]), 9);
+  assert.deepEqual(streamHeaders(null), {});
+  assert.deepEqual(streamHeaders(0), { "Last-Event-ID": "0" });
+  assert.equal(backoffMs(0), 1000);
+  assert.equal(backoffMs(50), 15_000);
+});

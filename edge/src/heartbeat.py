@@ -10,6 +10,14 @@ keeps the current snapshot without reading a body. Without a valid copy the GET
 is unconditional. A failed or invalid download keeps the previous configuration
 and version and is retried on the next beat. Every valid configuration is stored
 atomically (mode 0600) so the edge can start offline.
+
+A configuration only becomes *applied* once every listener (the camera supervisor)
+has reconciled it successfully: a listener that raises or returns ``False`` leaves
+the previous applied version in place, the edge ``degraded``, and the application
+is retried on every beat even if the API announces nothing new.
+
+A camera is reported ``streaming`` only if frames arrive *and* its worker is
+healthy: a worker whose inference loop died or keeps failing is not "streaming".
 """
 import logging
 import threading
@@ -29,16 +37,18 @@ class Heartbeat:
                  monotonic=time.monotonic, retry_s: float = DEGRADED_RETRY_S):
         self.api = api
         self.cameras = cameras           # camera_id -> framebuffer; replaced as a whole, never mutated
+        self.workers = {}                # camera_id -> worker (``healthy``); replaced as a whole
         self.interval_s = float(interval_s)
         self.retry_s = min(float(retry_s), self.interval_s)
         self.store = store
         self.monotonic = monotonic
         self.started = monotonic()
         self.latest_config_version = None   # announced by the API
-        self.config: EdgeConfig | None = None
-        self.listeners = []              # called with each newly applied EdgeConfig
+        self.config: EdgeConfig | None = None      # the last configuration applied successfully
+        self.pending_config: EdgeConfig | None = None  # validated, its application failed: retried
+        self.listeners = []              # called with each new EdgeConfig; False/raise = not applied
         self.stats = dict(beats=0, beat_failures=0, fetches=0, not_modified=0, fetch_failures=0,
-                          invalid=0, applied=0)
+                          invalid=0, applied=0, apply_failures=0)
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread = None
@@ -57,7 +67,10 @@ class Heartbeat:
 
     @property
     def degraded(self) -> bool:
-        return self.config is None
+        return self.config is None or self.pending_config is not None or bool(self.unhealthy_cameras())
+
+    def unhealthy_cameras(self) -> list:
+        return sorted(cid for cid, w in dict(self.workers).items() if not getattr(w, "healthy", True))
 
     def uptime_seconds(self) -> int:
         return max(0, int(self.monotonic() - self.started))
@@ -88,20 +101,33 @@ class Heartbeat:
             if self.config is None:
                 log.error("no valid configuration: degraded, no alert is attributed (retry in %.0fs)",
                           self.retry_s)
-            self._stop.wait(self.retry_s if self.config is None else self.interval_s)
+            retry = self.config is None or self.pending_config is not None
+            self._stop.wait(self.retry_s if retry else self.interval_s)
 
     # --- protocol -------------------------------------------------------------------
 
-    def beat(self):
+    def camera_status(self) -> list:
         now = self.monotonic()
-        cameras = [{"camera_id": cid, "streaming": fb.last_frame_at is not None
-                    and now - fb.last_frame_at < STREAMING_WITHIN_S}
-                   for cid, fb in self.cameras.items()]
-        reply = self.api.heartbeat(self.applied_config_version, self.uptime_seconds(), cameras)
+        workers = dict(self.workers)
+        out = []
+        for cid, fb in dict(self.cameras).items():
+            last = getattr(fb, "last_frame_at", None)
+            fresh = last is not None and now - last < STREAMING_WITHIN_S
+            healthy = getattr(workers.get(cid), "healthy", True)
+            out.append({"camera_id": cid, "streaming": bool(fresh and healthy)})
+        return out
+
+    def beat(self):
+        if self.pending_config is not None:
+            self.retry_apply()  # a failed application is retried whatever the API says
+        reply = self.api.heartbeat(self.applied_config_version, self.uptime_seconds(), self.camera_status())
         self.stats["beats"] += 1
         latest = reply.get("latest_config_version")
         if isinstance(latest, int) and not isinstance(latest, bool):
             self.latest_config_version = latest
+        pending = self.pending_config
+        if pending is not None and latest == pending.version:
+            return  # already downloaded and valid: only its application is missing
         if self.config is None or reply.get("config_changed") or latest != self.applied_config_version:
             self._try_refresh()
 
@@ -137,8 +163,7 @@ class Heartbeat:
                             current.version)
                 return False
             self._persist(config)
-            self._apply(config)
-            return True
+            return self._apply(config)
 
     def load_offline(self) -> bool:
         """Apply the stored configuration, if still valid (start without network)."""
@@ -152,7 +177,7 @@ class Heartbeat:
                 return False
             log.info("configuration v%s loaded from %s (offline start)", config.version, self.store.path)
             self._apply(config)
-            return True
+            return True  # loaded; if its application failed it is retried on every beat
 
     def _persist(self, config):
         if self.store is None:
@@ -162,12 +187,37 @@ class Heartbeat:
         except OSError as e:
             log.error("could not store configuration v%s: %s", config.version, e)
 
-    def _apply(self, config: EdgeConfig):
-        self.config = config
-        self.stats["applied"] += 1
-        log.info("configuration v%s applied (%d cameras)", config.version, len(config.cameras))
+    def retry_apply(self) -> bool:
+        with self._lock:
+            config = self.pending_config
+            if config is None:
+                return True
+            if self.config is not None and config.version < self.config.version:
+                self.pending_config = None
+                return True
+            return self._apply(config)
+
+    def _apply(self, config: EdgeConfig) -> bool:
+        """Hand ``config`` to every listener; it is *applied* (and reported) only if
+        all of them succeed. Otherwise it stays pending and is retried."""
+        ok = True
         for listener in list(self.listeners):
             try:
-                listener(config)
+                if listener(config) is False:
+                    ok = False
+                    log.error("applying configuration v%s failed: %s", config.version,
+                              getattr(listener, "__qualname__", listener))
             except Exception:
+                ok = False
                 log.exception("applying configuration v%s failed", config.version)
+        if not ok:
+            self.pending_config = config
+            self.stats["apply_failures"] += 1
+            log.error("configuration v%s not applied: still reporting v%s (degraded, retrying)",
+                      config.version, self.applied_config_version)
+            return False
+        self.config = config
+        self.pending_config = None
+        self.stats["applied"] += 1
+        log.info("configuration v%s applied (%d cameras)", config.version, len(config.cameras))
+        return True

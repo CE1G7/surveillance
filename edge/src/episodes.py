@@ -27,11 +27,19 @@ Rules (``N = min_frames``, ``M = max(N + 2, 5)``):
 5. A new track key is joined to a recent identity only when time, position and
    movement are compatible and the match is unique on both sides; an identity
    still visible in the same frame is never a candidate, so two people are never
-   merged. ``zone_cooldown_s`` (0 by default) silences a whole zone after an alert.
+   merged. An identity has exactly one active track key: the key it replaced is
+   retired, so if it shows up again next to the new one it is someone else, and
+   the key map stays bounded however many times the tracker renumbers a person.
+   ``zone_cooldown_s`` (0 by default) silences a whole zone after an alert.
 6. :class:`StaticSuppressor` (fixed cameras) only silences the *repetition* of an
    already notified, motionless episode (immobile for ``static_s`` since its last
    movement). An identity seen moving is never suppressed, and a record not seen
-   for ``static_s`` is forgotten, so a place is never silenced for good.
+   for ``static_s`` is forgotten, so a place is never silenced for good. A
+   suppressed episode whose subject then moves away from the suppressed position
+   is promoted: it raises its alert.
+7. Votes never add up across zones: an identity seen unambiguously inside another
+   zone (after border hysteresis) drops its candidacy in the previous one. Being
+   outside every zone is only a miss.
 """
 import math
 import os
@@ -155,6 +163,7 @@ class Episode:
     session: object = None         # EventManager session, set by the worker
     hits: int = 0
     exited_at: float | None = None
+    suppressed_box: tuple | None = None  # static suppression: where its subject stood
 
     @property
     def target(self):
@@ -238,8 +247,8 @@ class EpisodeMachine:
         self.static = StaticSuppressor(params.static_s, params.static_iou, params.static_shift)
         self.last_step = None      # (epoch, frame_id) of the newest analysed frame
         self.stats = dict(steps=0, repeated=0, candidates=0, expired=0, expired_votes=0, confirmed=0, notified=0,
-                          suppressed_cooldown=0, suppressed_zone=0, suppressed_static=0, exits=0,
-                          reassociated=0, ambiguous=0, suspended=0)
+                          suppressed_cooldown=0, suppressed_zone=0, suppressed_static=0, promoted_static=0,
+                          exits=0, reassociated=0, retired_keys=0, ambiguous=0, suspended=0, zone_changes=0)
 
     # --- configuration -----------------------------------------------------------
 
@@ -292,7 +301,7 @@ class EpisodeMachine:
             if t.key not in best or (t.obj.conf or 0) > (best[t.key][0].obj.conf or 0):
                 best[t.key] = (t, box)
         self._reassociate(best, size, now)
-        seen, hits = set(), {}
+        seen, hits, zones_now = set(), {}, {}
         for key, (t, box) in best.items():
             nbox = (box[0] / size[0], box[1] / size[1], box[2] / size[0], box[3] / size[1])
             point = zm.point(box, size)
@@ -304,6 +313,8 @@ class EpisodeMachine:
             seen.add(ident)
             inside, zone_id = zm.assign(box, size, self.track_zone.get(key))
             self.track_zone[key] = zone_id if inside else None
+            if inside:
+                zones_now.setdefault(ident, set()).add(zone_id)
             if inside and (t.obj.conf or 0) >= p.confidence_threshold - EPS:
                 target = (ident, zone_id)
                 hit = Frame(frame.id, None, [t.obj], frame.ts, meta=meta)
@@ -320,8 +331,18 @@ class EpisodeMachine:
                 ep.hits += 1
                 if ep.notified:
                     out.append(Decision("extend", ep, (hit,)))
+                elif (ep.reason == "static" and ep.suppressed_box is not None
+                      and _moved(ep.suppressed_box, ep.identity.box, p.static_iou, p.static_shift)):
+                    out += self._promote(ep, hit, now)
         # 3. one vote per candidate and step, then expiry by time and by absence
         for target, cand in list(self.candidates.items()):
+            now_in = zones_now.get(cand.identity)
+            if now_in and cand.zone_id not in now_in:
+                # Inside another zone (hysteresis already applied): votes never add up
+                # across zones. Outside every zone is only a miss (no entry here).
+                del self.candidates[target]
+                self.stats["zone_changes"] += 1
+                continue
             cand.votes.append((now, hits.get(target)))
             while len(cand.votes) > p.window or (cand.votes and now - cand.votes[0][0] > p.candidate_s + EPS):
                 if cand.votes.popleft()[1] is not None:
@@ -375,7 +396,7 @@ class EpisodeMachine:
         elif p.static and self.static.suppress(cand.zone_id, cand.identity, now):
             reason = "static"
         ep = Episode(cand.identity, cand.zone_id, self.version, frames[0], now, now, reason is None, reason,
-                     hits=len(frames))
+                     hits=len(frames), suppressed_box=cand.identity.box if reason == "static" else None)
         self.episodes[target] = ep
         self.cooldowns.pop(target, None)
         self.stats["confirmed"] += 1
@@ -387,6 +408,16 @@ class EpisodeMachine:
         if p.static:
             self.static.notified(cand.zone_id, cand.identity, now)
         return [Decision("confirm", ep, frames)]
+
+    def _promote(self, ep: Episode, hit, now) -> list:
+        """A statically suppressed episode whose subject moved: it is not a repetition."""
+        ep.notified, ep.reason, ep.suppressed_box = True, None, None
+        self.stats["promoted_static"] += 1
+        self.stats["notified"] += 1
+        self.zone_alerts[ep.zone_id] = now
+        if self.params.static:
+            self.static.notified(ep.zone_id, ep.identity, now)
+        return [Decision("confirm", ep, (hit,))]
 
     def _exit(self, ep: Episode, now) -> Decision:
         self.episodes.pop(ep.target, None)
@@ -440,8 +471,15 @@ class EpisodeMachine:
         for k, idents in compatible.items():
             if len(idents) == 1 and len(partners[idents[0]]) == 1:
                 ident = idents[0]
+                # One active key per identity: the replaced key is retired. If it
+                # reappears (next to ``k``) it is a different person, never merged.
+                for old in ident.keys:
+                    if self.identities.get(old) is ident:
+                        del self.identities[old]
+                        self.track_zone.pop(old, None)
+                        self.stats["retired_keys"] += 1
+                ident.keys = {k}
                 self.identities[k] = ident
-                ident.keys.add(k)
                 self.stats["reassociated"] += 1
             elif idents:
                 self.stats["ambiguous"] += 1

@@ -4,7 +4,13 @@ offline start, and the choice of the camera the drone stream is filed under.
 
 Nothing here invents a camera: without a valid configuration there is no
 ``camera_id`` to attribute an alert to, and the edge reports itself degraded.
+
+What is stored on disk is the configuration *as applied* (``EdgeConfig.raw``): a
+camera whose new zones were rejected keeps its previous valid zones in memory, so
+the stored copy holds those same zones (plus the rejection reason), never the
+invalid list. An offline restart therefore applies exactly what ran before it.
 """
+import copy
 import json
 import logging
 import math
@@ -21,6 +27,7 @@ log = logging.getLogger(__name__)
 KINDS = ("fixed", "drone")
 URL_SCHEMES = ("rtsp://", "rtsps://", "rtmp://", "rtmps://", "http://", "https://")
 DEFAULT_CACHE = "edge_state/config.json"
+ZONES_ERROR_KEY = "_edge_zones_error"  # stored copy only: why the API's zones were not applied
 
 
 class ConfigError(ValueError):
@@ -50,6 +57,7 @@ class CameraConfig:
     stream_path: str | None
     zones: tuple | None          # None: no valid zone list known (alerts suspended)
     zones_error: str | None = None
+    zones_raw: object = field(default=None, compare=False, hash=False, repr=False)  # JSON of ``zones``
 
     @property
     def source(self):
@@ -123,18 +131,23 @@ def parse_camera(raw, previous: "CameraConfig | None" = None) -> CameraConfig:
     stream_path = raw.get("stream_path")
     if stream_path is not None and not isinstance(stream_path, str):
         raise ConfigError(f"camera {cid}: stream_path is not a string")
-    zones, error = None, None
+    zones, error, zones_raw = None, None, None
     try:
-        zones = validate_zones(raw.get("zones", []))
+        zones_raw = raw.get("zones", [])
+        zones = validate_zones(zones_raw)
+        stored_error = raw.get(ZONES_ERROR_KEY)  # a stored copy that kept older zones
+        if isinstance(stored_error, str) and stored_error:
+            error = stored_error
     except ZoneError as e:
         # Keep the last valid zones of this camera; never fall back to "no zones".
         error = str(e)
+        zones_raw = None
         if previous is not None and previous.zones is not None:
-            zones = previous.zones
+            zones, zones_raw = previous.zones, copy.deepcopy(previous.zones_raw)
             log.error("camera %s: invalid zones (%s), keeping the last valid ones", cid, e)
         else:
             log.error("camera %s: invalid zones (%s) and none valid before: alerts suspended", cid, e)
-    return CameraConfig(cid, name, kind, area, enabled, url, stream_path, zones, error)
+    return CameraConfig(cid, name, kind, area, enabled, url, stream_path, zones, error, zones_raw)
 
 
 def parse_config(raw, previous: EdgeConfig | None = None) -> EdgeConfig:
@@ -157,7 +170,23 @@ def parse_config(raw, previous: EdgeConfig | None = None) -> EdgeConfig:
     retention = raw.get("retention_days")
     if retention is not None:
         retention = _int(retention, "retention_days", 0)
-    return EdgeConfig(version, MappingProxyType(cameras), detection, retention, raw)
+    return EdgeConfig(version, MappingProxyType(cameras), detection, retention, effective_raw(raw, cameras))
+
+
+def effective_raw(raw: dict, cameras: dict) -> dict:
+    """The configuration as applied, in the API's format: a camera that kept its
+    previous zones carries those zones (and why the new ones were rejected)."""
+    out = copy.deepcopy(raw)
+    for cam_raw in out["cameras"]:
+        cam = cameras[cam_raw["id"]]
+        cam_raw.pop(ZONES_ERROR_KEY, None)
+        if cam.zones_error is None:
+            continue
+        cam_raw[ZONES_ERROR_KEY] = cam.zones_error
+        if cam.zones is not None and cam.zones_raw is not None:
+            cam_raw["zones"] = copy.deepcopy(cam.zones_raw)
+        # zones None: the invalid list is kept, so a reload is suspended exactly as now
+    return out
 
 
 def select_drone(config: EdgeConfig, override: int | None = None) -> int | None:

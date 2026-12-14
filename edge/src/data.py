@@ -36,10 +36,19 @@ class FrameMeta:
     width: int
     height: int
     pts: float | None = None  # source PTS in seconds, when the source gives a reliable one
+    # Unique per FrameBuffer instance (one capture session). Epoch and frame id restart
+    # when a worker is recreated, so ``key`` alone is not unique across sessions:
+    # caches that outlive a FrameBuffer (hard-link sources) use ``identity``.
+    capture: str | None = None
 
     @property
     def key(self):
         return (self.camera_id, self.stream_epoch, self.frame_id)
+
+    @property
+    def identity(self):
+        """``key`` qualified by the capture instance: never repeats across sessions."""
+        return (self.capture, self.camera_id, self.stream_epoch, self.frame_id)
 
     @property
     def size(self):
@@ -56,6 +65,10 @@ class JpegRef:
     @property
     def key(self):
         return self.meta.key
+
+    @property
+    def identity(self):
+        return self.meta.identity
 
     @property
     def nbytes(self):

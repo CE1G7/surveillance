@@ -8,6 +8,13 @@ hold up the next frame.
 The applied configuration is an immutable :class:`CameraRuntime` swapped in only
 *between* frames: the frame being analysed finishes under the snapshot it started
 with, and its decisions carry that snapshot's ``config_version``.
+
+The loop is supervised: an exception while analysing one frame is logged and
+counted, the loop backs off (bounded) and goes on; after ``MAX_CONSECUTIVE_ERRORS``
+failures in a row, or if the thread dies, the worker reports itself unhealthy
+(``healthy``), which the heartbeat turns into ``streaming=False``. A result whose
+capture became stale *during* inference (new stream epoch, another capture session)
+is discarded before it can touch the tracker or the episodes.
 """
 import logging
 import queue
@@ -26,6 +33,9 @@ from zones import ZoneMap
 log = logging.getLogger(__name__)
 
 POLL_SECONDS = 0.25   # wait for a frame at most this long, then run the timers
+MAX_CONSECUTIVE_ERRORS = 5
+ERROR_BACKOFF_S = 0.1
+ERROR_BACKOFF_MAX_S = 5.0
 ANNOTATE_CONF = TRACK_HIGH  # boxes drawn in the recording (weak ones only feed the tracker)
 
 
@@ -65,7 +75,8 @@ class Worker:
     def __init__(self, eventmanager: EventManager, camera_id: int, rtmp_url: str | None = None,
                  recognizer=None, framebuffer: FrameBuffer | None = None, min_frames: int | None = None, *,
                  runtime: CameraRuntime | None = None, tracker=None, monotonic=time.monotonic,
-                 poll_s: float = POLL_SECONDS):
+                 poll_s: float = POLL_SECONDS, max_errors: int = MAX_CONSECUTIVE_ERRORS,
+                 error_backoff_s: float = ERROR_BACKOFF_S, error_backoff_max_s: float = ERROR_BACKOFF_MAX_S):
         if runtime is None:
             runtime = default_runtime(camera_id, min_frames=3 if min_frames is None else max(1, int(min_frames)))
         if runtime.camera.id != camera_id:
@@ -93,7 +104,14 @@ class Worker:
         self._lock = threading.RLock()   # state machine: inference thread vs. stop()
         self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}", daemon=True)
         self._stop = threading.Event()
-        self.stats = dict(frames=0, analysed=0, repeated=0, stale=0, alerts=0, refused=0, config_swaps=0)
+        self.max_errors = max(1, int(max_errors))
+        self.error_backoff_s = error_backoff_s
+        self.error_backoff_max_s = error_backoff_max_s
+        self.consecutive_errors = 0
+        self.last_error = None
+        self.fatal = None            # why the loop died, if it did
+        self.stats = dict(frames=0, analysed=0, repeated=0, stale=0, stale_results=0, alerts=0, refused=0,
+                          config_swaps=0, errors=0)
 
     # --- lifecycle --------------------------------------------------------------------
 
@@ -125,18 +143,53 @@ class Worker:
 
     # --- loop ----------------------------------------------------------------------------
 
+    @property
+    def healthy(self) -> bool:
+        """False once the loop died or keeps failing: never reported as streaming."""
+        if self.fatal is not None or self.consecutive_errors >= self.max_errors:
+            return False
+        started = self.thread.ident is not None
+        return not started or self.thread.is_alive() or self._stop.is_set()
+
     def _run(self):
         try:
             while not self._stop.is_set():
-                self._apply_pending()
-                self.tick()
-                try:
-                    frame = self.framebuffer.get_frame(timeout=self.poll_s)
-                except queue.Empty:
-                    continue
-                self.process(frame)
+                delay = self.step()
+                if delay:
+                    self._stop.wait(delay)
+        except BaseException as e:
+            self.fatal = f"{type(e).__name__}: {e}"[:200]
+            log.critical("camera %s: inference loop died (%s)", self.camera_id, self.fatal)
+            raise
         finally:
             self._close()
+
+    def step(self) -> float:
+        """One iteration of the loop. Returns how long to back off (0: go on). An
+        error in one frame (detector, tracker...) never ends the loop silently."""
+        try:
+            self._apply_pending()
+            self.tick()
+            try:
+                frame = self.framebuffer.get_frame(timeout=self.poll_s)
+            except queue.Empty:
+                return 0.0
+            self.process(frame)
+        except Exception as e:
+            self.consecutive_errors += 1
+            self.stats["errors"] += 1
+            self.last_error = f"{type(e).__name__}: {e}"[:200]
+            level = logging.ERROR if self.consecutive_errors < self.max_errors else logging.CRITICAL
+            log.log(level, "camera %s: frame failed (%d in a row%s): %s", self.camera_id,
+                    self.consecutive_errors, ", unhealthy" if self.consecutive_errors >= self.max_errors else "",
+                    self.last_error, exc_info=self.consecutive_errors == 1)
+            exponent = min(self.consecutive_errors - 1, 16)
+            return min(self.error_backoff_max_s, self.error_backoff_s * 2 ** exponent)
+        if self.consecutive_errors:
+            log.info("camera %s: inference recovered after %d failed frames", self.camera_id,
+                     self.consecutive_errors)
+        self.consecutive_errors = 0
+        return 0.0
 
     def tick(self, now: float | None = None):
         """Timers without a new frame: stable exits expire even if the stream stops."""
@@ -181,6 +234,13 @@ class Worker:
         results = self.recognizer.recognize(frame.image)
         detections = results if isinstance(results, Detections) else Detections.from_results(results)
         with self._lock:
+            # Inference takes time: the stream may have reconnected (new epoch) or the
+            # capture been replaced meanwhile. Checked again just before any mutation.
+            if not self._current(meta, epoch):
+                self.stats["stale_results"] += 1
+                log.info("camera %s: result of frame %s (epoch %s) discarded: capture changed during "
+                         "inference", self.camera_id, frame_id, epoch)
+                return
             result = self.tracker.update(self.camera_id, epoch, frame_id, now, detections, frame.image, size)
             if result is None:
                 return
@@ -192,6 +252,17 @@ class Worker:
         if annotate is not None and meta is not None:
             objs = [o for o in result.objs if (o.conf or 0) >= ANNOTATE_CONF]
             self._call(annotate, meta, objs)
+
+    def _current(self, meta, epoch) -> bool:
+        """The analysed capture still belongs to the live stream of this worker: same
+        capture session (FrameBuffer instance) and same stream epoch."""
+        fb = self.framebuffer
+        if meta is None:
+            return True
+        if getattr(meta, "capture", None) != getattr(fb, "capture_id", getattr(meta, "capture", None)):
+            return False
+        live = getattr(fb, "epoch", epoch)
+        return not isinstance(live, int) or live == epoch
 
     def _execute(self, decisions):
         em = self.eventmanager
@@ -222,7 +293,9 @@ class Worker:
             return None
 
     def metrics(self) -> dict:
-        return dict(self.stats, tracker=dict(self.tracker.stats), episodes=self.machine.metrics())
+        return dict(self.stats, healthy=self.healthy, consecutive_errors=self.consecutive_errors,
+                    last_error=self.last_error, fatal=self.fatal, tracker=dict(self.tracker.stats),
+                    episodes=self.machine.metrics())
 
 
 _REFUSED = object()  # confirmation failed: keep the episode, do not re-alert it

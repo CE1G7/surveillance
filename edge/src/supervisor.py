@@ -10,6 +10,10 @@
   no hit of the old source carried over. Zones and detection parameters are
   handed to the running worker, which swaps them in between frames.
 * The heartbeat's camera map is replaced as a whole after every reconciliation.
+* :meth:`CameraSupervisor.apply` returns ``False`` when a required worker could not
+  be created, started or reconfigured: the heartbeat then keeps reporting the
+  previous applied version and retries. A source this build cannot serve (the
+  factory returns None) is a reported problem, not a failure to retry.
 """
 import logging
 import threading
@@ -63,34 +67,53 @@ class CameraSupervisor:
         self.problems = problems
         return want
 
-    def apply(self, config: EdgeConfig):
+    def apply(self, config: EdgeConfig) -> bool:
+        """Reconcile the workers with ``config``. True only if every required worker
+        runs under it; on False the caller keeps the previous applied version."""
         with self._lock:
             if self.closed:
-                return  # shutting down: a late configuration starts nothing
+                return True  # shutting down: a late configuration starts nothing
             want = self.desired(config)
+            failed = []
             for cid in list(self.workers):
                 if cid not in want or want[cid] != self.sources[cid]:
                     why = "removed or disabled" if cid not in want else "source changed"
                     self._stop(cid, why)
             for cid, source in want.items():
-                runtime = runtime_for(config, cid)
-                worker = self.workers.get(cid)
-                if worker is not None:
-                    worker.apply_config(runtime)
-                    continue
                 try:
+                    runtime = runtime_for(config, cid)
+                    worker = self.workers.get(cid)
+                    if worker is not None:
+                        worker.apply_config(runtime)
+                        continue
                     worker = self.factory(runtime, source)
                 except Exception:
-                    log.exception("camera %s: worker could not be created", cid)
-                    worker = None
+                    log.exception("camera %s: worker could not be created or reconfigured", cid)
+                    failed.append(cid)
+                    self.problems.append(f"camera {cid} failed under configuration v{config.version}")
+                    continue
                 if worker is None:
                     self.problems.append(f"camera {cid} not served")
                     continue
+                try:
+                    worker.start()
+                except Exception:
+                    log.exception("camera %s: worker could not be started", cid)
+                    failed.append(cid)
+                    self.problems.append(f"camera {cid} failed to start")
+                    try:
+                        worker.stop(timeout=self.stop_timeout)
+                    except Exception:
+                        log.exception("camera %s: stopping the failed worker failed", cid)
+                    continue
                 self.workers[cid], self.sources[cid] = worker, source
-                worker.start()
                 log.info("camera %s: worker started (%s, configuration v%s)", cid, source[0], config.version)
-            self.applied_version = config.version
             self._publish()
+            if failed:
+                log.error("configuration v%s not fully applied: cameras %s failed", config.version, failed)
+                return False
+            self.applied_version = config.version
+            return True
 
     def _stop(self, cid, why):
         worker = self.workers.pop(cid)
@@ -104,6 +127,7 @@ class CameraSupervisor:
     def _publish(self):
         if self.heartbeat is not None:
             self.heartbeat.cameras = {cid: w.framebuffer for cid, w in self.workers.items()}
+            self.heartbeat.workers = dict(self.workers)
 
     def stop_all(self, timeout: float) -> bool:
         with self._lock:

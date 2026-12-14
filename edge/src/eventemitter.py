@@ -7,12 +7,16 @@ happen. Each phase has its own worker threads, queue order and timeouts, so a
 blocked upload, a stopped encoder or one UUID in backoff never delays the alert
 of another UUID. Every attempt is a single request; retries are rescheduled on
 disk by the buffer, never slept away inside the request.
+
+Redirects are never followed: ``X-Edge-Key`` must only reach the configured API, so
+a ``3xx`` (other than ``304`` on a conditional config GET) is a controlled failure.
 """
 import email.utils
 import logging
 import random
 import threading
 import time
+from collections import deque
 from datetime import timezone
 from uuid import UUID
 
@@ -26,6 +30,16 @@ log = logging.getLogger(__name__)
 
 TRANSIENT = {408, 425, 429}
 AUTH = {401, 403}
+MAX_BACKOFF_EXPONENT = 32  # 2**32 s is already past any max_backoff_s: never overflow a float
+
+
+def is_redirect(status) -> bool:
+    """A redirect that must not be followed (``304 Not Modified`` is not one)."""
+    return 300 <= status < 400 and status != 304
+
+
+class RedirectRefused(requests.HTTPError):
+    """The API answered with a redirect: refused, the edge key is never re-sent."""
 LANES = {"alerts": ("post",), "clips": ("reconcile", "put")}
 
 
@@ -43,15 +57,22 @@ class EdgeApi:
         return f"{self.base_url}{path}"
 
     def send(self, method: str, path: str, *, timeout: float, **kwargs) -> requests.Response:
-        """One attempt, no retries and no raise on HTTP status. Transport errors raise."""
+        """One attempt, no retries and no raise on HTTP status. Transport errors raise.
+        Redirects are never followed (the ``3xx`` is returned): the edge key would be
+        re-sent to wherever the ``Location`` points."""
         headers = {"X-Edge-Key": self.edge_key, **kwargs.pop("headers", {})}
-        return requests.request(method, self._url(path), headers=headers, timeout=timeout, **kwargs)
+        kwargs.pop("allow_redirects", None)
+        return requests.request(method, self._url(path), headers=headers, timeout=timeout,
+                                allow_redirects=False, **kwargs)
 
     def request(self, method: str, path: str, *, timeout: float | None = None, **kwargs) -> requests.Response:
         """Heartbeat/config helper: retries transport errors and 5xx, raises 4xx."""
         for attempt in range(self.retries + 1):
             try:
                 response = self.send(method, path, timeout=timeout or self.timeout, **kwargs)
+                if is_redirect(response.status_code):
+                    raise RedirectRefused(f"redirect {response.status_code} from {method} {path} refused",
+                                          response=response)
                 if response.status_code < 500:
                     response.raise_for_status()
                     return response
@@ -182,8 +203,8 @@ class EventEmitter:
         self._threads = []
         self._stats_lock = threading.Lock()
         self.stats = dict(delivered=0, clips=0, retries=0, rejected=0, auth_failures=0,
-                          invalid_acks=0, reconciliations=0, reencodes=0)
-        self.first_attempt_ms = []  # alert accepted on disk -> first POST attempt
+                          invalid_acks=0, reconciliations=0, reencodes=0, redirects=0)
+        self.first_attempt_ms = deque(maxlen=1000)  # alert accepted on disk -> first POST attempt
 
     # --- lifecycle ------------------------------------------------------------
 
@@ -239,9 +260,15 @@ class EventEmitter:
             else:
                 self._post(job)
         except Exception as e:
-            # Never leave a lease behind: reschedule and keep the queue moving.
+            # Never leave a lease behind: reschedule and keep the queue moving, even if
+            # computing the backoff itself fails.
             log.exception("event %s: %s failed unexpectedly", job.uid, job.op)
-            self.buffer.complete(job, error=f"internal: {type(e).__name__}", retry_at=self._backoff(job))
+            try:
+                retry_at = self._backoff(job)
+            except Exception:
+                log.exception("event %s: backoff failed, using the maximum", job.uid)
+                retry_at = self.clock() + self.max_backoff_s
+            self.buffer.complete(job, error=f"internal: {type(e).__name__}", retry_at=retry_at)
         return True
 
     # --- helpers --------------------------------------------------------------
@@ -255,8 +282,10 @@ class EventEmitter:
         wait = retry_after(response, now) if response is not None else None
         if wait is not None:
             return now + min(max(wait, floor), self.max_retry_after_s)
-        attempts = max(1, job.state["attempts"].get(job.op, 1))
-        delay = min(self.max_backoff_s, self.backoff_s * 2 ** (attempts - 1))
+        attempts = max(1, int(job.state["attempts"].get(job.op, 1)))
+        # Saturate the exponent first: 2 ** 2000 cannot be converted to a float.
+        exponent = min(attempts - 1, MAX_BACKOFF_EXPONENT)
+        delay = min(self.max_backoff_s, self.backoff_s * 2.0 ** exponent)
         delay = delay * (0.5 + self.rand() / 2)  # jitter: spread reconnecting edges
         return now + max(delay, floor)
 
@@ -301,7 +330,9 @@ class EventEmitter:
             self._retry(job, type(e).__name__)
             return
         status = response.status_code
-        if status in (200, 201):
+        if is_redirect(status):
+            self._redirect(job, response)
+        elif status in (200, 201):
             ack = event_ack(response, uid)
             if ack is None:
                 self._count("invalid_acks")
@@ -330,6 +361,12 @@ class EventEmitter:
                 self._reject(job, describe(response))
         else:  # 400, 404, 409, 415, 422 ...: this body will never be accepted
             self._reject(job, describe(response))
+
+    def _redirect(self, job, response):
+        self._count("redirects")
+        log.error("event %s: %s answered with a redirect (HTTP %s): not followed, check API_URL",
+                  job.uid, job.op, response.status_code)
+        self._retry(job, f"redirect refused: HTTP {response.status_code}", floor=self.auth_backoff_s)
 
     def _degrade(self, job, smaller):
         log.warning("event %s: alert too large, %s", job.uid,
@@ -364,7 +401,9 @@ class EventEmitter:
             self._reencode(job, f"local clip unusable: {short(e)}")
             return
         status = response.status_code
-        if status in (200, 201):
+        if is_redirect(status):
+            self._redirect(job, response)
+        elif status in (200, 201):
             ack = clip_ack(response, uid, size)
             if ack is None:
                 self._count("invalid_acks")
@@ -375,8 +414,9 @@ class EventEmitter:
             self._count("clips")
             log.info("event %s: clip uploaded (%d bytes, sha256 %s…)", uid, size, state["clip"]["sha256"][:12])
         elif status == 404:
-            # Ask the idempotent POST for the real state and upload URL.
-            self.buffer.complete(job, error=describe(response), retry_at=self.clock())
+            # Ask the idempotent POST for the real state and upload URL, with an
+            # exponential backoff per UUID: a persistent 404 never monopolises the lane.
+            self._retry(job, describe(response))
         elif status >= 500 or status in TRANSIENT:
             self._retry(job, describe(response), response)
         elif status in AUTH:

@@ -24,7 +24,15 @@ immutable JPEG references:
 
 Sealed recordings are encoded by a bounded single consumer (``encoder.Encoder``):
 the dispatcher only reserves what the encoder admits, by jobs and bytes; the rest
-waits on disk.
+waits on disk. When the encoder is full the dispatcher sleeps until it frees
+capacity (no polling, no manifest rewritten for a job that was not admitted).
+
+Admission to the persistence queue is bounded for alerts too: at most
+``MAX_PENDING_SESSIONS`` sessions are accepted and not yet closed on disk, and the
+pinned snapshot of each pending alert is counted in ``queued_bytes``. Evidence
+frames may only use the budget minus ``alert_reserve_bytes``, which is kept for
+the snapshots of new alerts, and the persistence thread always writes pending
+alerts before evidence frames.
 """
 import logging
 import os
@@ -52,11 +60,16 @@ POST_EMPTY_SECONDS = float(os.environ.get("POST_EMPTY_SECONDS", "3"))
 RESULT_WAIT_SECONDS = float(os.environ.get("RESULT_WAIT_SECONDS", "2"))
 MAX_QUEUED_FRAMES = int(os.environ.get("MAX_QUEUED_FRAMES", "4096"))
 MAX_QUEUED_BYTES = int(os.environ.get("MAX_QUEUED_BYTES", str(64 * 1024**2)))
+MAX_PENDING_SESSIONS = int(os.environ.get("MAX_PENDING_SESSIONS", "256"))
 SNAPSHOT_QUALITY = 85
 FRAME_QUALITY = 90
 IDLE_GRACE_S = 0.25   # a stream that stopped: frames captured before this would already be here
 LINK_CACHE = 4096
 EPSILON_S = 1e-6      # below one PTS tick: a frame at the limit itself is outside the clip
+DISPATCH_BACKOFF_S = 0.05      # first wait after an unexpected dispatcher error (doubles)
+DISPATCH_BACKOFF_MAX_S = 5.0
+MIN_WAIT_S = 0.01              # never wait 0 s for a due time already reached (no tight loop)
+BUDGET_RETRIES = 3             # encodes refused for disk room before the recording is given up
 
 
 @dataclass(eq=False)
@@ -101,20 +114,28 @@ class Session:
 class EventManager:
     def __init__(self, buffer: EventBuffer, heartbeat, *, encoder=None, encode_queue: Encoder | None = None,
                  backends=None, max_queued_frames: int = MAX_QUEUED_FRAMES,
-                 max_queued_bytes: int = MAX_QUEUED_BYTES, encode_retries: int = 2,
+                 max_queued_bytes: int = MAX_QUEUED_BYTES, max_pending_sessions: int = MAX_PENDING_SESSIONS,
+                 alert_reserve_bytes: int | None = None, budget_retries: int = BUDGET_RETRIES,
+                 encode_retries: int = 2,
                  encode_backoff_s: float = 5.0, idle_s: float = 5.0, tick_s: float = 0.1,
                  pre_event_s: float = PRE_EVENT_SECONDS, max_clip_s: float = MAX_CLIP_SECONDS,
                  post_empty_s: float = POST_EMPTY_SECONDS, result_wait_s: float = RESULT_WAIT_SECONDS,
                  clock=time.time, monotonic=time.monotonic):
         self.buffer = buffer
         self.heartbeat = heartbeat
-        self.stats = dict(alerts=0, lost_alerts=0, dropped_frames=0, clips=0, encode_failures=0,
+        self.stats = dict(alerts=0, lost_alerts=0, refused_alerts=0, dropped_frames=0, dropped_snapshots=0,
+                          clips=0, encode_failures=0, encode_deferred=0, dispatch_errors=0,
                           fallbacks=0, recorded_frames=0, unanalysed_frames=0, missing_frames=0,
                           corrupt_frames=0, peak_queued_frames=0, peak_queued_bytes=0)
         self.encoder = encoder or partial(encode_clip, backends=backends, stats=self.stats)
         self.encode_queue = encode_queue or Encoder(name="event-encoder")
         self.max_queued_frames = max_queued_frames
         self.max_queued_bytes = max_queued_bytes
+        self.max_pending_sessions = max(1, int(max_pending_sessions))
+        # Bytes evidence frames may never take: room for the snapshots of new alerts.
+        self.alert_reserve_bytes = (max_queued_bytes // 8 if alert_reserve_bytes is None
+                                    else max(0, min(int(alert_reserve_bytes), max_queued_bytes)))
+        self.budget_retries = budget_retries
         self.encode_retries = encode_retries
         self.encode_backoff_s = encode_backoff_s
         self.idle_s = idle_s
@@ -125,7 +146,9 @@ class EventManager:
         self.result_wait_s = result_wait_s
         self.clock = clock
         self.monotonic = monotonic
-        self._queue = deque()
+        self._queue = deque()    # frames and closes, in order
+        self._alerts = deque()   # pending alerts ("begin"): persisted before any frame
+        self._pending = set()    # sessions accepted and not yet closed on disk
         self._queued_frames = 0
         self._queued_refs = {}   # JpegRef -> entries in the queue: bytes are counted once
         self._queued_bytes = 0
@@ -142,6 +165,7 @@ class EventManager:
         self.persist_ms = deque(maxlen=1000)  # confirmation -> alert committed on disk
         self.seals = Counter()                # why recording windows closed
         self._refused = False
+        self._refused_bytes = 0
 
     # --- lifecycle ------------------------------------------------------------
 
@@ -217,7 +241,8 @@ class EventManager:
             }
             fps = float(getattr(framebuffer, "fps", 0) or 24)
             window = self._open_window(framebuffer, detections)
-            if best_frame.image is None and best_frame.meta is not None and hasattr(framebuffer, "find"):
+            if (best_frame.image is None and best_frame.meta is not None and hasattr(framebuffer, "find")
+                    and getattr(best_frame.meta, "capture", None) == getattr(framebuffer, "capture_id", None)):
                 snap_ref = framebuffer.find(best_frame.meta.key)
                 if snap_ref is not None:
                     framebuffer.pin([snap_ref])
@@ -233,8 +258,21 @@ class EventManager:
                 session.rejected = True
                 self.stats["lost_alerts"] += 1
                 log.error("event %s refused: shutting down", session.uid)
+            elif len(self._pending) >= self.max_pending_sessions:
+                session.rejected = True
+                self.stats["lost_alerts"] += 1
+                self.stats["refused_alerts"] += 1
+                log.error("event %s refused: %d alerts already waiting for the disk", session.uid,
+                          len(self._pending))
             else:
-                self._queue.append(("begin", session, (body, best_frame, best, snap_ref, fps)))
+                if snap_ref is not None and not self._account(snap_ref, priority=True):
+                    # Not even the alert reserve has room: the alert goes on without it.
+                    framebuffer.unpin([snap_ref])
+                    snap_ref = None
+                    self.stats["dropped_snapshots"] += 1
+                    log.warning("event %s: snapshot dropped, persistence queue full", session.uid)
+                self._pending.add(session)
+                self._alerts.append(("begin", session, (body, best_frame, best, snap_ref, fps)))
                 if window is not None:
                     session.window = window
                     self._windows.append(session)
@@ -280,8 +318,8 @@ class EventManager:
         if not all(hasattr(fb, a) for a in ("window", "pin", "refs_since", "analysis")):
             return None
         metas = [d.meta for d in detections if d.meta is not None]
-        if not metas:
-            return None
+        if not metas or getattr(metas[0], "capture", None) != getattr(fb, "capture_id", None):
+            return None  # no ring, or hits of another capture session: never mix them
         first = metas[0]
         epoch = first.stream_epoch
         refs, complete = fb.window(epoch, first.captured_mono - self.pre_event_s)
@@ -306,39 +344,61 @@ class EventManager:
         """No ring to record from (tests, tools): the analysed frames themselves."""
         return [d for d in detections if d.image is not None or d.jpeg is not None]
 
+    def _account(self, ref, priority=False) -> bool:
+        """Called with ``_cv`` held: count ``ref`` in the queue (its bytes once). Evidence
+        may not use ``alert_reserve_bytes``; an alert's snapshot (``priority``) may."""
+        n = self._queued_refs.get(ref, 0)
+        if n == 0:
+            limit = self.max_queued_bytes - (0 if priority else self.alert_reserve_bytes)
+            if self._queued_bytes + ref.nbytes > limit:
+                return False
+            self._queued_bytes += ref.nbytes
+        self._queued_refs[ref] = n + 1
+        self.stats["peak_queued_bytes"] = max(self.stats["peak_queued_bytes"], self._queued_bytes)
+        return True
+
+    def _unaccount(self, ref):
+        n = self._queued_refs[ref] - 1
+        if n:
+            self._queued_refs[ref] = n
+        else:
+            del self._queued_refs[ref]
+            self._queued_bytes -= ref.nbytes
+
     def _enqueue(self, session, item):
         """Called with ``_cv`` held. Bounded by entries and by unique bytes."""
         ref = item[1] if item[0] == "ref" else None
-        new_bytes = ref.nbytes if ref is not None and ref not in self._queued_refs else 0
-        if (self._queued_frames >= self.max_queued_frames
-                or (new_bytes and self._queued_bytes + new_bytes > self.max_queued_bytes)):
+        if self._queued_frames >= self.max_queued_frames or (ref is not None and not self._account(ref)):
             session.dropped += 1
             self.stats["dropped_frames"] += 1
             if ref is not None:
                 item[3].unpin([ref])
             return False
         self._queued_frames += 1
-        if ref is not None:
-            self._queued_refs[ref] = self._queued_refs.get(ref, 0) + 1
-            self._queued_bytes += new_bytes
         self.stats["peak_queued_frames"] = max(self.stats["peak_queued_frames"], self._queued_frames)
-        self.stats["peak_queued_bytes"] = max(self.stats["peak_queued_bytes"], self._queued_bytes)
         self._queue.append(("frame", session, item))
         return True
 
     def _dequeued(self, kind, item):
         """Called with ``_cv`` held, for every item leaving the queue."""
+        if kind == "begin":
+            if item[3] is not None:
+                self._unaccount(item[3])
+            return
         if kind != "frame":
             return
         self._queued_frames -= 1
         if item[0] == "ref":
-            ref = item[1]
-            n = self._queued_refs[ref] - 1
-            if n:
-                self._queued_refs[ref] = n
-            else:
-                del self._queued_refs[ref]
-                self._queued_bytes -= ref.nbytes
+            self._unaccount(item[1])
+
+    def _pop(self):
+        """Called with ``_cv`` held and something queued: pending alerts first."""
+        kind, session, item = (self._alerts or self._queue).popleft()
+        self._dequeued(kind, item)
+        return kind, session, item
+
+    def _queued(self):
+        return bool(self._alerts or self._queue)
 
     # --- recording windows ------------------------------------------------------------
 
@@ -438,6 +498,7 @@ class EventManager:
             if session in self._windows:
                 self._windows.remove(session)
             if session.rejected:
+                self._pending.discard(session)
                 return
             self.stats["recorded_frames"] += w.frames
             self.stats["unanalysed_frames"] += w.unanalysed
@@ -460,23 +521,24 @@ class EventManager:
     def _persist_loop(self):
         while not self._halt.is_set():
             with self._cv:
-                while not self._queue:
+                while not self._queued():
                     if self._draining or self._halt.is_set():
                         return
                     self._cv.wait(self.idle_s)
                 if self._draining and self.monotonic() >= self._deadline:
-                    log.error("%d recording items not persisted before shutdown", len(self._queue))
+                    log.error("%d recording items not persisted before shutdown",
+                              len(self._queue) + len(self._alerts))
                     self._drop_queue()
                     return
-                kind, session, item = self._queue.popleft()
-                self._dequeued(kind, item)
+                kind, session, item = self._pop()
             self._run(kind, session, item)
 
     def _drop_queue(self):
         """Called with ``_cv`` held: release the references of what will not be written."""
-        while self._queue:
-            kind, session, item = self._queue.popleft()
-            self._dequeued(kind, item)
+        while self._queued():
+            kind, session, item = self._pop()
+            if kind in ("begin", "close"):
+                self._pending.discard(session)
             if kind == "frame" and item[0] == "ref":
                 item[3].unpin([item[1]])
             elif kind == "begin" and item[3] is not None:
@@ -487,10 +549,9 @@ class EventManager:
         done = 0
         while True:
             with self._cv:
-                if not self._queue:
+                if not self._queued():
                     return done
-                kind, session, item = self._queue.popleft()
-                self._dequeued(kind, item)
+                kind, session, item = self._pop()
             self._run(kind, session, item)
             done += 1
 
@@ -504,6 +565,9 @@ class EventManager:
                 item[3].unpin([item[1]])
             elif kind == "begin" and item[3] is not None:
                 session.framebuffer.unpin([item[3]])
+            if kind == "close" or (kind == "begin" and session.rejected):
+                with self._cv:
+                    self._pending.discard(session)
 
     def _persist(self, kind, session, item):
         if kind == "begin":
@@ -550,7 +614,8 @@ class EventManager:
                         w=meta.width, h=meta.height, boxes=boxes_of(objs))
             if meta.pts is not None:
                 info["pts"] = meta.pts
-            link = self._links.get(meta.key)
+            link = self._links.get(meta.identity)  # same capture session only (P0: never reuse
+                                                   # a file of an earlier worker of this camera)
         else:
             frame = item[1]
             meta = frame.meta
@@ -561,8 +626,8 @@ class EventManager:
             if data is None:
                 raise BufferError("frame could not be encoded")
             if self.buffer.append(session.uid, frame_id, data, info, link=link) and item[0] == "ref":
-                self._links[meta.key] = self.buffer.frame_path(session.uid, frame_id)
-                self._links.move_to_end(meta.key)
+                self._links[meta.identity] = self.buffer.frame_path(session.uid, frame_id)
+                self._links.move_to_end(meta.identity)
                 while len(self._links) > LINK_CACHE:
                     self._links.popitem(last=False)
         except BufferError:
@@ -573,24 +638,58 @@ class EventManager:
     # --- encoding: bounded dispatch to one consumer ------------------------------------------
 
     def _encode_loop(self):
+        errors = 0
         while not self._halt.is_set():
             if self._draining:
                 return  # a sealed recording is encoded after the restart
-            seen = self.buffer.version
-            if not self.dispatch_encode():
-                if self._refused:  # encoder full: wait for it to finish something
-                    seen = self.buffer.version
-                due = self.buffer.next_due("encode")
-                timeout = self.idle_s if due is None else min(self.idle_s, max(0.0, due - self.clock()))
-                self.buffer.wait(seen, timeout)
+            try:
+                self.encode_step()
+                errors = 0
+            except Exception:
+                # Supervised: logged and counted, then retried with a bounded backoff.
+                errors += 1
+                self.stats["dispatch_errors"] += 1
+                log.exception("encode dispatcher failed (%d in a row)", errors)
+                self._halt.wait(min(DISPATCH_BACKOFF_MAX_S, DISPATCH_BACKOFF_S * 2 ** min(errors - 1, 16)))
+
+    def encode_step(self):
+        """One round of the dispatcher: dispatch, or sleep until something can change."""
+        seen = self.buffer.version
+        if self.dispatch_encode():
+            return
+        if self._refused:
+            # Encoder full: sleep until it frees capacity (signalled by the encoder),
+            # not until the recording's due time, which has already passed.
+            wait = getattr(self.encode_queue, "wait_capacity", None)
+            if wait is not None and not getattr(self.encode_queue, "closed", False):
+                wait(self._refused_bytes, self.idle_s)
+            else:  # no capacity signal (or a closed encoder): a bounded sleep, never a spin
+                self._halt.wait(min(self.idle_s, DISPATCH_BACKOFF_MAX_S))
+            return
+        due = self.buffer.next_due("encode")
+        timeout = self.idle_s if due is None else min(self.idle_s, max(MIN_WAIT_S, due - self.clock()))
+        self.buffer.wait(seen, timeout)
 
     def dispatch_encode(self) -> bool:
         """Reserve the oldest sealed recording if the encoder admits it. False when
-        nothing is due or the encoder is full (by jobs or bytes): it stays on disk."""
+        nothing is due or the encoder is full (by jobs or bytes): it stays on disk,
+        untouched (admission is checked before the lease, so no manifest is rewritten)."""
         self._refused = False
+        self._refused_bytes = 0
         if not self.encode_queue.admits(0):
             self._refused = True
+            self.stats["encode_deferred"] += 1
             return False
+        peek = getattr(self.buffer, "peek", None)
+        if peek is not None:
+            nxt = peek("encode")
+            if nxt is None:
+                return False
+            nbytes = int(nxt.get("bytes", 0))
+            if not self.encode_queue.admits(nbytes):
+                self._refused, self._refused_bytes = True, nbytes
+                self.stats["encode_deferred"] += 1
+                return False
         job = self.buffer.reserve("encode")
         if job is None:
             return False
@@ -598,7 +697,8 @@ class EventManager:
         if not self.encode_queue.submit(partial(self._encode_job, job), nbytes,
                                         on_drop=partial(self.buffer.release, job)):
             self.buffer.release(job)
-            self._refused = True
+            self._refused, self._refused_bytes = True, nbytes
+            self.stats["encode_deferred"] += 1
             return False
         return True
 
@@ -625,10 +725,11 @@ class EventManager:
                 boxes = entry.get("boxes")
                 frames.append(ClipFrame(path, entry.get("t"),
                                         None if boxes is None else tuple(tuple(b) for b in boxes)))
-            claimed = min(CLIP_LIMIT, max(1024**2, sum(p.stat().st_size for p in paths)))
-            if not self.buffer.claim(claimed):
-                claimed = 0
-                raise BufferError("no room for the clip")
+            # Room for the MP4 while it is written: the margin this recording reserved
+            # when its evidence was admitted is already counted; more is claimed only
+            # when available. The real size is checked when the clip is published.
+            estimate = min(CLIP_LIMIT, sum(p.stat().st_size for p in paths))
+            claimed = self.buffer.claim_output(job, estimate)
             window = state.get("window") or {}
             started = self.monotonic()
             result = self.encoder(frames, tmp, fps=state["fps"], quality=state.get("quality", 0),
@@ -645,7 +746,13 @@ class EventManager:
                          getattr(result, "size", 0), (self.monotonic() - started) * 1000,
                          f", {result.corrupt} corrupt frames skipped" if getattr(result, "corrupt", 0) else "")
         except BufferError as e:
-            self.buffer.complete(job, error=short(e), retry_at=self.clock() + 60)
+            # No disk room for the clip: retried a bounded number of times, then the
+            # recording fails terminally (the alert itself is unaffected).
+            attempts = int(state["attempts"].get("encode", 1))
+            terminal = attempts > self.budget_retries
+            log.error("event %s: %s%s", job.uid, short(e), ", giving up" if terminal else "")
+            self.buffer.complete(job, error=f"budget: {short(e)}",
+                                 retry_at=None if terminal else self.clock() + 60 * attempts)
         except Exception as e:
             self.stats["encode_failures"] += 1
             terminal = not job.frames() or state["attempts"]["encode"] > self.encode_retries
@@ -661,7 +768,8 @@ class EventManager:
 
     def metrics(self) -> dict:
         with self._cv:
-            queue = dict(queued_items=len(self._queue), queued_frames=self._queued_frames,
+            queue = dict(queued_items=len(self._queue) + len(self._alerts), queued_alerts=len(self._alerts),
+                         pending_sessions=len(self._pending), queued_frames=self._queued_frames,
                          queued_bytes=self._queued_bytes, open_windows=len(self._windows))
         return dict(**queue, **self.stats, seals=dict(self.seals), encoder=self.encode_queue.metrics())
 

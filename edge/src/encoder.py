@@ -414,6 +414,17 @@ class Encoder:
         with self._cv:
             return not self._closed and self._admits(int(nbytes))
 
+    @property
+    def closed(self) -> bool:
+        with self._cv:
+            return self._closed
+
+    def wait_capacity(self, nbytes=0, timeout=None) -> bool:
+        """Block until a job of ``nbytes`` would be admitted (or the consumer closes,
+        or ``timeout``). The dispatcher sleeps here instead of polling a full encoder."""
+        with self._cv:
+            return self._cv.wait_for(lambda: self._closed or self._admits(int(nbytes)), timeout)
+
     def submit(self, fn, nbytes, on_drop=None) -> bool:
         """Queue ``fn()``; False (and nothing queued) when the budget is exhausted."""
         nbytes = int(nbytes)

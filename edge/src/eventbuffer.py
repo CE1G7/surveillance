@@ -17,6 +17,16 @@ result for a lease that is no longer held is ignored. The entry is only removed
 once the alert is confirmed (or rejected), the evidence is resolved and no lease
 or open recording remains, so a reader that saw "no clip" can never delete a
 recording that is still being written or encoded.
+
+Due operations are served by due time first (then age), so an entry rescheduled
+again and again can never starve a fresh one. Evidence is admitted together with a
+margin (``OUTPUT_MARGIN``) for the MP4 it will become: the encoder always has room
+for its output, and a clip that still does not fit fails after bounded retries.
+
+Recovery tells corruption from I/O: an unreadable or invalid manifest goes to
+``corrupt/``, but an ``OSError`` (ENOSPC, EIO...) leaves the entry untouched on
+disk, marks the buffer ``degraded`` and is retried later. A manifest that recovery
+does not change is not rewritten.
 """
 import base64
 import copy
@@ -57,6 +67,12 @@ STATES = {
     "upload": ("waiting", "pending", "in_flight", "reconciling", "confirmed", "terminal_failure"),
 }
 DIAGNOSTIC_DIRS = ("failed", "corrupt")
+OUTPUT_MARGIN = float(os.getenv("EVENT_OUTPUT_MARGIN", "0.5"))  # MP4 room per evidence byte
+RECOVERY_RETRY_S = 30.0
+
+
+class _Later(OSError):
+    """Not corrupt, not possible yet: keep the directory and retry the recovery."""
 
 
 def sync_dir(path):
@@ -211,8 +227,10 @@ class EventBuffer:
         self._version = 0
         self._index = {}
         self._reserved = 0
+        self._deferred = {}           # directory -> "entry" | "legacy": recovery to retry (I/O)
+        self._retry_at = 0.0
         self.stats = dict(rejected_alerts=0, evicted=0, dropped_frames=0, archived=0, corrupt=0,
-                          linked_frames=0)
+                          linked_frames=0, recovery_io_errors=0, encode_budget_failures=0)
         self.dir.mkdir(parents=True, exist_ok=True)
         with self._lock:
             self._recover()
@@ -237,9 +255,26 @@ class EventBuffer:
         with self._lock:
             return [UUID(p.name) for p, _ in self._ordered()]
 
+    @property
+    def degraded(self):
+        """Some entries could not be recovered because of I/O errors (retried)."""
+        with self._lock:
+            return bool(self._deferred)
+
+    @staticmethod
+    def _output_reserve(state):
+        """Room kept for the MP4 of a recording that has not published one yet."""
+        if state["recording"] in ("open", "closed", "encoding") and not state.get("clip"):
+            return math.ceil(state["bytes"] * OUTPUT_MARGIN)
+        return 0
+
+    def _used(self, margins=True):
+        return (sum(2 * SLOT + s["bytes"] + (self._output_reserve(s) if margins else 0)
+                    for s in self._index.values()) + self._reserved)
+
     def used_bytes(self):
         with self._lock:
-            return sum(2 * SLOT + s["bytes"] for s in self._index.values()) + self._reserved
+            return self._used()
 
     def metrics(self):
         """Backlog for health reporting: entries, bytes, age of the oldest undelivered alert."""
@@ -249,6 +284,7 @@ class EventBuffer:
             uploads = [s for s in self._index.values() if s["upload"] not in ("confirmed", "terminal_failure")]
             return dict(entries=len(self._index), bytes=self.used_bytes(),
                         pending_alerts=len(pending), pending_uploads=len(uploads),
+                        recovery_pending=len(self._deferred), degraded=bool(self._deferred),
                         oldest_pending_alert_s=now - min(pending) if pending else 0.0, **self.stats)
 
     @property
@@ -269,6 +305,8 @@ class EventBuffer:
     def next_due(self, ops):
         ops = (ops,) if isinstance(ops, str) else ops
         with self._lock:
+            if self._deferred:
+                self._maybe_retry_recovery()
             due = [s["due"].get(op, 0) for s in self._index.values() for op in ops
                    if self._eligible(s, op) and op not in s["leases"]]
             return min(due) if due else None
@@ -285,12 +323,16 @@ class EventBuffer:
             raise ValueError("manifest too large")
         atomic_write(path / MANIFEST, data)
 
-    def _commit(self, path, state):
+    @staticmethod
+    def _settle(state):
         if state["alert"] == "confirmed" and state["upload"] == "waiting":
             if state["recording"] in READY:
                 state["upload"] = "pending"
             elif state["recording"] == "terminal_failure":
                 state["upload"] = "terminal_failure"
+
+    def _commit(self, path, state):
+        self._settle(state)
         self._save(path, state)
         self._index[path] = state
         self._finish(path, state)
@@ -335,11 +377,14 @@ class EventBuffer:
             if n >= self.archive_max or total > self.archive_bytes:
                 shutil.rmtree(entry, ignore_errors=True) if entry.is_dir() else entry.unlink()
 
-    def _room(self, amount, evidence=True):
-        """Evidence may not use the space reserved for the manifests of new alerts."""
-        used = sum(2 * SLOT + s["bytes"] for s in self._index.values()) + self._reserved
+    def _free(self, evidence=True):
+        """Evidence may not use the space reserved for the manifests of new alerts, nor
+        the MP4 margins of other recordings; a new alert may use both (priority)."""
         reserve = min(self.max_bytes // 10, self.max_events * 2 * SLOT) if evidence else 0
-        return used + amount <= self.max_bytes - reserve
+        return self.max_bytes - reserve - self._used(margins=evidence)
+
+    def _room(self, amount, evidence=True):
+        return amount <= self._free(evidence)
 
     def _evict(self):
         """Free one entry for a new alert: the oldest confirmed alert whose clip is
@@ -418,7 +463,7 @@ class EventBuffer:
             state = self._index.get(path)
             if not state or state["recording"] != "open" or state["alert"] == "rejected":
                 return False
-            if not self._room(size):
+            if not self._room(size + math.ceil(size * OUTPUT_MARGIN)):  # and room for its MP4
                 self.stats["dropped_frames"] += 1
                 raise BufferError("evidence capacity exceeded")
             self._reserved += size
@@ -489,31 +534,52 @@ class EventBuffer:
                     and state["upload"] not in ("confirmed", "terminal_failure"))
         raise ValueError(op)
 
+    def _next(self, ops, uid=None):
+        """The due ``(path, op)`` to serve next: earliest due time first, then the
+        oldest entry. An entry retried again and again goes behind fresh work."""
+        if self._deferred:
+            self._maybe_retry_recovery()
+        now = self.clock()
+        best = None
+        for path, current in self._index.items():
+            if uid is not None and path.name != str(uid):
+                continue
+            for rank, op in enumerate(ops):
+                due = current["due"].get(op, 0)
+                if not self._eligible(current, op) or op in current["leases"] or due > now:
+                    continue
+                key = (due, current["created"], path.name, rank)
+                if best is None or key < best[0]:
+                    best = (key, path, op)
+        return (None, None) if best is None else best[1:]
+
+    def peek(self, ops, uid=None):
+        """A copy of the state :meth:`reserve` would lease next, without leasing it."""
+        ops = (ops,) if isinstance(ops, str) else tuple(ops)
+        with self._lock:
+            path, _ = self._next(ops, uid)
+            return None if path is None else copy.deepcopy(self._index[path])
+
     def reserve(self, ops, uid=None):
-        """Lease the oldest due operation among ``ops``. One lease per (UUID, op)."""
+        """Lease the next due operation among ``ops``. One lease per (UUID, op)."""
         ops = (ops,) if isinstance(ops, str) else tuple(ops)
         with self._lock:
             now = self.clock()
-            for path, current in self._ordered():
-                if uid is not None and path.name != str(uid):
-                    continue
-                for op in ops:
-                    if (not self._eligible(current, op) or op in current["leases"]
-                            or current["due"].get(op, 0) > now):
-                        continue
-                    state = copy.deepcopy(current)
-                    if op == "post":
-                        state["alert"] = "in_flight"
-                        state.setdefault("first_attempt", now)
-                    elif op == "put":
-                        state["upload"] = "in_flight"
-                    elif op == "encode":
-                        state["recording"] = "encoding"
-                    state["attempts"][op] = state["attempts"].get(op, 0) + 1
-                    state["leases"][op] = state["generation"] + 1
-                    self._commit(path, state)
-                    return Job(path, op, state["generation"], copy.deepcopy(state))
-        return None
+            path, op = self._next(ops, uid)
+            if path is None:
+                return None
+            state = copy.deepcopy(self._index[path])
+            if op == "post":
+                state["alert"] = "in_flight"
+                state.setdefault("first_attempt", now)
+            elif op == "put":
+                state["upload"] = "in_flight"
+            elif op == "encode":
+                state["recording"] = "encoding"
+            state["attempts"][op] = state["attempts"].get(op, 0) + 1
+            state["leases"][op] = state["generation"] + 1
+            self._commit(path, state)
+            return Job(path, op, state["generation"], copy.deepcopy(state))
 
     def release(self, job):
         """Give a reserved ``encode`` back untouched (encoder full or stopping): the
@@ -536,6 +602,18 @@ class EventBuffer:
             self._reserved += amount
             return True
 
+    def claim_output(self, job, estimate):
+        """Disk for an encoder's MP4 beyond the margin its recording already reserved
+        when the evidence was admitted: what is available, up to ``estimate``. Never
+        refuses: the real size is checked by :meth:`publish_file`. Returns the
+        amount to hand back with ``claimed``."""
+        with self._lock:
+            state = self._index.get(job.path)
+            own = self._output_reserve(state) if state else 0
+            extra = min(max(0, int(estimate) - own), max(0, self._free()))
+            self._reserved += extra
+            return extra
+
     def unclaim(self, amount):
         with self._lock:
             self._reserved -= amount
@@ -549,7 +627,10 @@ class EventBuffer:
             with self._lock:
                 if self._leased(job) is None:
                     return False
-                if info["size"] > claimed and not self._room(info["size"] - claimed):
+                # The recording's own MP4 margin is released by publishing: it counts.
+                credit = claimed + self._output_reserve(self._index[job.path])
+                if info["size"] > credit and not self._room(info["size"] - credit):
+                    self.stats["encode_budget_failures"] += 1
                     raise BufferError("clip capacity exceeded")
                 tmp.replace(job.path / CLIP)
                 sync_dir(job.path)
@@ -642,7 +723,7 @@ class EventBuffer:
         with self._lock:
             if self._leased(job) is None:
                 return False
-            if not self._room(len(data)):
+            if not self._room(len(data) - self._output_reserve(self._index[job.path])):
                 raise BufferError("clip capacity exceeded")
             self._reserved += len(data)
         try:
@@ -662,9 +743,20 @@ class EventBuffer:
 
     # --- recovery -------------------------------------------------------------
 
+    @staticmethod
+    def _comparable(state):
+        """What recovery may change on disk (``bytes`` is recomputed, in memory only)."""
+        return {k: v for k, v in state.items() if k not in ("bytes", "generation")}
+
     def _restore(self, path):
+        """Load one entry. ValueError & co. mean demonstrated corruption; an OSError
+        is an I/O problem (ENOSPC, EIO...) that leaves the entry untouched for a retry."""
         uid = UUID(path.name)
-        state = self.read(uid)
+        try:
+            raw = (path / MANIFEST).read_bytes()
+        except FileNotFoundError:
+            raise ValueError("missing manifest") from None
+        state = json.loads(raw)
         if (state["id"] != str(uid) or state["version"] != 1 or
                 not isinstance(state["body"], dict) or type(state["generation"]) is not int or
                 not math.isfinite(state["created"]) or not math.isfinite(state["fps"]) or
@@ -677,12 +769,13 @@ class EventBuffer:
             ack = state["acks"].get("post") or state["acks"].get("reconcile")
             if not ack or ack["id"] != str(uid) or not valid_upload_url(state.get("upload_url"), uid):
                 raise ValueError("invalid persisted acknowledgement")
+        original = copy.deepcopy(state)
         for leftover in path.glob("*.tmp"):
             leftover.unlink()
         if state["snapshot"]:
             try:
                 Job(path, "post", 0, state).payload()
-            except (OSError, ValueError):
+            except (FileNotFoundError, ValueError):  # missing or changed; other I/O errors propagate
                 log.warning("event %s: snapshot unreadable after restart, sending without it", uid)
                 state["errors"]["snapshot"] = "unreadable after restart"
                 state["snapshot"] = None
@@ -725,7 +818,55 @@ class EventBuffer:
             state["recording"] = "terminal_failure"
             state["errors"]["recording"] = "no evidence persisted"
         state["bytes"] = sum(f.stat().st_size for f in path.iterdir() if f.is_file() and f.name != MANIFEST)
-        self._commit(path, state)
+        self._settle(state)
+        if self._comparable(state) != self._comparable(original):
+            self._commit(path, state)
+        else:  # nothing to record: the manifest on disk is already right
+            self._index[path] = state
+            self._finish(path, state)
+            self._version += 1
+            self._changed.notify_all()
+
+    def _recover_entry(self, path):
+        """Restore (or promote from staging) one directory. Returns False when it was
+        kept in place because of an I/O error."""
+        name = path.name
+        try:
+            if name.startswith(".new-"):
+                dest = self.dir / str(UUID(name[5:]))
+                if not (path / MANIFEST).exists():
+                    raise ValueError("staging directory without manifest")
+                if dest.exists():
+                    raise ValueError("duplicate staging directory")
+                path.rename(dest)
+                sync_dir(self.dir)
+                path = dest
+            self._restore(path)
+            self._deferred.pop(path, None)
+            return True
+        except (KeyError, ValueError, TypeError, AttributeError) as e:  # JSONDecodeError included
+            log.error("isolating unreadable event directory %s: %s", name, short(e))
+            self._index.pop(path, None)
+            self._deferred.pop(path, None)
+            if path.exists():
+                try:
+                    self._archive(path, "corrupt")
+                except OSError as err:
+                    self._defer(path, "entry", err)
+                    return False
+            return True
+        except OSError as e:
+            # Not proven corrupt: keep it exactly where it is and try again later.
+            self._index.pop(path, None)
+            self._defer(path, "entry", e)
+            return False
+
+    def _defer(self, path, kind, error):
+        self._deferred[path] = kind
+        self.stats["recovery_io_errors"] += 1
+        self._retry_at = self.clock() + RECOVERY_RETRY_S
+        log.error("event directory %s kept in place after an I/O error (degraded, retried in %.0fs): %s",
+                  path.name, RECOVERY_RETRY_S, short(error))
 
     def _recover(self):
         legacy = []
@@ -733,43 +874,67 @@ class EventBuffer:
             name = path.name
             if path.is_symlink() or not path.is_dir() or name in DIAGNOSTIC_DIRS:
                 continue
-            try:
-                if name.startswith(".done-"):
+            if name.startswith(".done-"):
+                try:
                     if len(name) == 38 and UUID(name[6:]).hex == name[6:]:
                         shutil.rmtree(path)  # our own committed tombstone
-                    continue
-                if name.startswith(".new-"):
-                    dest = self.dir / str(UUID(name[5:]))
-                    if not (path / MANIFEST).exists():
-                        raise ValueError("staging directory without manifest")
-                    if dest.exists():
-                        raise ValueError("duplicate staging directory")
-                    path.rename(dest)
-                    sync_dir(self.dir)
-                    path = dest
-                elif "_" in name and name.lstrip(".").split("_", 1)[0].isdigit():
-                    legacy.append(path)
-                    continue
-                elif name.startswith("."):
-                    continue  # not ours: never delete unknown hidden directories
-                self._restore(path)
-            except (KeyError, ValueError, TypeError, AttributeError, OSError, json.JSONDecodeError) as e:
-                log.error("isolating unreadable event directory %s: %s", name, short(e))
-                if path.exists():
-                    self._archive(path, "corrupt")
+                except ValueError:
+                    pass
+                except OSError as e:
+                    log.error("tombstone %s not removed: %s", name, short(e))
+                continue
+            if "_" in name and name.lstrip(".").split("_", 1)[0].isdigit():
+                legacy.append(path)
+                continue
+            if name.startswith(".") and not name.startswith(".new-"):
+                continue  # not ours: never delete unknown hidden directories
+            self._recover_entry(path)
         # Migrate the previous ``timestamp_UUID/event.json`` layout after the
         # canonical entries are loaded: an interrupted migration can see both.
         for path in legacy:
-            try:
-                self._migrate(path)
-            except BufferError:
-                log.error("legacy event %s kept for later: event buffer full", path.name)
-            except (KeyError, ValueError, TypeError, OSError, json.JSONDecodeError) as e:
-                log.error("isolating unreadable legacy event %s: %s", path.name, short(e))
-                if path.exists():
+            self._recover_legacy(path)
+
+    def _recover_legacy(self, path):
+        try:
+            self._migrate(path)
+            self._deferred.pop(path, None)
+        except BufferError:
+            log.error("legacy event %s kept for later: event buffer full", path.name)
+        except (KeyError, ValueError, TypeError) as e:
+            log.error("isolating unreadable legacy event %s: %s", path.name, short(e))
+            self._deferred.pop(path, None)
+            if path.exists():
+                try:
                     self._archive(path, "corrupt")
+                except OSError as err:
+                    self._defer(path, "legacy", err)
+        except OSError as e:
+            self._defer(path, "legacy", e)
+
+    def retry_recovery(self):
+        """Recover again the directories an I/O error kept out of the index."""
+        with self._lock:
+            pending = list(self._deferred.items())
+            self._retry_at = self.clock() + RECOVERY_RETRY_S
+            for path, kind in sorted(pending, key=lambda item: item[1] == "legacy"):
+                if not path.exists():
+                    self._deferred.pop(path, None)
+                elif kind == "legacy":
+                    self._recover_legacy(path)
+                else:
+                    self._recover_entry(path)
+            if not self._deferred:
+                log.info("event buffer recovered from its I/O errors")
+            return not self._deferred
+
+    def _maybe_retry_recovery(self):
+        if self.clock() >= self._retry_at:
+            self.retry_recovery()
 
     def _migrate(self, path):
+        """Import one legacy entry. The legacy directory is removed only once the
+        canonical entry holds everything it had (alert and, if any, the clip): a crash
+        anywhere in between is resumed on the next start, never lost."""
         stamp, key = path.name.lstrip(".").split("_", 1)
         uid = UUID(key)
         body = json.loads((path / "event.json").read_bytes())
@@ -784,18 +949,49 @@ class EventBuffer:
             data = clip.read_bytes()
             clip_info(data)
         if dest not in self._index:
-            self.begin(uid, body, created=int(stamp) / 1e9)
-            if data is None:
-                self.close(uid, "legacy event without clip")
-            else:
-                self.close(uid)
-                job = self.reserve("encode", uid)
-                if job is None or not self.publish(job, data):
-                    raise ValueError("could not import legacy clip")
-        else:
-            current = self._index[dest]
-            expected = dict(body)
-            expected.pop("snapshot_base64", None)
-            if current["body"] != expected:
-                raise ValueError("legacy entry conflicts with an existing UUID")
+            if dest.exists() or dest in self._deferred:
+                raise _Later("canonical entry not recovered yet")
+            if not self.begin(uid, body, created=int(stamp) / 1e9):
+                raise _Later("canonical entry not available yet")
+        current = self._index.get(dest)
+        if current is None:
+            raise _Later("canonical entry not available")
+        expected = dict(body)
+        expected.pop("snapshot_base64", None)
+        if current["body"] != expected:
+            raise ValueError("legacy entry conflicts with an existing UUID")
+        if data is not None and not self._holds_clip(current):
+            self._import_clip(uid, data)
+            if not self._holds_clip(self._index.get(dest)):
+                raise _Later("legacy clip not imported yet")
+        elif current["recording"] == "open":
+            self.close(uid, "legacy event without clip")
         self._discard(path)
+
+    @staticmethod
+    def _holds_clip(state):
+        """The entry no longer needs a clip from elsewhere."""
+        return state is None or (state["recording"] in READY and bool(state.get("clip"))) \
+            or state["upload"] == "confirmed"
+
+    def _import_clip(self, uid, data):
+        """Publish a validated MP4 from outside the encoder (legacy migration)."""
+        path = self.dir / str(uid)
+        info = clip_info(data)
+        if self._index[path]["recording"] == "open":
+            self.close(uid)
+        current = self._index[path]
+        if current["leases"]:
+            raise _Later("entry busy")
+        if not self._room(len(data) - self._output_reserve(current)):
+            raise BufferError("clip capacity exceeded")
+        old = path / CLIP
+        if old.exists():  # a clip the manifest does not acknowledge: replaced
+            old.rename(path / f"invalid-{time.time_ns()}.mp4")
+        atomic_write(path / CLIP, data)
+        state = copy.deepcopy(current)
+        state.pop("interrupted", None)
+        state["errors"].pop("recording", None)
+        state["errors"].pop("encode", None)
+        state.update(clip=info, bytes=state["bytes"] + len(data), recording="ready")
+        self._commit(path, state)

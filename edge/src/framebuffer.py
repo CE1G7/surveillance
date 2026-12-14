@@ -13,6 +13,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from collections import deque
 
 import cv2
@@ -47,6 +48,7 @@ class FrameBuffer:
     def __init__(self, fps=24.0, max_seconds=MAX_BUFFER_SECONDS, *, camera_id=0, max_frames=None,
                  max_bytes=None, quality=JPEG_QUALITY, monotonic=time.monotonic, clock=time.time):
         self.camera_id = camera_id
+        self.capture_id = uuid.uuid4().hex  # never reused: identifies this capture session
         self.fps = float(fps)
         self.max_seconds = float(max_seconds)
         self.max_frames = MAX_BUFFER_FRAMES if max_frames is None else int(max_frames)
@@ -103,7 +105,7 @@ class FrameBuffer:
                 self.stats["dimension_changes"] += 1
             self._size = (w, h)
             self.ite += 1
-            meta = FrameMeta(self.camera_id, self.epoch, self.ite, mono, utc, w, h, pts)
+            meta = FrameMeta(self.camera_id, self.epoch, self.ite, mono, utc, w, h, pts, self.capture_id)
             ref = JpegRef(meta, data) if data is not None else None
             self._drop_latest()
             self._latest = Frame(self.ite, frame_in, ts=utc, meta=meta, jpeg=ref)
@@ -161,7 +163,8 @@ class FrameBuffer:
         """Record the inference result of exactly this capture (empty = analysed, no person)."""
         with self.lock:
             key = meta.key
-            if key[0] != self.camera_id or key not in self._analysis:
+            if (key[0] != self.camera_id or getattr(meta, "capture", None) != self.capture_id
+                    or key not in self._analysis):
                 self.stats["stale_results"] += 1
                 return False
             self._analysis[key] = tuple(objs or ())
