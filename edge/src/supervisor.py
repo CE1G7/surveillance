@@ -5,15 +5,20 @@
   override means *no* drone worker: frames are never attributed to a guessed id.
 * A new camera starts a worker; a removed or disabled one is stopped, which seals
   its confirmed episodes without promoting candidates and leaves every alert and
-  clip already persisted in the event buffer untouched.
+  clip already persisted in the event buffer untouched. Stopping fences the worker
+  at once (no new alert). A worker that does not stop in time is kept *draining*:
+  the configuration is not confirmed, no replacement is started for that camera,
+  and the stop is retried on the next application until it succeeds.
 * A different source (kind or URL) restarts the worker: new capture, new tracker,
   no hit of the old source carried over. Zones and detection parameters are
   handed to the running worker, which swaps them in between frames.
 * The heartbeat's camera map is replaced as a whole after every reconciliation.
 * :meth:`CameraSupervisor.apply` returns ``False`` when a required worker could not
-  be created, started or reconfigured: the heartbeat then keeps reporting the
-  previous applied version and retries. A source this build cannot serve (the
-  factory returns None) is a reported problem, not a failure to retry.
+  be created, started or reconfigured (its reconfiguration raised, was rolled back
+  or did not take effect within ``apply_timeout``), or a worker to remove has not
+  stopped yet: the heartbeat then keeps reporting the previous applied version,
+  stays degraded and retries. A source this build cannot serve (the factory returns
+  None) is a reported problem, not a failure to retry.
 """
 import logging
 import threading
@@ -29,7 +34,7 @@ RTSP = "rtsp"
 
 class CameraSupervisor:
     def __init__(self, factory, heartbeat=None, *, override: int | None = None, serve_fixed: bool = False,
-                 stop_timeout: float = 2.0):
+                 stop_timeout: float = 2.0, apply_timeout: float = 5.0):
         """``factory(runtime, source)`` returns an unstarted worker, or None when the
         source cannot be served by this edge."""
         self.factory = factory
@@ -37,7 +42,9 @@ class CameraSupervisor:
         self.override = override
         self.serve_fixed = serve_fixed
         self.stop_timeout = stop_timeout
+        self.apply_timeout = apply_timeout
         self.workers = {}   # camera id -> worker
+        self.draining = {}  # camera id -> fenced worker whose stop() did not finish yet
         self.sources = {}   # camera id -> source spec it was started with
         self.drone_id = None
         self.problems = []  # why something is not served (degraded state)
@@ -75,16 +82,24 @@ class CameraSupervisor:
                 return True  # shutting down: a late configuration starts nothing
             want = self.desired(config)
             failed = []
+            for cid in list(self.draining):  # stops that did not finish before: retried first
+                self._drain(cid)
             for cid in list(self.workers):
                 if cid not in want or want[cid] != self.sources[cid]:
                     why = "removed or disabled" if cid not in want else "source changed"
                     self._stop(cid, why)
+            for cid in self.draining:
+                failed.append(cid)
+                self.problems.append(f"camera {cid}: previous worker still stopping")
             for cid, source in want.items():
+                if cid in self.draining:
+                    continue  # never two workers of one camera: started once the old one stopped
                 try:
                     runtime = runtime_for(config, cid)
                     worker = self.workers.get(cid)
                     if worker is not None:
-                        worker.apply_config(runtime)
+                        if worker.apply_config(runtime, wait=self.apply_timeout) is False:
+                            raise RuntimeError(f"configuration v{config.version} not applied by the worker")
                         continue
                     worker = self.factory(runtime, source)
                 except Exception:
@@ -118,11 +133,25 @@ class CameraSupervisor:
     def _stop(self, cid, why):
         worker = self.workers.pop(cid)
         self.sources.pop(cid, None)
-        log.info("camera %s: worker stopped (%s)", cid, why)
+        log.info("camera %s: stopping worker (%s)", cid, why)
+        self.draining[cid] = worker
+        self._drain(cid)
+
+    def _drain(self, cid) -> bool:
+        """Stop a fenced worker. True once it is really stopped; otherwise it stays
+        in ``draining`` and the application is not confirmed."""
+        worker = self.draining[cid]
         try:
-            worker.stop(timeout=self.stop_timeout)
+            stopped = worker.stop(timeout=self.stop_timeout) is not False
         except Exception:
             log.exception("camera %s: stopping the worker failed", cid)
+            stopped = False
+        if stopped:
+            del self.draining[cid]
+            log.info("camera %s: worker stopped", cid)
+        else:
+            log.error("camera %s: worker not stopped within %.1fs (fenced, retried)", cid, self.stop_timeout)
+        return stopped
 
     def _publish(self):
         if self.heartbeat is not None:
@@ -132,9 +161,10 @@ class CameraSupervisor:
     def stop_all(self, timeout: float) -> bool:
         with self._lock:
             self.closed = True
-            workers = list(self.workers.items())
+            workers = list(self.workers.items()) + list(self.draining.items())
             self.workers.clear()
             self.sources.clear()
+            self.draining.clear()
             self._publish()
         ok = True
         share = timeout / max(1, len(workers))

@@ -7,8 +7,10 @@ work, quantize=8 with nms=False never labelled NMS-free), raw [B,4+nc,N] vs fina
 P1-10: every build in its own directory with a copy of the weights, nothing written
 beside the source weights, no artefact overwritten, atomic publication."""
 import argparse
+import errno
 import importlib.util
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -435,3 +437,139 @@ def test_p1_18_forced_replacement_is_one_atomic_switch(tmp_path, monkeypatch):
     back.write_bytes(original)
     assert ex.publish(back, m, dest.parent, force=True) == dest
     assert complete(m) and list(dest.parent.glob(".retired-*"))
+
+
+# --- P1 #18 (re-verification): no rollback copy lost after the exchange; serialised publication ---
+
+
+def holds(dest, manifest):
+    """``dest`` is a complete artefact of exactly ``manifest``'s engine."""
+    on_disk = json.loads((dest / "model.engine.json").read_text())
+    return on_disk["engine"]["sha256"] == manifest["engine"]["sha256"] == ex.sha256_file(dest / "model.engine")
+
+
+def replacement(tmp_path, manifest, content=b"different"):
+    other = tmp_path / f"other-{content.decode()}.engine"
+    other.write_bytes(content)
+    return other, dict(manifest, engine=dict(manifest["engine"], sha256=ex.sha256_file(other)))
+
+
+def test_p1_18_failed_fsync_after_the_exchange_is_undone_and_keeps_the_previous_engine(tmp_path, monkeypatch):
+    first, _ = run_build(tmp_path, monkeypatch, b"E")
+    dest, m = Path(first["published"]), first["manifest"]
+    other, changed = replacement(tmp_path, m)
+    swaps, real_fsync = [], ex._fsync_dir
+
+    def swap(a, b):
+        swaps.append((a.name, b.name))
+        ex.exchange(a, b)
+
+    def fsync_dir(path):
+        if Path(path) == dest.parent and swaps:              # the directory fsync after the exchange
+            raise OSError(errno.EIO, "Input/output error")
+        return real_fsync(path)
+
+    monkeypatch.setattr(ex, "_fsync_dir", fsync_dir)
+    with pytest.raises(OSError, match="Input/output"):
+        ex.publish(other, changed, dest.parent, force=True, swap=swap)
+    assert len(swaps) == 2 and swaps[0] == swaps[1]             # exchanged, then exchanged back atomically
+    assert holds(dest, m)                                        # the previous engine is live and intact
+    assert not list(dest.parent.glob(".staging-*")) and not list(dest.parent.glob(".retired-*"))
+    assert other.read_bytes() == b"different"                    # only the staged copy was dropped
+    monkeypatch.setattr(ex, "_fsync_dir", real_fsync)
+    assert ex.publish(other, changed, dest.parent, force=True) == dest and holds(dest, changed)
+    (retired,) = dest.parent.glob(".retired-*")                  # and now the previous one is kept aside
+    assert holds(retired, m)
+
+
+def test_p1_18_failed_fsync_and_failed_undo_still_keep_the_previous_engine(tmp_path, monkeypatch):
+    first, _ = run_build(tmp_path, monkeypatch, b"E")
+    dest, m = Path(first["published"]), first["manifest"]
+    other, changed = replacement(tmp_path, m)
+    swaps, real_fsync = [], ex._fsync_dir
+
+    def swap_once(a, b):
+        swaps.append(1)
+        if len(swaps) > 1:
+            raise OSError(errno.EIO, "exchange failed")
+        ex.exchange(a, b)
+
+    def fsync_dir(path):
+        if Path(path) == dest.parent and swaps:
+            raise OSError(errno.EIO, "Input/output error")
+        return real_fsync(path)
+
+    monkeypatch.setattr(ex, "_fsync_dir", fsync_dir)
+    with pytest.raises(OSError, match="Input/output"):
+        ex.publish(other, changed, dest.parent, force=True, swap=swap_once)
+    assert len(swaps) == 2 and holds(dest, changed)              # the undo failed: the new one is live...
+    (kept,) = list(dest.parent.glob(".retired-*")) + list(dest.parent.glob(".staging-*"))
+    assert holds(kept, m)                                        # ...and the previous one is never deleted
+
+
+def test_p1_18_concurrent_publications_without_force_never_replace_each_other(tmp_path, monkeypatch):
+    first, _ = run_build(tmp_path, monkeypatch, b"E")
+    m = first["manifest"]
+    out = tmp_path / "race"
+    a, ma = replacement(tmp_path, m, b"A")
+    b, mb = replacement(tmp_path, m, b"B")
+    inside, go = threading.Event(), threading.Event()
+    copies, real_copy = [], ex.shutil.copy2
+
+    def copy2(src, dst, *args, **kw):                            # staging of each publication
+        copies.append(threading.current_thread().name)
+        if threading.current_thread().name == "first":
+            inside.set()
+            assert go.wait(5)                                    # holds the publication open
+        return real_copy(src, dst, *args, **kw)
+
+    monkeypatch.setattr(ex.shutil, "copy2", copy2)
+    results = {}
+
+    def publish(name, engine, manifest):
+        try:
+            results[name] = ex.publish(engine, manifest, out)
+        except Exception as e:
+            results[name] = e
+
+    t1 = threading.Thread(target=publish, args=("first", a, ma), name="first")
+    t2 = threading.Thread(target=publish, args=("second", b, mb), name="second")
+    t1.start()
+    try:
+        assert inside.wait(5)                                    # the first one is between check and rename
+        t2.start()
+        t2.join(0.3)
+        assert copies == ["first"] and t2.is_alive()             # the second waits: it cannot even stage
+    finally:
+        go.set()
+        t1.join(5)
+        if t2.ident is not None:
+            t2.join(5)
+    dest = out / m["name"]
+    assert results["first"] == dest and isinstance(results["second"], FileExistsError)
+    assert holds(dest, ma) and copies == ["first"]               # never replaced by the second one
+    assert not list(out.glob(".staging-*")) and not list(out.glob(".retired-*"))
+
+
+def test_p1_18_concurrent_identical_publications_publish_once_and_reuse(tmp_path, monkeypatch):
+    first, _ = run_build(tmp_path, monkeypatch, b"E")
+    m = first["manifest"]
+    out = tmp_path / "race"
+    a, ma = replacement(tmp_path, m, b"A")
+    copies, real_copy = [], ex.shutil.copy2
+    monkeypatch.setattr(ex.shutil, "copy2", lambda *x, **kw: (copies.append(1), real_copy(*x, **kw))[1])
+    barrier = threading.Barrier(4)
+    results = []
+
+    def publish():
+        barrier.wait(5)                                          # all start at the same instant
+        results.append(ex.publish(a, ma, out))
+
+    threads = [threading.Thread(target=publish) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    dest = out / m["name"]
+    assert results == [dest] * 4 and len(copies) == 1 and holds(dest, ma)   # one publication, three reuses
+    assert not list(out.glob(".staging-*"))

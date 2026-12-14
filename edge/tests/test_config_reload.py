@@ -292,7 +292,7 @@ class FakeWorker:
         self.stopped = True
         return True
 
-    def apply_config(self, runtime):
+    def apply_config(self, runtime, wait=None):
         self.applied.append(runtime)
 
 

@@ -9,6 +9,7 @@ import json
 import threading
 import time
 import uuid
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -706,3 +707,442 @@ def test_p1_16_suppressed_motionless_person_alerts_when_it_starts_moving():
     promoted = cam.alerts[1]
     assert promoted.episode.notified and promoted.episode.reason is None
     assert promoted.frames[0].objs and len(cam.extends) == extends + 3  # one alert, then its episode
+
+
+# === Re-verification of the audit (attempt 2): the 7 remaining defects ========================
+
+import av  # noqa: E402
+
+import eventbuffer  # noqa: E402
+from episodes import Params  # noqa: E402
+from test_worker import RecordingEventManager  # noqa: E402
+from worker import Worker  # noqa: E402
+from zones import ZoneMap, validate_zones  # noqa: E402
+
+PYAV_IO_ERRORS = [
+    pytest.param(lambda: av.error.OSError(errno.EIO, "Input/output error"), id="EIO"),
+    pytest.param(lambda: av.error.OSError(errno.ENOSPC, "No space left on device"), id="ENOSPC"),
+    pytest.param(lambda: av.error.MemoryError(errno.ENOMEM, "Cannot allocate memory"), id="ENOMEM"),
+    pytest.param(lambda: av.error.PermissionError(errno.EACCES, "Permission denied"), id="EACCES"),
+]
+
+
+def pyav_failing(monkeypatch, make_error):
+    """PyAV reports a system error while opening an MP4 that is perfectly valid."""
+    calls = []
+
+    def failing(*a, **kw):
+        calls.append(a)
+        raise make_error()
+
+    monkeypatch.setattr(av, "open", failing)
+    return calls
+
+
+# --- P0 #3 (remaining): PyAV I/O errors are I/O, never corruption; fsync after promotion ------
+
+@pytest.mark.parametrize("make_error", PYAV_IO_ERRORS)
+def test_p0_3_pyav_io_error_keeps_a_valid_legacy_clip_and_retries(tmp_path, clock, mp4, monkeypatch, make_error):
+    uid = uuid.uuid4()
+    old = legacy(tmp_path, uid, BODY, mp4)
+    calls = pyav_failing(monkeypatch, make_error)
+    buffer = EventBuffer(tmp_path, clock=clock)
+    assert calls                                                        # the error really happened
+    assert buffer.degraded and buffer.metrics()["recovery_pending"] == 1
+    assert old.exists() and (old / "clip.mp4").read_bytes() == mp4      # untouched, not isolated
+    assert not (tmp_path / "corrupt").exists() and not (tmp_path / "failed").exists()
+    assert buffer.ids() == []
+
+    monkeypatch.undo()                                                  # the I/O problem is gone
+    clock.advance(31)
+    assert buffer.next_due("post") is not None                          # the retry migrates it
+    assert not buffer.degraded and buffer.ids() == [uid] and not old.exists()
+    state = buffer.state(uid)
+    assert state["recording"] == "ready" and state["clip"]["sha256"] == hashlib.sha256(mp4).hexdigest()
+    assert not (tmp_path / "corrupt").exists() and not (tmp_path / "failed").exists()
+
+
+@pytest.mark.parametrize("make_error", PYAV_IO_ERRORS)
+def test_p0_3_pyav_io_error_keeps_a_confirmed_canonical_entry_and_retries(tmp_path, clock, mp4, monkeypatch,
+                                                                         make_error):
+    uid = uuid.uuid4()
+    buffer = EventBuffer(tmp_path, clock=clock)
+    buffer.begin(uid, BODY)
+    buffer.close(uid)                                     # its only evidence is the validated MP4
+    assert buffer.publish(buffer.reserve("encode", uid), mp4)
+    assert buffer.complete(buffer.reserve("post", uid), event_ack(uid))
+    entry = tmp_path / str(uid)
+    manifest = (entry / MANIFEST).read_bytes()
+    assert buffer.state(uid)["upload"] == "pending"
+
+    calls = pyav_failing(monkeypatch, make_error)
+    buffer = EventBuffer(tmp_path, clock=clock)           # restart while the disk misbehaves
+    assert calls
+    assert buffer.degraded and buffer.ids() == []
+    assert (entry / MANIFEST).read_bytes() == manifest and (entry / "clip.mp4").read_bytes() == mp4
+    assert not list(entry.glob("invalid-*"))              # the clip was not set aside as invalid
+    assert not (tmp_path / "corrupt").exists() and not (tmp_path / "failed").exists()
+
+    monkeypatch.undo()
+    clock.advance(31)
+    assert buffer.next_due(("reconcile", "put")) is not None
+    assert not buffer.degraded and buffer.ids() == [uid]
+    state = buffer.state(uid)
+    assert state["recording"] == "ready" and state["upload"] == "pending" and state["alert"] == "confirmed"
+    assert state["clip"]["sha256"] == hashlib.sha256(mp4).hexdigest()
+
+
+def test_p0_3_a_truly_unreadable_mp4_is_still_corruption(tmp_path, clock, mp4):
+    uid = uuid.uuid4()
+    broken = mp4[:8] + b"\0" * (len(mp4) - 8)             # MP4 signature, garbage inside
+    old = legacy(tmp_path, uid, BODY, broken)
+    buffer = EventBuffer(tmp_path, clock=clock)
+    assert not buffer.degraded and not old.exists()
+    assert len(list((tmp_path / "corrupt").iterdir())) == 1
+
+
+def test_p0_3_failed_fsync_after_promoting_a_staging_directory_keeps_it_indexed(tmp_path, clock, monkeypatch):
+    uid = uuid.uuid4()
+    buffer = EventBuffer(tmp_path, clock=clock)
+    buffer.begin(uid, BODY, make_jpeg(1))
+    buffer.append(uid, 0, make_jpeg(2), {"t": 0.0})
+    buffer.close(uid)
+    (tmp_path / str(uid)).rename(tmp_path / f".new-{uid}")   # crash between staging and its rename
+    real = eventbuffer.sync_dir
+    failing = {"on": True}
+    root_syncs = []
+
+    def sync_dir(path):
+        if Path(path) == tmp_path:
+            root_syncs.append(failing["on"])
+            if failing["on"]:
+                raise OSError(errno.EIO, "Input/output error")
+        return real(path)
+
+    monkeypatch.setattr(eventbuffer, "sync_dir", sync_dir)
+    buffer = EventBuffer(tmp_path, clock=clock)
+    assert root_syncs == [True]                                # the rename happened, its fsync failed
+    assert not (tmp_path / f".new-{uid}").exists() and (tmp_path / str(uid) / MANIFEST).exists()
+    assert buffer.ids() == [uid]                               # indexed under its canonical name...
+    assert buffer.degraded and buffer.metrics()["recovery_pending"] == 1   # ...but not declared durable
+    assert buffer.reserve("post", uid) is not None             # and served meanwhile
+
+    clock.advance(31)
+    buffer.next_due("post")                                    # the retry runs here: fsync still fails
+    assert root_syncs == [True, True] and buffer.degraded and buffer.ids() == [uid]
+    failing["on"] = False
+    clock.advance(31)
+    buffer.next_due("post")                                    # retried again: now durable
+    assert root_syncs == [True, True, False] and not buffer.degraded
+    assert buffer.ids() == [uid] and "post" in buffer.state(uid)["leases"]   # same entry, never reloaded
+
+
+# --- P1 #7 (remaining): alerts taking the MP4 margin never push a publication over max_bytes ---
+
+def tiny_noise_jpeg(seed):
+    rng = np.random.default_rng(seed)
+    return cv2.imencode(".jpg", rng.integers(0, 256, (16, 16, 3), dtype=np.uint8))[1].tobytes()
+
+
+def test_p1_7_alerts_consuming_the_margin_never_let_a_clip_exceed_max_bytes(tmp_path, clock, mp4, monkeypatch):
+    budget, slot = 65536, eventbuffer.SLOT
+    seen = []
+    commit = EventBuffer._commit
+
+    def checked_commit(self, path, state):                      # measured inside the lock, every change
+        commit(self, path, state)
+        seen.append(self._used())
+
+    monkeypatch.setattr(EventBuffer, "_commit", checked_commit)
+    buffer = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
+
+    def check():
+        seen.append(buffer.used_bytes())
+        assert max(seen) <= budget, max(seen)
+
+    uid = uuid.uuid4()
+    buffer.begin(uid, BODY)
+    n = 0
+    # Valid JPEGs until the recording, two more alerts and the MP4 no longer fit together.
+    while buffer.state(uid)["bytes"] + 3 * 2 * slot + len(mp4) <= budget:
+        assert buffer.append(uid, n, tiny_noise_jpeg(n), {"t": n / 10})
+        n += 1
+        check()
+    buffer.close(uid)
+    extra = [uuid.uuid4(), uuid.uuid4()]
+    for other in extra:                                         # alerts have priority over the margin
+        assert buffer.begin(other, BODY)
+        check()
+    assert buffer._used(margins=False) + len(mp4) > budget      # the exact audit scenario
+    manager = EventManager(buffer, None, clock=clock, encoder=lambda frames, out, **kw: out.write_bytes(mp4),
+                           budget_retries=3)
+    assert manager.encode_once()
+    check()
+    state = buffer.state(uid)
+    assert state["recording"] == "closed" and not state.get("clip") and "budget" in state["errors"]["encode"]
+    assert not (tmp_path / str(uid) / "clip.mp4").exists() and buffer.stats["encode_budget_failures"] == 1
+
+    # Bounded retries: the clip is never published over budget, it finally fails terminally.
+    rounds = 0
+    while buffer.next_due("encode") is not None:
+        rounds += 1
+        assert rounds <= 10
+        clock.now = max(clock.now, buffer.next_due("encode"))
+        assert manager.encode_once()
+        check()
+    state = buffer.state(uid)
+    assert rounds == 3 and state["recording"] == "terminal_failure" and state["alert"] == "pending"
+    assert max(seen) <= budget
+
+
+def test_p1_7_the_clip_is_published_once_the_alerts_free_their_room(tmp_path, clock, mp4):
+    budget, slot = 65536, eventbuffer.SLOT
+    buffer = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
+    uid = uuid.uuid4()
+    buffer.begin(uid, BODY)
+    n = 0
+    while buffer.state(uid)["bytes"] + 3 * 2 * slot + len(mp4) <= budget:
+        buffer.append(uid, n, tiny_noise_jpeg(n), {"t": n / 10})
+        n += 1
+    buffer.close(uid)
+    extra = [uuid.uuid4(), uuid.uuid4()]
+    for other in extra:
+        buffer.begin(other, BODY)
+    manager = EventManager(buffer, None, clock=clock, encoder=lambda frames, out, **kw: out.write_bytes(mp4))
+    assert manager.encode_once() and buffer.state(uid)["recording"] == "closed"   # refused, not over budget
+    for other in extra:                                         # delivered: they leave the buffer
+        buffer.close(other, "no evidence")
+        assert buffer.complete(buffer.reserve("post", other), event_ack(other))
+    assert buffer.state(extra[0]) is None and buffer.state(extra[1]) is None
+    clock.now = buffer.next_due("encode")
+    assert manager.encode_once()
+    state = buffer.state(uid)
+    assert state["recording"] == "ready" and state["clip"]["size"] == len(mp4)
+    assert buffer.used_bytes() <= budget
+
+
+# --- P1 #11 (remaining): no confirmation before the reconfiguration really took effect --------
+
+def real_worker_factory(made, recognizer=None, poll_s=0.01):
+    def factory(runtime, source):
+        fb = FrameBuffer(10, 30, camera_id=runtime.camera.id)
+        worker = Worker(RecordingEventManager(), runtime.camera.id, recognizer=recognizer or ScriptedRecognizer(),
+                        framebuffer=fb, runtime=runtime, poll_s=poll_s)
+        made.append(worker)
+        return worker
+    return factory
+
+
+def test_p1_11_reconfigure_raising_keeps_v2_degraded_and_is_retried(server):
+    made = []
+    hb = Heartbeat(api(), {})
+    supervisor = CameraSupervisor(real_worker_factory(made), hb, apply_timeout=2.0)
+    hb.listeners.append(supervisor.apply)
+    try:
+        hb.beat()
+        (worker,) = made
+        assert hb.applied_config_version == 2 and not hb.degraded and worker.thread.is_alive()
+        real = worker.machine.reconfigure
+        attempts = []
+
+        def broken(*a, **kw):
+            attempts.append(a[2])
+            raise RuntimeError("zone index could not be rebuilt")
+
+        worker.machine.reconfigure = broken                      # runs on the worker's own thread
+        server.raw = raw_config(version=3, detection={"confidence_threshold": 0.6, "cooldown_seconds": 20,
+                                                      "min_frames": 2})
+        hb.beat()
+        assert attempts == [3] and worker.stats["config_failures"] == 1 and "zone index" in worker.config_error
+        assert hb.applied_config_version == 2 and hb.degraded and hb.pending_config.version == 3
+        assert supervisor.applied_version == 2 and worker.runtime.version == 2 and worker.machine.version == 2
+        assert worker.healthy and supervisor.workers == {7: worker}   # still running v2, not replaced
+        hb.beat()                                                     # retried, still failing
+        assert attempts == [3, 3] and server.beats[-1]["config_version"] == 2 and hb.degraded
+        worker.machine.reconfigure = real
+        hb.beat()                                                     # retried once more: it works now
+        assert hb.applied_config_version == 3 and not hb.degraded and server.beats[-1]["config_version"] == 3
+        assert worker.runtime.version == 3 and worker.machine.params.min_frames == 2 and made == [worker]
+        assert [b["config_version"] for b in server.beats] == [None, 2, 2, 3]
+    finally:
+        assert supervisor.stop_all(2)
+
+
+def test_p1_11_reconfigure_failure_rolls_the_episode_machine_back():
+    cam = Cam(kind="fixed", zones=[LEFT], min_frames=2, static=False)
+    cam.frames(3, P(1, x=0.3))
+    (alert,) = cam.alerts
+    machine = cam.machine
+    before = (machine.version, machine.params, dict(machine.episodes), dict(machine.cooldowns), machine.static)
+    moved = {"id": "left", "name": "L", "polygon": [[0, 0], [0.4, 0], [0.4, 1], [0, 1]]}
+    new_map = ZoneMap("fixed", validate_zones([moved]))
+
+    class Boom(dict):
+        def items(self):                                  # fails half way through, after the exits
+            raise RuntimeError("boom")
+
+    machine.zone_alerts = Boom(machine.zone_alerts)
+    with pytest.raises(RuntimeError):
+        machine.reconfigure(new_map, Params(min_frames=2, static=False), 2, cam.t)
+    after = (machine.version, machine.params, dict(machine.episodes), dict(machine.cooldowns), machine.static)
+    assert after == before and alert.episode.exited_at is None and machine.zonemap is not new_map
+
+
+def test_p1_11_disabled_camera_whose_worker_does_not_stop_is_not_confirmed_nor_alerts(server):
+    entered, release = threading.Event(), threading.Event()
+
+    class Blocking(ScriptedRecognizer):
+        def recognize(self, image):
+            entered.set()
+            release.wait(5)
+            return super().recognize(image)
+
+    server.raw = raw_config(detection={"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1})
+    made = []
+    hb = Heartbeat(api(), {})
+    supervisor = CameraSupervisor(real_worker_factory(made, Blocking({0})), hb, stop_timeout=0.05)
+    hb.listeners.append(supervisor.apply)
+    try:
+        hb.beat()
+        (worker,) = made
+        assert hb.applied_config_version == 2
+        worker.framebuffer.set_frame(make_image(0))              # a person: min_frames=1 would alert
+        assert entered.wait(2)                                   # ...but inference is stuck on it
+
+        disabled = raw_config(version=3, detection={"confidence_threshold": 0.5, "cooldown_seconds": 20,
+                                                    "min_frames": 1})
+        camera(disabled, 7)["enabled"] = False
+        server.raw = disabled
+        hb.beat()
+        assert worker.fenced and worker.thread.is_alive()        # stop() returned False: still draining
+        assert hb.applied_config_version == 2 and hb.degraded and hb.pending_config.version == 3
+        assert supervisor.applied_version == 2 and supervisor.draining == {7: worker}
+        assert server.beats[-1]["config_version"] == 2
+
+        release.set()                                            # the stuck frame completes after stop()
+        worker.thread.join(2)
+        assert not worker.thread.is_alive()
+        assert worker.eventmanager.events == [] and worker.stats["alerts"] == 0 and worker.stats["fenced"] == 1
+
+        hb.beat()                                                # retried: the old worker is gone now
+        assert hb.applied_config_version == 3 and not hb.degraded and supervisor.draining == {}
+        assert server.beats[-1]["config_version"] == 3 and worker.eventmanager.events == []
+    finally:
+        release.set()
+        assert supervisor.stop_all(2)
+
+
+# --- P1 #13 (remaining): a reconnection during tracker.update() never confirms the old epoch ---
+
+def test_p1_13_reconnection_during_tracker_update_raises_no_alert():
+    rig = WorkerRig(min_frames=1, recognizer=ScriptedRecognizer({0, 1}))
+    tracker = rig.worker.tracker
+    real = tracker.update
+    reconnect = {"on": True}
+
+    def update(*a, **kw):
+        result = real(*a, **kw)
+        if reconnect["on"]:
+            rig.fb.new_epoch()                                   # the RTMP source reconnects meanwhile
+        return result
+
+    tracker.update = update
+    rig.step(person=True)                                        # epoch 0 frame, epoch 1 starts while tracking
+    assert rig.em.events == [] and rig.worker.stats["stale_results"] == 1
+    assert rig.worker.stats["analysed"] == 0 and rig.worker.machine.stats["steps"] == 0
+    assert rig.worker.machine.episodes == {} and rig.worker.machine.candidates == {}
+    reconnect["on"] = False
+    rig.step(person=True)                                        # the live epoch alerts as usual
+    assert rig.em.events == [[1]] and rig.worker.tracker.epoch == 1
+
+
+# --- P1 #8 regression: fair dispatch, a due retry is never starved by new work -----------------
+
+def test_p1_8_due_post_retry_is_not_starved_by_fifty_new_posts(tmp_path, clock):
+    buffer = EventBuffer(tmp_path, clock=clock)
+    retried = uuid.uuid4()
+    buffer.begin(retried, BODY)
+    assert buffer.complete(buffer.reserve("post", retried), error="HTTP 503", retry_at=clock.now + 5)
+    clock.advance(1)
+    early = uuid.uuid4()
+    buffer.begin(early, BODY)                                   # ready while the retry backs off
+    job = buffer.reserve("post")
+    assert job.uid == early                                     # backing off: not eligible, lets it through
+    clock.advance(4)                                            # the retry is due now
+    fresh = []
+    for _ in range(50):
+        clock.advance(0.01)
+        fresh.append(uuid.uuid4())
+        buffer.begin(fresh[-1], BODY)
+    order = []
+    while (job := buffer.reserve("post")) is not None:
+        order.append(job.uid)
+    assert order[0] == retried and order[1:] == fresh            # then the new ones, oldest first
+
+
+def test_p1_8_due_clip_retry_is_not_starved_by_thirty_new_puts(tmp_path, clock, mp4):
+    buffer = EventBuffer(tmp_path, clock=clock)
+
+    def ready_clip(uid):
+        buffer.begin(uid, BODY)
+        buffer.append(uid, 0, make_jpeg(1))
+        buffer.close(uid)
+        assert buffer.publish(buffer.reserve("encode", uid), mp4)
+        assert buffer.complete(buffer.reserve("post", uid), event_ack(uid))
+
+    retried, other = uuid.uuid4(), uuid.uuid4()
+    ready_clip(retried)
+    put = buffer.reserve(("reconcile", "put"), retried)
+    assert buffer.complete(put, error="HTTP 503", retry_at=clock.now + 5)   # ambiguous PUT: reconcile later
+    clock.advance(1)
+    ready_clip(other)
+    assert buffer.reserve(("reconcile", "put")).uid == other    # the retry backs off: the next clip passes
+    clock.advance(4)
+    fresh = []
+    for _ in range(30):
+        clock.advance(0.01)
+        fresh.append(uuid.uuid4())
+        ready_clip(fresh[-1])
+    first = buffer.reserve(("reconcile", "put"))
+    assert (first.uid, first.op) == (retried, "reconcile")
+    rest = []
+    while (job := buffer.reserve(("reconcile", "put"))) is not None:
+        rest.append(job.uid)
+    assert rest == fresh
+
+
+# --- P1 #16 regression: a promoted alert carries the configuration in force at promotion ------
+
+def test_p1_16_promoted_alert_carries_the_version_applied_when_it_is_promoted():
+    cam = Cam(kind="fixed", zones=[LEFT], version=1, min_frames=3, cooldown_s=20, static=True, static_s=60)
+    spot = dict(x=0.3, y=0.7)
+    cam.frames(71, P(1, **spot), dt=1.0)                      # v1: alert, then motionless for 70 s
+    cam.frames(25, dt=1.0)                                    # exit and cooldown
+    cam.frames(5, P(2, **spot), dt=1.0)                       # same place, still: suppressed under v1
+    assert cam.stats["suppressed_static"] == 1 and cam.alerts[0].episode.version == 1
+    (suppressed,) = cam.machine.episodes.values()
+    assert suppressed.version == 1 and not suppressed.notified
+    same_zones = ZoneMap("fixed", validate_zones([LEFT]))
+    assert cam.machine.reconfigure(same_zones, Params(min_frames=3, cooldown_s=20, static=True, static_s=60),
+                                   2, cam.t) == []            # v2 applied, the episode survives
+    for k in range(1, 5):                                     # and now the person walks away
+        cam.frame(P(2, x=0.3 - 0.05 * k, y=0.7), dt=1.0)
+    assert len(cam.alerts) == 2 and cam.stats["promoted_static"] == 1
+    assert cam.alerts[1].episode is suppressed and cam.alerts[1].episode.version == 2
+
+
+def test_p1_16_worker_stamps_the_promoted_alert_with_the_applied_version():
+    rig = WorkerRig(min_frames=1)
+    ep_cam = Cam(kind="fixed", zones=[LEFT], version=1, min_frames=3, cooldown_s=20, static=True, static_s=60)
+    rig.worker.machine = ep_cam.machine                       # the worker hands its decisions over
+    spot = dict(x=0.3, y=0.7)
+    ep_cam.frames(71, P(1, **spot), dt=1.0)
+    ep_cam.frames(25, dt=1.0)
+    ep_cam.frames(5, P(2, **spot), dt=1.0)
+    ep_cam.machine.reconfigure(ZoneMap("fixed", validate_zones([LEFT])),
+                               Params(min_frames=3, cooldown_s=20, static=True, static_s=60), 2, ep_cam.t)
+    decisions = []
+    for k in range(1, 5):
+        decisions += ep_cam.frame(P(2, x=0.3 - 0.05 * k, y=0.7), dt=1.0)[0]
+    rig.worker._execute([d for d in decisions if d.kind == "confirm"])
+    assert [m["config_version"] for m in rig.em.meta] == [2]

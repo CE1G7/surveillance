@@ -7,14 +7,22 @@ hold up the next frame.
 
 The applied configuration is an immutable :class:`CameraRuntime` swapped in only
 *between* frames: the frame being analysed finishes under the snapshot it started
-with, and its decisions carry that snapshot's ``config_version``.
+with, and its decisions carry that snapshot's ``config_version``. With ``wait``,
+:meth:`Worker.apply_config` reports whether the swap really happened: a
+reconfiguration that raises is rolled back (the worker keeps running the previous
+version) and reported as a failure, so the configuration is never confirmed.
+
+``stop()`` fences the worker first: from then on no new alert is confirmed (a frame
+still in flight may only extend an episode already notified), even if the loop is
+still busy and ``stop()`` returns ``False`` (draining).
 
 The loop is supervised: an exception while analysing one frame is logged and
 counted, the loop backs off (bounded) and goes on; after ``MAX_CONSECUTIVE_ERRORS``
 failures in a row, or if the thread dies, the worker reports itself unhealthy
 (``healthy``), which the heartbeat turns into ``streaming=False``. A result whose
-capture became stale *during* inference (new stream epoch, another capture session)
-is discarded before it can touch the tracker or the episodes.
+capture became stale *during* inference or tracking (new stream epoch, another
+capture session) is discarded before it can touch the episodes: the capture is
+checked again after the tracker, right before the episodes decide.
 """
 import logging
 import queue
@@ -99,8 +107,13 @@ class Worker:
         self.runtime = runtime
         self.machine = EpisodeMachine(camera_id, runtime.zonemap, runtime.params, runtime.version)
         self._warn(runtime)
-        self._pending = None
+        self._pending = None         # (sequence, CameraRuntime) waiting for the loop
         self._config_lock = threading.Lock()
+        self._config_done = threading.Condition(self._config_lock)
+        self._config_seq = 0         # last requested configuration
+        self._config_applied = 0     # last configuration whose swap finished (or failed)
+        self._config_ok = True       # outcome of that swap
+        self.config_error = None     # why the last reconfiguration failed, if it did
         self._lock = threading.RLock()   # state machine: inference thread vs. stop()
         self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}", daemon=True)
         self._stop = threading.Event()
@@ -111,7 +124,7 @@ class Worker:
         self.last_error = None
         self.fatal = None            # why the loop died, if it did
         self.stats = dict(frames=0, analysed=0, repeated=0, stale=0, stale_results=0, alerts=0, refused=0,
-                          config_swaps=0, errors=0)
+                          config_swaps=0, config_failures=0, fenced=0, errors=0)
 
     # --- lifecycle --------------------------------------------------------------------
 
@@ -120,26 +133,55 @@ class Worker:
         if self.rtmp_server is not None:
             self.rtmp_server.start()
 
+    @property
+    def fenced(self) -> bool:
+        """Stopping: no new alert may be confirmed any more."""
+        return self._stop.is_set()
+
     def stop(self, timeout: float = 5.0) -> bool:
         """Stop within ``timeout``: confirmed episodes are sealed (their alerts are
-        already on disk), candidates are never promoted."""
+        already on disk), candidates are never promoted. The worker is fenced at once:
+        a frame still being analysed raises no alert, even when this returns False."""
+        deadline = time.monotonic() + max(0.0, timeout)
         self._stop.set()
         if self.rtmp_server is not None:
             self.rtmp_server.stop(timeout=timeout)
         if self.thread.is_alive() or self.thread.ident is not None:
-            self.thread.join(timeout)
+            self.thread.join(max(0.0, deadline - time.monotonic()))
         if self.thread.is_alive():
-            log.warning("camera %s: inference still busy at shutdown", self.camera_id)
-            return False  # the loop seals the episodes itself when it returns
+            # Wait for a decision already past the fence check to finish, so nothing
+            # is confirmed after this returns; the loop seals the episodes itself.
+            if self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                self._lock.release()
+            log.warning("camera %s: inference still busy at shutdown (fenced, draining)", self.camera_id)
+            return False
         self._close()
         return True
 
-    def apply_config(self, runtime: CameraRuntime):
-        """Called from the configuration thread; takes effect before the next frame."""
+    def apply_config(self, runtime: CameraRuntime, wait: float | None = None):
+        """Called from the configuration thread; takes effect before the next frame.
+
+        Without ``wait`` it only queues the runtime. With ``wait`` (seconds) it
+        returns True once the worker runs under ``runtime``, False if the swap failed
+        (the previous version stays in force) or did not happen in time. A worker
+        whose loop is not running applies it on the calling thread."""
         if runtime.camera.id != self.camera_id:
             raise ValueError(f"runtime of camera {runtime.camera.id} given to worker {self.camera_id}")
         with self._config_lock:
-            self._pending = runtime
+            self._config_seq += 1
+            seq = self._config_seq
+            self._pending = (seq, runtime)
+        if wait is None:
+            return None
+        if not self.thread.is_alive() or self._stop.is_set():
+            self._apply_pending()
+        with self._config_done:
+            done = self._config_done.wait_for(lambda: self._config_applied >= seq, max(0.0, wait))
+            if not done:
+                log.error("camera %s: configuration v%s not applied within %.1fs", self.camera_id,
+                          runtime.version, wait)
+                return False
+            return self._config_ok
 
     # --- loop ----------------------------------------------------------------------------
 
@@ -198,17 +240,37 @@ class Worker:
 
     def _apply_pending(self):
         with self._config_lock:
-            runtime, self._pending = self._pending, None
-        if runtime is None or runtime is self.runtime:
+            pending, self._pending = self._pending, None
+        if pending is None:
             return
-        with self._lock:
-            decisions = self.machine.reconfigure(runtime.zonemap, runtime.params, runtime.version,
-                                                 self.monotonic())
-            self.runtime = runtime
-            self.stats["config_swaps"] += 1
-            self._execute(decisions)
-        self._warn(runtime)
-        log.info("camera %s: configuration v%s applied", self.camera_id, runtime.version)
+        seq, runtime = pending
+        ok = True
+        try:
+            if runtime is not self.runtime:
+                with self._lock:
+                    try:
+                        # Transactional: on an exception the machine is left as it was.
+                        decisions = self.machine.reconfigure(runtime.zonemap, runtime.params, runtime.version,
+                                                             self.monotonic())
+                    except Exception as e:
+                        ok = False
+                        self.stats["config_failures"] += 1
+                        self.config_error = f"{type(e).__name__}: {e}"[:200]
+                        log.exception("camera %s: configuration v%s could not be applied, still running v%s",
+                                      self.camera_id, runtime.version, self.runtime.version)
+                    else:
+                        self.runtime = runtime
+                        self.config_error = None
+                        self.stats["config_swaps"] += 1
+                        self._execute(decisions)
+                if ok:
+                    self._warn(runtime)
+                    log.info("camera %s: configuration v%s applied", self.camera_id, runtime.version)
+        finally:
+            with self._config_done:
+                if seq >= self._config_applied:
+                    self._config_applied, self._config_ok = seq, ok
+                self._config_done.notify_all()
 
     def _warn(self, runtime):
         if runtime.zonemap.warning:
@@ -236,13 +298,15 @@ class Worker:
         with self._lock:
             # Inference takes time: the stream may have reconnected (new epoch) or the
             # capture been replaced meanwhile. Checked again just before any mutation.
-            if not self._current(meta, epoch):
-                self.stats["stale_results"] += 1
-                log.info("camera %s: result of frame %s (epoch %s) discarded: capture changed during "
-                         "inference", self.camera_id, frame_id, epoch)
+            if not self._admissible(meta, epoch, frame_id, "inference"):
                 return
             result = self.tracker.update(self.camera_id, epoch, frame_id, now, detections, frame.image, size)
             if result is None:
+                return
+            # ...and once more after the tracker, right before the episodes decide: a
+            # reconnection while tracking must not confirm an alert of the old epoch.
+            # The tracker restarts by itself with the first frame of the new epoch.
+            if not self._admissible(meta, epoch, frame_id, "tracking"):
                 return
             self.stats["analysed"] += 1
             self._execute(self.machine.observe(frame, size, result.tracked, now))
@@ -252,6 +316,16 @@ class Worker:
         if annotate is not None and meta is not None:
             objs = [o for o in result.objs if (o.conf or 0) >= ANNOTATE_CONF]
             self._call(annotate, meta, objs)
+
+    def _admissible(self, meta, epoch, frame_id, during) -> bool:
+        """The result may still change the episodes: same capture session and stream
+        epoch. Counts and logs a discarded result."""
+        if not self._current(meta, epoch):
+            self.stats["stale_results"] += 1
+            log.info("camera %s: result of frame %s (epoch %s) discarded: capture changed during %s",
+                     self.camera_id, frame_id, epoch, during)
+            return False
+        return True
 
     def _current(self, meta, epoch) -> bool:
         """The analysed capture still belongs to the live stream of this worker: same
@@ -269,6 +343,11 @@ class Worker:
         for d in decisions:
             ep = d.episode
             if d.kind == "confirm":
+                if self._stop.is_set():
+                    # Fenced (camera removed, disabled or shutting down): never a new alert.
+                    ep.session = _REFUSED
+                    self.stats["fenced"] += 1
+                    continue
                 session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames),
                                      zone_id=ep.zone_id, config_version=ep.version)
                 ep.session = _REFUSED if session is None else session

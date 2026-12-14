@@ -36,7 +36,8 @@ Rules (``N = min_frames``, ``M = max(N + 2, 5)``):
    movement). An identity seen moving is never suppressed, and a record not seen
    for ``static_s`` is forgotten, so a place is never silenced for good. A
    suppressed episode whose subject then moves away from the suppressed position
-   is promoted: it raises its alert.
+   is promoted: it raises its alert, stamped with the configuration version in
+   force when the promotion is decided (not the one it was suppressed under).
 7. Votes never add up across zones: an identity seen unambiguously inside another
    zone (after border hysteresis) drops its candidacy in the previous one. Being
    outside every zone is only a miss.
@@ -254,7 +255,36 @@ class EpisodeMachine:
 
     def reconfigure(self, zonemap, params: Params, version, now) -> list:
         """A new applied configuration, between frames. Candidates never mix
-        configurations; an episode survives only if its zone is unchanged."""
+        configurations; an episode survives only if its zone is unchanged.
+
+        Transactional: if it raises, the machine is exactly as before (same
+        configuration, candidates, episodes, cooldowns) and nothing was decided."""
+        saved = self._snapshot()
+        try:
+            return self._reconfigure(zonemap, params, version, now)
+        except BaseException:
+            self._rollback(saved)
+            raise
+
+    def _snapshot(self):
+        return dict(zonemap=self.zonemap, params=self.params, version=self.version,
+                    candidates=dict(self.candidates), episodes=dict(self.episodes),
+                    exited={ep: ep.exited_at for ep in self.episodes.values()}, cooldowns=dict(self.cooldowns),
+                    zone_alerts=dict(self.zone_alerts), track_zone=dict(self.track_zone), static=self.static,
+                    static_records=list(self.static.records), stats=dict(self.stats))
+
+    def _rollback(self, saved):
+        self.zonemap, self.params, self.version = saved["zonemap"], saved["params"], saved["version"]
+        self.candidates, self.episodes = saved["candidates"], saved["episodes"]
+        for ep, exited_at in saved["exited"].items():
+            ep.exited_at = exited_at
+        self.cooldowns, self.zone_alerts = saved["cooldowns"], saved["zone_alerts"]
+        self.track_zone = saved["track_zone"]
+        self.static = saved["static"]
+        self.static.records = saved["static_records"]
+        self.stats = saved["stats"]
+
+    def _reconfigure(self, zonemap, params: Params, version, now) -> list:
         out = []
         self.candidates.clear()
         def same(z):
@@ -410,8 +440,10 @@ class EpisodeMachine:
         return [Decision("confirm", ep, frames)]
 
     def _promote(self, ep: Episode, hit, now) -> list:
-        """A statically suppressed episode whose subject moved: it is not a repetition."""
+        """A statically suppressed episode whose subject moved: it is not a repetition.
+        Its alert is decided now, so it carries the configuration applied now."""
         ep.notified, ep.reason, ep.suppressed_box = True, None, None
+        ep.version = self.version
         self.stats["promoted_static"] += 1
         self.stats["notified"] += 1
         self.zone_alerts[ep.zone_id] = now

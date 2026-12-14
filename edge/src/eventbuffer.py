@@ -18,18 +18,29 @@ once the alert is confirmed (or rejected), the evidence is resolved and no lease
 or open recording remains, so a reader that saw "no clip" can never delete a
 recording that is still being written or encoded.
 
-Due operations are served by due time first (then age), so an entry rescheduled
-again and again can never starve a fresh one. Evidence is admitted together with a
-margin (``OUTPUT_MARGIN``) for the MP4 it will become: the encoder always has room
-for its output, and a clip that still does not fit fails after bounded retries.
+Due operations are served in the order they became due: a retry by its due time,
+new work (never scheduled) by its creation time, then the oldest entry. An entry
+rescheduled again and again goes behind work that was due before it, and a retry
+whose time has come is never overtaken indefinitely by work created after it; a
+retry still backing off is not eligible at all and lets the next entry through.
 
-Recovery tells corruption from I/O: an unreadable or invalid manifest goes to
-``corrupt/``, but an ``OSError`` (ENOSPC, EIO...) leaves the entry untouched on
-disk, marks the buffer ``degraded`` and is retried later. A manifest that recovery
-does not change is not rewritten.
+Evidence is admitted together with a margin (``OUTPUT_MARGIN``) for the MP4 it will
+become. The margins are *soft*: a new alert may take them (alerts have priority), so
+at most the free space is counted for them and ``used_bytes() <= max_bytes`` always
+holds. An MP4 is published only if the buffer stays within ``max_bytes`` once it is
+in place; a clip that does not fit fails after bounded retries, never over budget.
+
+Recovery tells corruption from I/O: an unreadable or invalid manifest or MP4 goes to
+``corrupt/`` (or the clip is set aside), but an ``OSError`` (ENOSPC, EIO...), PyAV's
+I/O errors included, leaves the entry untouched on disk, marks the buffer
+``degraded`` and is retried later. A staging directory promoted to its canonical
+name is indexed even if the directory fsync after the rename fails; that fsync is
+retried (``degraded``) until it succeeds. A manifest that recovery does not change
+is not rewritten.
 """
 import base64
 import copy
+import errno
 import hashlib
 import io
 import json
@@ -75,6 +86,24 @@ class _Later(OSError):
     """Not corrupt, not possible yet: keep the directory and retry the recovery."""
 
 
+# System errors PyAV may report while opening or decoding a perfectly valid file:
+# they say nothing about the MP4 itself.
+TRANSIENT_ERRNOS = frozenset(getattr(errno, name) for name in (
+    "EIO", "ENOSPC", "ENOMEM", "EACCES", "EPERM", "EROFS", "EAGAIN", "EWOULDBLOCK", "EINTR", "EBUSY",
+    "ETIMEDOUT", "ENFILE", "EMFILE", "ESTALE", "EDQUOT", "ENOENT", "ENXIO", "ENODEV") if hasattr(errno, name))
+
+
+def _av_failure(error, what="MP4"):
+    """The exception to raise for a PyAV error while validating an MP4: a builtin
+    ``OSError`` for an I/O problem (retried, the file is kept), ``ValueError`` only
+    for a file PyAV demonstrably cannot read (corrupt)."""
+    code = getattr(error, "errno", None)
+    if isinstance(error, (OSError, MemoryError)) or code in TRANSIENT_ERRNOS:
+        return OSError(code if code in TRANSIENT_ERRNOS else errno.EIO,
+                       f"I/O error while reading the {what}: {type(error).__name__}: {short(error)}")
+    return ValueError(f"unreadable {what}: {type(error).__name__}")
+
+
 def sync_dir(path):
     fd = os.open(path, os.O_DIRECTORY)
     try:
@@ -106,7 +135,7 @@ def clip_file_info(path):
             if not container.streams.video or next(container.decode(video=0), None) is None:
                 raise ValueError("unreadable MP4")
     except av.error.FFmpegError as e:
-        raise ValueError(f"unreadable MP4: {type(e).__name__}") from None
+        raise _av_failure(e) from e
     digest = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1024 * 1024), b""):
@@ -123,7 +152,7 @@ def clip_info(data):
             if not container.streams.video or next(container.decode(video=0), None) is None:
                 raise ValueError("unreadable MP4")
     except av.error.FFmpegError as e:
-        raise ValueError(f"unreadable MP4: {type(e).__name__}") from None
+        raise _av_failure(e) from e
     return {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
@@ -227,7 +256,7 @@ class EventBuffer:
         self._version = 0
         self._index = {}
         self._reserved = 0
-        self._deferred = {}           # directory -> "entry" | "legacy": recovery to retry (I/O)
+        self._deferred = {}           # directory -> "entry" | "legacy" | "sync": recovery to retry (I/O)
         self._retry_at = 0.0
         self.stats = dict(rejected_alerts=0, evicted=0, dropped_frames=0, archived=0, corrupt=0,
                           linked_frames=0, recovery_io_errors=0, encode_budget_failures=0)
@@ -269,8 +298,15 @@ class EventBuffer:
         return 0
 
     def _used(self, margins=True):
-        return (sum(2 * SLOT + s["bytes"] + (self._output_reserve(s) if margins else 0)
-                    for s in self._index.values()) + self._reserved)
+        """Bytes in use: manifests, evidence, MP4s and reservations in flight (the
+        *hard* part) plus, with ``margins``, the MP4 margins of open recordings. A
+        margin is soft: a new alert may take it, so only what is still free beyond
+        the hard part is counted for them (never more than ``max_bytes`` in all)."""
+        hard = sum(2 * SLOT + s["bytes"] for s in self._index.values()) + self._reserved
+        if not margins:
+            return hard
+        soft = sum(self._output_reserve(s) for s in self._index.values())
+        return hard + min(soft, max(0, self.max_bytes - hard))
 
     def used_bytes(self):
         with self._lock:
@@ -385,6 +421,17 @@ class EventBuffer:
 
     def _room(self, amount, evidence=True):
         return amount <= self._free(evidence)
+
+    def _output_fits(self, path, size, claimed=0):
+        """An MP4 of ``size`` bytes can replace the margin of the recording at ``path``
+        (plus ``claimed`` bytes reserved for it) without the buffer ever exceeding
+        ``max_bytes``. Beyond its own credit it may only use evidence room: never the
+        reserve kept for new alerts nor the margins of other recordings."""
+        current = self._index[path]
+        credit = claimed + self._output_reserve(current)
+        if self._used(margins=False) - claimed + size > self.max_bytes:
+            return False  # alerts took the margin meanwhile: publishing would overrun the budget
+        return size <= credit or self._room(size - credit)
 
     def _evict(self):
         """Free one entry for a new alert: the oldest confirmed alert whose clip is
@@ -534,9 +581,18 @@ class EventBuffer:
                     and state["upload"] not in ("confirmed", "terminal_failure"))
         raise ValueError(op)
 
+    @staticmethod
+    def _due(state, op):
+        """When ``op`` became due: its scheduled retry, or for work never scheduled
+        (due 0) the creation of the entry. Ordering by this instant serves work in
+        the order it became ready: fresh work never overtakes a retry that was due
+        before it was created, however much of it keeps arriving."""
+        due = state["due"].get(op, 0)
+        return due if due > 0 else state["created"]
+
     def _next(self, ops, uid=None):
-        """The due ``(path, op)`` to serve next: earliest due time first, then the
-        oldest entry. An entry retried again and again goes behind fresh work."""
+        """The due ``(path, op)`` to serve next: the one due earliest (see
+        :meth:`_due`), then the oldest entry. A retry still backing off is skipped."""
         if self._deferred:
             self._maybe_retry_recovery()
         now = self.clock()
@@ -548,7 +604,7 @@ class EventBuffer:
                 due = current["due"].get(op, 0)
                 if not self._eligible(current, op) or op in current["leases"] or due > now:
                     continue
-                key = (due, current["created"], path.name, rank)
+                key = (self._due(current, op), current["created"], path.name, rank)
                 if best is None or key < best[0]:
                     best = (key, path, op)
         return (None, None) if best is None else best[1:]
@@ -627,9 +683,9 @@ class EventBuffer:
             with self._lock:
                 if self._leased(job) is None:
                     return False
-                # The recording's own MP4 margin is released by publishing: it counts.
-                credit = claimed + self._output_reserve(self._index[job.path])
-                if info["size"] > credit and not self._room(info["size"] - credit):
+                # The recording's own MP4 margin is released by publishing: it counts,
+                # but only as far as the buffer as a whole stays within ``max_bytes``.
+                if not self._output_fits(job.path, info["size"], claimed):
                     self.stats["encode_budget_failures"] += 1
                     raise BufferError("clip capacity exceeded")
                 tmp.replace(job.path / CLIP)
@@ -638,6 +694,9 @@ class EventBuffer:
                 state.update(clip=info, bytes=state["bytes"] + info["size"],
                              recording="partial" if partial else "ready")
                 state["errors"].pop("encode", None)
+                # The claim becomes the clip itself in the same step: never counted twice.
+                self._reserved -= claimed
+                claimed = 0
                 self._commit(job.path, state)
                 return True
         finally:
@@ -723,9 +782,11 @@ class EventBuffer:
         with self._lock:
             if self._leased(job) is None:
                 return False
-            if not self._room(len(data) - self._output_reserve(self._index[job.path])):
+            if not self._output_fits(job.path, len(data)):
+                self.stats["encode_budget_failures"] += 1
                 raise BufferError("clip capacity exceeded")
             self._reserved += len(data)
+        reserved = len(data)
         try:
             atomic_write(job.path / CLIP, data)
             with self._lock:
@@ -735,11 +796,13 @@ class EventBuffer:
                 state.update(clip=info, bytes=state["bytes"] + len(data),
                              recording="partial" if partial else "ready")
                 state["errors"].pop("encode", None)
+                self._reserved -= reserved  # the reservation becomes the clip: never counted twice
+                reserved = 0
                 self._commit(job.path, state)
                 return True
         finally:
             with self._lock:
-                self._reserved -= len(data)
+                self._reserved -= reserved
 
     # --- recovery -------------------------------------------------------------
 
@@ -831,6 +894,7 @@ class EventBuffer:
         """Restore (or promote from staging) one directory. Returns False when it was
         kept in place because of an I/O error."""
         name = path.name
+        unsynced = None  # the promotion rename happened but is not durable yet
         try:
             if name.startswith(".new-"):
                 dest = self.dir / str(UUID(name[5:]))
@@ -839,10 +903,17 @@ class EventBuffer:
                 if dest.exists():
                     raise ValueError("duplicate staging directory")
                 path.rename(dest)
-                sync_dir(self.dir)
-                path = dest
+                path = dest  # from here on the entry only exists under its canonical name
+                try:
+                    sync_dir(self.dir)
+                except OSError as e:
+                    unsynced = e
             self._restore(path)
             self._deferred.pop(path, None)
+            if unsynced is not None:
+                # Indexed and served, but the rename may not survive a power cut yet:
+                # degraded until the directory fsync succeeds.
+                self._defer(path, "sync", unsynced)
             return True
         except (KeyError, ValueError, TypeError, AttributeError) as e:  # JSONDecodeError included
             log.error("isolating unreadable event directory %s: %s", name, short(e))
@@ -858,8 +929,21 @@ class EventBuffer:
         except OSError as e:
             # Not proven corrupt: keep it exactly where it is and try again later.
             self._index.pop(path, None)
-            self._defer(path, "entry", e)
+            self._defer(path, "entry" if unsynced is None else "sync", e)
             return False
+
+    def _retry_sync(self, path):
+        """Make a promotion rename durable, then (re)load the entry if it is not
+        indexed yet. The entry stays deferred (degraded) until both succeed."""
+        try:
+            sync_dir(self.dir)
+        except OSError as e:
+            self._defer(path, "sync", e)
+            return False
+        self._deferred.pop(path, None)
+        if path not in self._index:
+            return self._recover_entry(path)
+        return True
 
     def _defer(self, path, kind, error):
         self._deferred[path] = kind
@@ -921,6 +1005,8 @@ class EventBuffer:
                     self._deferred.pop(path, None)
                 elif kind == "legacy":
                     self._recover_legacy(path)
+                elif kind == "sync":
+                    self._retry_sync(path)
                 else:
                     self._recover_entry(path)
             if not self._deferred:
@@ -983,7 +1069,7 @@ class EventBuffer:
         current = self._index[path]
         if current["leases"]:
             raise _Later("entry busy")
-        if not self._room(len(data) - self._output_reserve(current)):
+        if not self._output_fits(path, len(data)):
             raise BufferError("clip capacity exceeded")
         old = path / CLIP
         if old.exists():  # a clip the manifest does not acknowledge: replaced

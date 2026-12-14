@@ -32,6 +32,7 @@ checks an engine and publishes nothing.
 """
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -403,22 +404,59 @@ def _published_ok(dest: Path, sha: str) -> bool:
         return False
 
 
-_RENAME_EXCHANGE = 2  # linux/fs.h
+_RENAME_NOREPLACE = 1  # linux/fs.h
+_RENAME_EXCHANGE = 2
+PUBLISH_LOCK = ".publish.lock"
 
 
-def exchange(a: Path, b: Path):
-    """Swap two paths atomically (``renameat2(RENAME_EXCHANGE)``): at every instant
-    both names exist. Raises OSError where the kernel or filesystem cannot do it."""
+def _renameat2(a: Path, b: Path, flags: int):
     import ctypes
     import ctypes.util
     libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
     fn = getattr(libc, "renameat2", None)
     if fn is None:
-        raise OSError(38, "renameat2 not available")
+        raise OSError(errno.ENOSYS, "renameat2 not available")
     AT_FDCWD = -100
-    if fn(AT_FDCWD, os.fsencode(str(a)), AT_FDCWD, os.fsencode(str(b)), _RENAME_EXCHANGE) != 0:
+    if fn(AT_FDCWD, os.fsencode(str(a)), AT_FDCWD, os.fsencode(str(b)), flags) != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), str(a))
+
+
+def exchange(a: Path, b: Path):
+    """Swap two paths atomically (``renameat2(RENAME_EXCHANGE)``): at every instant
+    both names exist. Raises OSError where the kernel or filesystem cannot do it."""
+    _renameat2(a, b, _RENAME_EXCHANGE)
+
+
+def rename_noreplace(a: Path, b: Path):
+    """Rename ``a`` to ``b`` only if ``b`` does not exist (``RENAME_NOREPLACE``):
+    FileExistsError otherwise. Where the flag is unsupported, a plain rename of a
+    directory still refuses a non-empty target (callers hold the publish lock)."""
+    try:
+        _renameat2(a, b, _RENAME_NOREPLACE)
+    except OSError as e:
+        if e.errno not in (errno.ENOSYS, errno.EINVAL):
+            raise
+        if os.path.lexists(b):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(b)) from None
+        os.rename(a, b)
+
+
+@contextlib.contextmanager
+def publish_lock(output_dir: Path):
+    """Exclusive ``flock`` on ``<output_dir>/.publish.lock``: publications into one
+    directory are serialised, between processes and between threads alike (each
+    holder opens its own file description)."""
+    import fcntl
+    fd = os.open(output_dir / PUBLISH_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _fsync_dir(path: Path):
@@ -429,54 +467,103 @@ def _fsync_dir(path: Path):
         os.close(fd)
 
 
+def _existing(dest: Path, sha: str) -> Path:
+    if _published_ok(dest, sha):
+        return dest  # identical artefact already published
+    raise FileExistsError(f"{dest} exists with a different or altered engine (use --force to replace it)")
+
+
 def publish(engine: Path, manifest: dict, output_dir: Path, force=False, *, swap=None) -> Path:
     """Stage ``model.engine`` + ``model.engine.json`` in a hidden directory on the same
     filesystem and move it into place: readers see all of it or none of it.
 
+    * Serialised: the whole decision (exists? identical?) and the move happen under
+      an exclusive ``flock`` of ``<output_dir>/.publish.lock``, and without ``force``
+      the move itself is a ``RENAME_NOREPLACE``: two concurrent publications never
+      replace one another. The second one either reuses an identical artefact or
+      fails with FileExistsError.
     * Idempotent: an artefact is "already published" only if its manifest *and* the
       SHA-256 of the engine file on disk match; an altered engine is never reused.
     * ``force`` replaces a published artefact with one atomic exchange of the fully
       prepared staging directory and the live one: the destination never disappears,
-      even if the process dies at any point. The previous artefact is kept aside as
-      ``.retired-*``; without an atomic exchange the replacement is refused."""
+      even if the process dies at any point. The previous artefact is only moved
+      aside as ``.retired-*`` once the exchange is durable (directory fsynced). If
+      anything fails after the exchange, the exchange is undone atomically (the
+      previous artefact is live again) before the error is raised; if even that is
+      impossible the previous artefact is kept as ``.retired-*``, never deleted.
+      Without an atomic exchange the replacement is refused."""
     output_dir = outside_repo(output_dir, "--output-dir")
     output_dir.mkdir(parents=True, exist_ok=True)
     dest = output_dir / manifest["name"]
     sha = manifest["engine"]["sha256"]
-    if dest.exists() and not force:
-        if _published_ok(dest, sha):
-            return dest  # identical artefact already published
-        raise FileExistsError(f"{dest} exists with a different or altered engine (use --force to replace it)")
     swap = swap or exchange
-    stage = output_dir / f".staging-{uuid.uuid4().hex}"
-    stage.mkdir()
+    with publish_lock(output_dir):
+        if dest.exists() and not force:
+            return _existing(dest, sha)
+        stage = output_dir / f".staging-{uuid.uuid4().hex}"
+        stage.mkdir()
+        swapped = False  # True once ``stage`` holds the previous artefact
+        try:
+            shutil.copy2(engine, stage / "model.engine")
+            if sha256_file(stage / "model.engine") != sha:
+                raise RuntimeError("copy of the engine does not match its hash")
+            (stage / "model.engine.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
+            for f in stage.iterdir():
+                with open(f, "rb") as fh:
+                    os.fsync(fh.fileno())
+            _fsync_dir(stage)
+            if dest.exists():
+                if not force:  # unreachable under the lock, kept as a guard
+                    raise FileExistsError(f"{dest} appeared during the publication")
+                swap(stage, dest)             # one atomic step: dest is the new artefact
+                swapped = True
+            else:
+                try:
+                    rename_noreplace(stage, dest)  # never replaces a concurrent publication
+                except FileExistsError:
+                    shutil.rmtree(stage, ignore_errors=True)
+                    if force:
+                        raise
+                    return _existing(dest, sha)
+            _fsync_dir(output_dir)
+        except BaseException as error:
+            if swapped:
+                _undo_exchange(stage, dest, output_dir, swap, error)
+            else:
+                shutil.rmtree(stage, ignore_errors=True)
+            raise
+        if swapped:  # durable: the staging name now holds the previous artefact
+            retired = output_dir / f".retired-{manifest['name']}-{uuid.uuid4().hex[:8]}"
+            try:
+                os.rename(stage, retired)
+                _fsync_dir(output_dir)
+            except OSError as e:
+                log.warning("previous artefact left in %s (%s)", stage, e)
+    return dest
+
+
+def _undo_exchange(stage: Path, dest: Path, output_dir: Path, swap, error):
+    """After the exchange, something failed (e.g. the directory fsync): ``stage``
+    holds the previous artefact. Exchange back atomically so the previous artefact
+    is live again and drop the new copy; if that is impossible, keep the previous
+    artefact aside as ``.retired-*``. It is never deleted."""
     try:
-        shutil.copy2(engine, stage / "model.engine")
-        if sha256_file(stage / "model.engine") != sha:
-            raise RuntimeError("copy of the engine does not match its hash")
-        (stage / "model.engine.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
-        for f in stage.iterdir():
-            with open(f, "rb") as fh:
-                os.fsync(fh.fileno())
-        _fsync_dir(stage)
-        if dest.exists():
-            swap(stage, dest)             # one atomic step: dest is the new artefact
-            replaced = True
-        else:
-            os.rename(stage, dest)        # nothing to replace: a plain atomic rename
-            replaced = False
-        _fsync_dir(output_dir)
-    except BaseException:
-        shutil.rmtree(stage, ignore_errors=True)
-        raise
-    if replaced:  # the staging name now holds the previous artefact
-        retired = output_dir / f".retired-{manifest['name']}-{uuid.uuid4().hex[:8]}"
+        swap(stage, dest)
+    except BaseException as e:
+        retired = output_dir / f".retired-{dest.name}-{uuid.uuid4().hex[:8]}"
         try:
             os.rename(stage, retired)
-            _fsync_dir(output_dir)
-        except OSError as e:
-            log.warning("previous artefact left in %s (%s)", stage, e)
-    return dest
+            kept = retired
+        except OSError:
+            kept = stage
+        log.error("publication of %s failed after the exchange (%s) and could not be undone (%s): the new "
+                  "artefact is live, the previous one is kept in %s", dest, error, e, kept)
+        return
+    with contextlib.suppress(OSError):
+        _fsync_dir(output_dir)
+    shutil.rmtree(stage, ignore_errors=True)  # now the new copy: its source engine is untouched
+    log.error("publication of %s failed after the exchange (%s): undone, the previous artefact is live again",
+              dest, error)
 
 
 # --- CLI -----------------------------------------------------------------------------------
