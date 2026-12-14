@@ -129,3 +129,23 @@
 @media (max-width: 640px) {
   .event-dialog-layout { grid-template-columns: minmax(0, 1fr); }
 }
+.event-filters {
+  display: grid;
+  /* A date input will not render below roughly 9rem, so the floor is set above
+     that: narrower tracks let the control overflow its cell into the next one. */
+  grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+  align-items: end;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+/* Grid and flex items default to min-width: auto, which is what let the
+   overflow happen in the first place. */
+.event-filters label { display: grid; gap: 4px; min-width: 0; font-size: 0.85rem; color: var(--muted); }
+.event-filters input, .event-filters select { width: 100%; min-width: 0; }
+.event-paging {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
