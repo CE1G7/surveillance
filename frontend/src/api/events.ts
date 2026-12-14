@@ -1,13 +1,29 @@
 import { apiFetch } from "./auth";
 import type { ApiEvent, Page } from "./types";
 
-export async function listEvents(limit: number, signal: AbortSignal): Promise<Page<ApiEvent>> {
-  return (await apiFetch(`/events?limit=${limit}`, { signal, cache: "no-store" })).json();
+export interface EventQuery {
+  from?: string;
+  to?: string;
+  area_id?: number;
+  camera_id?: number;
+  starred?: boolean;
+  has_clip?: boolean;
+  page?: number;
+  limit?: number;
+}
+
+const search = (query: EventQuery) => {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) if (value !== undefined) params.set(key, String(value));
+  return params.toString();
+};
+
+export async function listEvents(query: EventQuery, signal: AbortSignal): Promise<Page<ApiEvent>> {
+  return (await apiFetch(`/events?${search(query)}`, { signal, cache: "no-store" })).json();
 }
 
 export async function getLatestClip(cameraId: number, signal: AbortSignal) {
-  const response = await apiFetch(`/events?camera_id=${cameraId}&has_clip=true&limit=1`, { signal, cache: "no-store" });
-  const page: Page<ApiEvent> = await response.json();
+  const page = await listEvents({ camera_id: cameraId, has_clip: true, limit: 1 }, signal);
   return page.items[0] ?? null;
 }
 

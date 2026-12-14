@@ -129,3 +129,19 @@
 @media (max-width: 640px) {
   .event-dialog-layout { grid-template-columns: minmax(0, 1fr); }
 }
+.event-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
+  align-items: end;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.event-filters label { display: grid; gap: 4px; font-size: 0.85rem; color: var(--muted); }
+.event-filters input, .event-filters select { width: 100%; }
+.event-paging {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}

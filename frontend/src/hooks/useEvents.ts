@@ -41,7 +41,7 @@ export function useEvents() {
 
     (async () => {
       try {
-        const page = await listEvents(KEEP, ctrl.signal);
+        const page = await listEvents({ limit: KEEP }, ctrl.signal);
         if (ctrl.signal.aborted) return;
         merge(page.items);
         lastSeq = Math.max(0, ...page.items.map((e) => e.seq));
@@ -90,7 +90,7 @@ export function useEvents() {
   return { events, stream, setAcknowledged };
 }
 
-function compareEvents(a: ApiEvent, b: ApiEvent) {
+export function compareEvents(a: ApiEvent, b: ApiEvent) {
   return Date.parse(b.detected_at) - Date.parse(a.detected_at) || b.seq - a.seq;
 }
 
