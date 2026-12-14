@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from data import Frame, Obj
 from detection_config import AppliedConfig
 from framebuffer import FrameBuffer
-from streaming import RTMPServer
+from streaming import RTMPServer, RTSPClient
 
 if TYPE_CHECKING:
     from EventManager import EventManager
@@ -21,7 +21,7 @@ DEFAULT_CONFIG = AppliedConfig()
 
 
 class Worker:
-    def __init__(self, eventmanager: EventManager, camera_id: int, rtmp_url: str,
+    def __init__(self, eventmanager: EventManager, camera_id: int, rtsp_url: str | None,
                  recognizer: Recognize | None = None, framebuffer: FrameBuffer | None = None,
                  get_config: Callable[[], AppliedConfig] | None = None):
         if recognizer is None or framebuffer is None:
@@ -31,7 +31,9 @@ class Worker:
             framebuffer = framebuffer if framebuffer is not None else FrameBuffer(24, 30, Recognize())
         self.recognizer = recognizer
         self.framebuffer = framebuffer
-        self.rtmp_server = RTMPServer(self.framebuffer,rtmp_url)
+        self.rtsp_url = rtsp_url
+        self.source = (RTSPClient(framebuffer, rtsp_url) if rtsp_url else
+                       RTMPServer(framebuffer, "rtmp://0.0.0.0:1935/live/stream"))
         self.eventmanager = eventmanager
         self.thread = threading.Thread(target=self._run)
         self._stop = threading.Event()
@@ -46,11 +48,11 @@ class Worker:
 
     def start(self):
         self.thread.start()
-        self.rtmp_server.start()
+        self.source.start()
 
     def stop(self):
         self._stop.set()
-        self.rtmp_server.stop()
+        self.source.stop()
         self.thread.join()
         self.flush(background=False)
 
@@ -68,7 +70,6 @@ class Worker:
                 frame = self.framebuffer.get_frame(timeout=1)
             except queue.Empty:
                 self.stale_count += 1
-                print(len(self.detections))
                 continue
             self.stale_count = 0
             self.process(frame)

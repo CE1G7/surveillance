@@ -1,5 +1,4 @@
 import logging
-import threading
 import time
 
 from eventemitter import EdgeApi
@@ -17,15 +16,13 @@ class Heartbeat:
         self.cameras = cameras
         self.interval_s = interval_s
         self.config = AppliedConfig()
+        self.apply_cameras = None
 
     @property
     def config_version(self):
         return self.config.version
 
-    def start(self):
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self):
+    def run(self):
         self.sync_config()
         while True:
             try:
@@ -46,9 +43,12 @@ class Heartbeat:
 
     def sync_config(self):
         try:
-            config = AppliedConfig.from_response(self.api.get_config())
+            body = self.api.get_config()
+            config = AppliedConfig.from_response(body)
+            if self.apply_cameras is not None:
+                self.cameras = self.apply_cameras(body["cameras"], config)
         except Exception as error:
-            log.warning("could not load edge detection settings; keeping version %s: %s", self.config_version, error)
+            log.warning("could not apply edge config; keeping version %s (%s)", self.config_version, type(error).__name__)
             return
         # Publish one immutable snapshot for all workers after validation.
         self.config = config
