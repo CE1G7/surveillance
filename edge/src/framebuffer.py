@@ -5,7 +5,6 @@ from itertools import islice
 import io
 import av
 import threading
-from inference import Recognize
 from data import Frame, Obj
 from concurrent.futures import Future
 import queue
@@ -43,7 +42,7 @@ class FrameBuffer:
         return self.current_frame.get(timeout=timeout)
 
     #Generate clip from frames 
-    def get_clip(self,detections: list[Frame]):
+    def get_clip(self, detections: list[Frame], *, confidence_threshold: float | None = None):
         print("running get_clip...")
         clip_start = detections[0]
         clip_end = detections[len(detections)-1]
@@ -54,14 +53,14 @@ class FrameBuffer:
         detections_post_missing = detections
         #If frame are missing, frab them from deque and run the model on each frame
         if(missing > 0):
-            detections_post_missing = self.get_missing(detections)
+            detections_post_missing = self.get_missing(detections, confidence_threshold=confidence_threshold)
         clip = self.decode(detections_post_missing)
         print(f"finished running get_clip ({len(clip)} bytes)")
         return clip, detections_post_missing
 
 
     #Get missing frames from buffer and run model on these to fill the gaps
-    def get_missing(self,detections: list[Frame]):
+    def get_missing(self, detections: list[Frame], *, confidence_threshold: float | None = None):
         clip_start_id = detections[0].id
         clip_end_id = detections[len(detections)-1].id
         missing_ids = []
@@ -95,7 +94,8 @@ class FrameBuffer:
         for f in frames:
             decoded_frames.append(Frame(f.id,cv2.imdecode(f.image,cv2.IMREAD_COLOR)))
         
-        additional_detections = self.recognizer.run_async(decoded_frames)
+        options = {} if confidence_threshold is None else {"confidence_threshold": confidence_threshold}
+        additional_detections = self.recognizer.run_async(decoded_frames, **options)
 
         combined = sorted(detections+additional_detections, key=lambda f: f.id)
 

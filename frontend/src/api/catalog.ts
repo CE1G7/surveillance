@@ -1,6 +1,6 @@
 import { apiFetch } from "./auth";
 import { jsonBody } from "./client";
-import type { Area, AreaStatus, Camera, User } from "./types";
+import type { Area, Camera, User } from "./types";
 
 export type UserInput = Pick<User, "name" | "email" | "role" | "area_ids"> & { password?: string };
 export type AreaInput = Pick<Area, "name" | "description">;
@@ -12,10 +12,6 @@ const list = async <T>(path: string, signal: AbortSignal): Promise<T[]> =>
 export const listUsers = (signal: AbortSignal) => list<User>("/users", signal);
 export const listAreas = (signal: AbortSignal) => list<Area>("/areas", signal);
 export const listCameras = (signal: AbortSignal) => list<Camera>("/cameras", signal);
-
-export async function getAreaStatus(id: number, signal: AbortSignal): Promise<AreaStatus> {
-  return (await apiFetch(`/areas/${id}/status`, { signal, cache: "no-store" })).json();
-}
 
 export type Section = "users" | "areas" | "cameras";
 

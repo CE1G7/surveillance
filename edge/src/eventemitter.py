@@ -44,7 +44,7 @@ class EdgeApi:
     def get_config(self) -> dict:
         return self.request("GET", f"{EDGE_PREFIX}/config").json()
 
-    def heartbeat(self, config_version: int | None, uptime_seconds: int, cameras: list[dict]) -> dict:
+    def heartbeat(self, config_version: int | None, uptime_seconds: int | None, cameras: list[dict]) -> dict:
         body = {"config_version": config_version, "uptime_seconds": uptime_seconds, "cameras": cameras}
         return self.request("POST", f"{EDGE_PREFIX}/heartbeat", json=body).json()
 

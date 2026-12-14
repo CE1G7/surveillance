@@ -67,17 +67,6 @@
 .camera-caption > span:not(.status-badge) { font-size: var(--font-small); }
 .camera-age { margin-inline-start: auto; }
 .camera-zones { flex-basis: 100%; }
-.readout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
-  gap: 6px 10px;
-  margin: 0;
-  overflow-wrap: anywhere;
-  font-size: var(--font-small);
-}
-.readout dt { color: var(--muted); }
-.readout dd { margin: 0; font-weight: 600; text-align: end; }
-
 .events { list-style: none; display: grid; gap: 8px; margin: 0; padding: 0; }
 .event-row {
   display: grid;
