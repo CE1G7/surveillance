@@ -32,9 +32,14 @@ class RTMPServer:
         while not self._stop.is_set():
             cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
             self.fps = cap.get(cv2.CAP_PROP_FPS)
+            if cap.isOpened():
+                # A new publisher is a new stream epoch: open recordings of the
+                # previous connection are sealed instead of spanning the cut.
+                self.framebuffer.new_epoch()
             while cap.isOpened() and not self._stop.is_set():
                 ok, frame = cap.read()
                 if not ok:
                     break
-                self.framebuffer.set_frame(frame,self.fps)
+                pos = cap.get(cv2.CAP_PROP_POS_MSEC)
+                self.framebuffer.set_frame(frame, self.fps, pts=pos / 1000 if pos and pos > 0 else None)
             cap.release()

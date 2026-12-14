@@ -152,14 +152,12 @@ class FakeHeartbeat:
 
 
 class RingBuffer:
-    """The framebuffer ring as the manager sees it: encoded frames by id."""
+    """A frame source without the evidence ring (tools, doubles): the manager then
+    records the analysed frames it is handed, as in 1A."""
     fps = 12.5
 
     def __init__(self, ids):
         self.ids = set(ids)
-
-    def jpegs(self, first, last):
-        return [(i, np.frombuffer(make_jpeg(i), np.uint8)) for i in range(first, last + 1) if i in self.ids]
 
 
 def image(h=100, w=200):
@@ -225,22 +223,53 @@ def test_unbuildable_alert_is_logged_not_raised(buffer, clock, caplog):
     assert "could not build the alert" in caplog.text
 
 
-def test_recording_covers_hits_and_captured_frames_between_them(buffer, clock, mp4):
-    manager = manager_for(buffer, clock)
+def test_recording_covers_preroll_hits_and_captured_frames_between_them(buffer, clock):
+    from framebuffer import FrameBuffer
+    mono = FakeClockMono(100.0)
+    fb = FrameBuffer(10, 30, camera_id=4, monotonic=mono, clock=clock)
+    manager = EventManager(buffer, FakeHeartbeat(), clock=clock, monotonic=mono)
     box = [Obj(10, 10, 30, 30, 0, conf=0.8)]
-    session = manager.confirm(4, RingBuffer(range(100)), [Frame(2, image(48, 64), box, ts=1.0),
-                                                          Frame(5, image(48, 64), box, ts=1.3)])
-    manager.extend(session, Frame(8, image(48, 64), box, ts=1.6))
+    metas = {}
+    for i in range(12):
+        metas[i] = fb.set_frame(image(48, 64), fps=10)
+        if i in (2, 5, 8):  # analysed hits; 3, 4, 6, 7 captured but never analysed
+            frame = fb.get_frame(timeout=0.1)
+            hit = Frame(frame.id, None, box, frame.ts, meta=frame.meta)
+            if i == 2:
+                session = manager.confirm(4, fb, [hit])
+            else:
+                manager.extend(session, hit)
+            fb.annotate(frame.meta, box)
+        mono.advance(0.1)
     manager.finish(session)
+    mono.advance(3.5)
+    while manager.record_once():
+        pass
     manager.process_queue()
 
     job = buffer.reserve("encode")
-    assert [int(p.stem.split("-")[1]) for p in job.frames()] == [2, 3, 4, 5, 6, 7, 8]
-    painted = cv2.imdecode(np.fromfile(str(job.frames()[0]), np.uint8), cv2.IMREAD_COLOR)
-    assert painted[10, 20].tolist() != [0, 0, 0]  # the box is drawn on analysed frames
+    ids = [int(p.stem.split("-")[1]) for p in job.frames()]
+    assert ids == list(range(0, 12))  # preroll 0-1, hits, gaps and post-roll 9-11
+    index = job.index()
+    assert [i for i in ids if index[i]["boxes"]] == [2, 5, 8]  # boxes only on their own frames
+    assert index[3]["boxes"] is None and index[0]["t"] == metas[0].captured_mono
+    window = buffer.state(session.uid)["window"]
+    assert window["reason"] == "stream_idle" and window["preroll_complete"] is False  # no frame after 11
+    assert window["preroll_s"] == pytest.approx(0.2) and window["unanalysed"] == 9
     buffer.complete(job, error="test", retry_at=clock() + 1)
     assert manager.encode_once() is False  # backoff respected
     clock.advance(1)
     assert manager.encode_once()
     state = buffer.state(session.uid)
     assert state["recording"] == "ready" and state["clip"]["size"] > 0
+
+
+class FakeClockMono:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds

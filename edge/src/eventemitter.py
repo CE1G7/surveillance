@@ -9,7 +9,6 @@ of another UUID. Every attempt is a single request; retries are rescheduled on
 disk by the buffer, never slept away inside the request.
 """
 import email.utils
-import hashlib
 import logging
 import random
 import threading
@@ -340,21 +339,27 @@ class EventEmitter:
         try:
             if (job.path / "clip.mp4").stat().st_size > CLIP_LIMIT:
                 raise ValueError("clip over the upload limit")
-            clip = job.clip()
+            path = job.clip_path()  # size and hash checked while streaming from disk
+            size = state["clip"]["size"]
         except (OSError, ValueError) as e:
             self._reencode(job, f"local clip unusable: {short(e)}")
             return
         url = state["upload_url"]
         try:
-            response = self.api.send("PUT", url, data=clip, headers={"Content-Type": "video/mp4"},
-                                     timeout=self.put_timeout)
-        except requests.RequestException as e:
+            # Streamed from the file: the clip is never held whole in memory.
+            with path.open("rb") as clip:
+                response = self.api.send("PUT", url, data=clip, timeout=self.put_timeout,
+                                         headers={"Content-Type": "video/mp4"})
+        except requests.RequestException as e:  # (a subclass of OSError: test it first)
             # The server may or may not have stored it: reconcile through has_clip first.
             self._retry(job, f"ambiguous: {type(e).__name__}")
             return
+        except OSError as e:
+            self._reencode(job, f"local clip unusable: {short(e)}")
+            return
         status = response.status_code
         if status in (200, 201):
-            ack = clip_ack(response, uid, len(clip))
+            ack = clip_ack(response, uid, size)
             if ack is None:
                 self._count("invalid_acks")
                 self._retry(job, "invalid clip acknowledgement")
@@ -362,8 +367,7 @@ class EventEmitter:
             self.auth_failed.clear()
             self.buffer.complete(job, ack)
             self._count("clips")
-            log.info("event %s: clip uploaded (%d bytes, sha256 %s…)", uid, len(clip),
-                     hashlib.sha256(clip).hexdigest()[:12])
+            log.info("event %s: clip uploaded (%d bytes, sha256 %s…)", uid, size, state["clip"]["sha256"][:12])
         elif status == 404:
             # Ask the idempotent POST for the real state and upload URL.
             self.buffer.complete(job, error=describe(response), retry_at=self.clock())

@@ -1,8 +1,9 @@
 """Durable per-UUID event store shared by the recorder, the encoder and the dispatcher.
 
 One directory per event UUID holds ``manifest.json`` (replaced atomically, file and
-directory fsynced), the JPEG snapshot, the persisted recording frames and the
-validated MP4. The manifest separates three state dimensions:
+directory fsynced), the JPEG snapshot, the persisted recording frames (raw JPEG
+files, hard-linked between overlapping recordings of a camera, plus a
+``frames.jsonl`` index with capture time and boxes) and the validated MP4. The manifest separates three state dimensions:
 
 * ``alert``     pending -> in_flight -> confirmed | rejected
 * ``recording`` open -> closed -> encoding -> ready | partial | terminal_failure
@@ -42,6 +43,8 @@ MANIFEST = "manifest.json"
 SNAPSHOT = "snapshot.jpg"
 CLIP = "clip.mp4"
 FRAME_GLOB = "frame-*.jpg"
+FRAME_INDEX = "frames.jsonl"
+CLIP_PART = "clip.part.tmp"  # encoder output before validation; removed on restart
 EDGE_PREFIX = "/api/v1/edge"
 # Disk charged per entry for its manifest. Two slots: an atomic replace briefly needs both.
 SLOT = 8192
@@ -73,6 +76,26 @@ def atomic_write(path, data, *, durable_dir=True):
     tmp.replace(path)
     if durable_dir:
         sync_dir(path.parent)
+
+
+def clip_file_info(path):
+    """``clip_info`` for a file, hashed and decoded without loading it in memory."""
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        head = f.read(8)
+    if not size or size > CLIP_LIMIT or head[4:8] != b"ftyp":
+        raise ValueError("invalid MP4 size or signature")
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.video or next(container.decode(video=0), None) is None:
+                raise ValueError("unreadable MP4")
+    except av.error.FFmpegError as e:
+        raise ValueError(f"unreadable MP4: {type(e).__name__}") from None
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return {"size": size, "sha256": digest.hexdigest()}
 
 
 def clip_info(data):
@@ -131,6 +154,37 @@ class Job:
     def frames(self):
         return sorted(self.path.glob(FRAME_GLOB))
 
+    def index(self):
+        """frame id -> recorded info (capture time, boxes...). A line cut short by a
+        crash is ignored: its frame is still encoded, timed by the declared fps."""
+        entries = {}
+        try:
+            lines = (self.path / FRAME_INDEX).read_bytes().splitlines()
+        except FileNotFoundError:
+            return entries
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                entries[int(entry["id"])] = entry
+            except (ValueError, KeyError, TypeError):
+                continue
+        return entries
+
+    def clip_path(self):
+        """The published MP4, checked against its recorded size and hash while
+        streaming it from disk (never read whole into memory)."""
+        path = self.path / CLIP
+        info = self.state.get("clip") or {}
+        if path.stat().st_size != info.get("size"):
+            raise ValueError("clip changed on disk")
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != info.get("sha256"):
+            raise ValueError("clip changed on disk")
+        return path
+
     def clip(self):
         """The published MP4, checked against the hash recorded when it was validated."""
         data = (self.path / CLIP).read_bytes()
@@ -157,7 +211,8 @@ class EventBuffer:
         self._version = 0
         self._index = {}
         self._reserved = 0
-        self.stats = dict(rejected_alerts=0, evicted=0, dropped_frames=0, archived=0, corrupt=0)
+        self.stats = dict(rejected_alerts=0, evicted=0, dropped_frames=0, archived=0, corrupt=0,
+                          linked_frames=0)
         self.dir.mkdir(parents=True, exist_ok=True)
         with self._lock:
             self._recover()
@@ -344,39 +399,71 @@ class EventBuffer:
             self.notify()
             return True
 
-    def append(self, uid, frame_id, jpeg):
-        """Persist one recording frame. The manifest is not rewritten per frame:
-        recovery derives the index from the frame files themselves."""
+    def frame_path(self, uid, frame_id):
+        return self.dir / str(uid) / f"frame-{int(frame_id):020d}.jpg"
+
+    def append(self, uid, frame_id, jpeg, info=None, *, link=None):
+        """Persist one recording frame and, with ``info``, its index line. The
+        manifest is not rewritten per frame: recovery reads the files themselves.
+
+        ``link`` names the same JPEG already persisted for an overlapping recording:
+        it is hard-linked instead of written again (the budget still charges every
+        entry for it, an upper bound of the real usage)."""
         path = self.dir / str(uid)
-        jpeg = bytes(jpeg)
+        line = b""
+        if info is not None:
+            line = json.dumps({"id": int(frame_id), **info}, allow_nan=False, sort_keys=True).encode() + b"\n"
+        size = len(jpeg) + len(line)
         with self._lock:
             state = self._index.get(path)
             if not state or state["recording"] != "open" or state["alert"] == "rejected":
                 return False
-            if not self._room(len(jpeg)):
+            if not self._room(size):
                 self.stats["dropped_frames"] += 1
                 raise BufferError("evidence capacity exceeded")
-            self._reserved += len(jpeg)
+            self._reserved += size
+        dest = path / f"frame-{int(frame_id):020d}.jpg"
         try:
-            atomic_write(path / f"frame-{int(frame_id):020d}.jpg", jpeg, durable_dir=False)
+            linked = False
+            if link is not None:
+                try:
+                    os.link(link, dest)
+                    linked = True
+                except FileExistsError:
+                    linked = True
+                except OSError:
+                    pass
+            if not linked:
+                atomic_write(dest, bytes(jpeg), durable_dir=False)
+            if line:
+                with (path / FRAME_INDEX).open("ab") as index:
+                    index.write(line)
         finally:
             with self._lock:
-                self._reserved -= len(jpeg)
+                self._reserved -= size
         with self._lock:
             state = self._index.get(path)
             if state:
-                state["bytes"] += len(jpeg)
+                state["bytes"] += size
+                self.stats["linked_frames"] += int(linked)
         return True
 
-    def close(self, uid, error=None, *, dropped=0):
-        """Seal the recording. The encoder may only start after this commit."""
+    def close(self, uid, error=None, *, dropped=0, note=None):
+        """Seal the recording. The encoder may only start after this commit.
+        ``note`` documents the window (reason, preroll, gaps...) in the manifest."""
         path = self.dir / str(uid)
         with self._lock:
             current = self._index.get(path)
             if not current or current["recording"] != "open":
                 return False
+            index = path / FRAME_INDEX
+            if index.exists():
+                with index.open("rb") as f:
+                    os.fsync(f.fileno())
             sync_dir(path)  # frame renames become durable together
             state = copy.deepcopy(current)
+            if note:
+                state["window"] = note
             state["frames"] = len(list(path.glob(FRAME_GLOB)))
             state["dropped"] = state.get("dropped", 0) + dropped
             if error:
@@ -427,6 +514,55 @@ class EventBuffer:
                     self._commit(path, state)
                     return Job(path, op, state["generation"], copy.deepcopy(state))
         return None
+
+    def release(self, job):
+        """Give a reserved ``encode`` back untouched (encoder full or stopping): the
+        recording is sealed again and the attempt is not counted."""
+        with self._lock:
+            state = self._leased(job)
+            if state is None:
+                return False
+            if job.op == "encode" and state["recording"] == "encoding":
+                state["recording"] = "closed"
+            state["attempts"][job.op] = max(0, state["attempts"].get(job.op, 1) - 1)
+            self._commit(job.path, state)
+            return True
+
+    def claim(self, amount):
+        """Reserve disk for output still being produced (the encoder's MP4)."""
+        with self._lock:
+            if not self._room(amount):
+                return False
+            self._reserved += amount
+            return True
+
+    def unclaim(self, amount):
+        with self._lock:
+            self._reserved -= amount
+
+    def publish_file(self, job, tmp, *, info=None, partial=False, claimed=0):
+        """Publish an MP4 already written (and fsynced) at ``tmp`` inside the entry:
+        validated, renamed atomically into place, then marked ready. ``claimed``
+        bytes reserved for it with ``claim`` are released here."""
+        try:
+            info = info or clip_file_info(tmp)
+            with self._lock:
+                if self._leased(job) is None:
+                    return False
+                if info["size"] > claimed and not self._room(info["size"] - claimed):
+                    raise BufferError("clip capacity exceeded")
+                tmp.replace(job.path / CLIP)
+                sync_dir(job.path)
+                state = self._leased(job)
+                state.update(clip=info, bytes=state["bytes"] + info["size"],
+                             recording="partial" if partial else "ready")
+                state["errors"].pop("encode", None)
+                self._commit(job.path, state)
+                return True
+        finally:
+            tmp.unlink(missing_ok=True)
+            if claimed:
+                self.unclaim(claimed)
 
     def _leased(self, job):
         current = self._index.get(job.path)
@@ -563,7 +699,7 @@ class EventBuffer:
             try:
                 if clip.stat().st_size > CLIP_LIMIT:
                     raise ValueError("oversized clip")
-                info = clip_info(clip.read_bytes())
+                info = clip_file_info(clip)
                 if state.get("clip", info) != info:
                     raise ValueError("clip changed")
                 state["clip"] = info

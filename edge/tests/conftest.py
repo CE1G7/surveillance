@@ -17,13 +17,17 @@ from data import Frame, Obj  # noqa: E402
 
 class FakeRecognizer:
     """Stands in for Recognize so tests don't need the YOLO model or a GPU.
-    Returns every frame with one fixed box and records which ids it was asked about."""
+    Counts every call: recording and encoding must never run inference again."""
 
     def __init__(self):
-        self.seen_ids = []
+        self.calls = 0
+
+    def recognize(self, image):
+        self.calls += 1
+        return []
 
     def run_async(self, frames):
-        self.seen_ids.extend(f.id for f in frames)
+        self.calls += len(frames)
         return [Frame(f.id, f.image, [Obj(1, 1, 5, 5, 0)]) for f in frames]
 
 
@@ -113,6 +117,8 @@ class FakeHttp:
         return self.gates[key]
 
     def __call__(self, method, url, **kw):
+        if hasattr(kw.get("data"), "read"):
+            kw["data"] = kw["data"].read()  # a streamed body, consumed as the server would
         with self.lock:
             self.calls.append((method, url, kw))
         for key, queue in self.replies.items():

@@ -1,136 +1,254 @@
-import numpy as np
-import cv2
-from collections import deque
-from itertools import islice
-import io
-import av
-import threading
-from inference import Recognize
-from data import Frame, Obj
-from concurrent.futures import Future
+"""Capture side of one camera: the newest frame for inference and a bounded ring of
+immutable JPEG references for evidence.
+
+``set_frame`` compresses outside the lock, then publishes image, metadata and JPEG
+of the same capture together. The ring is trimmed by monotonic age, frame count and
+bytes at once. Recordings *pin* the references they still need; a pinned frame that
+leaves the ring stays in memory, counted once however many recordings hold it, until
+the last one releases it. There is no inference here: boxes are only attached to the
+capture whose ``(camera_id, stream_epoch, frame_id)`` they were computed on.
+"""
+import logging
+import os
 import queue
+import threading
 import time
-from fractions import Fraction
+from collections import deque
+
+import cv2
+import numpy as np
+
+from data import Frame, FrameMeta, JpegRef
+
+log = logging.getLogger(__name__)
 
 MIN_FPS, MAX_FPS = 1, 120
+MAX_BUFFER_SECONDS = float(os.environ.get("MAX_BUFFER_SECONDS", "30"))
+MAX_BUFFER_FRAMES = int(os.environ.get("MAX_BUFFER_FRAMES", "1800"))            # 30 s at 60 fps
+MAX_BUFFER_BYTES = int(os.environ.get("MAX_BUFFER_BYTES", str(192 * 1024**2)))  # per camera
+JPEG_QUALITY = int(os.environ.get("BUFFER_JPEG_QUALITY", "90"))
+
+
+class _State:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return self.name
+
+
+PENDING = _State("PENDING")      # captured, waiting in the newest-frame slot
+IN_FLIGHT = _State("IN_FLIGHT")  # taken by the inference loop, result not reported yet
+SKIPPED = _State("SKIPPED")      # replaced in the slot before inference took it: never analysed
+UNRESOLVED = (PENDING, IN_FLIGHT)
+
 
 class FrameBuffer:
-    def __init__(self,fps,queue_len_s,recognizer):
-        self.current_frame = queue.Queue(maxsize=1)
-        self.buffer = deque(maxlen=fps*queue_len_s)
-        self.ite = -1
-        self.fps = fps
+    def __init__(self, fps=24.0, max_seconds=MAX_BUFFER_SECONDS, *, camera_id=0, max_frames=None,
+                 max_bytes=None, quality=JPEG_QUALITY, monotonic=time.monotonic, clock=time.time):
+        self.camera_id = camera_id
+        self.fps = float(fps)
+        self.max_seconds = float(max_seconds)
+        self.max_frames = MAX_BUFFER_FRAMES if max_frames is None else int(max_frames)
+        self.max_bytes = MAX_BUFFER_BYTES if max_bytes is None else int(max_bytes)
+        if self.max_seconds <= 0 or self.max_frames < 1 or self.max_bytes < 1:
+            raise ValueError("frame buffer budget too small")
+        self.quality = int(quality)
+        self.monotonic = monotonic
+        self.clock = clock
         self.lock = threading.Lock()
-        self.recognizer = recognizer
-        self.last_frame_at = None  # time.monotonic() of the newest frame
+        self._ready = threading.Condition(self.lock)
+        self._latest = None          # newest Frame not yet taken by inference
+        self.buffer = deque()        # JpegRef, oldest first
+        self._analysis = {}          # key -> PENDING | IN_FLIGHT | SKIPPED | tuple(Obj)
+        self._pins = {}              # JpegRef -> number of holders outside the ring
+        self.ite = -1                # id of the newest frame (monotonic across epochs)
+        self.epoch = 0
+        self._size = None
+        self.last_frame_at = None    # time.monotonic() of the newest frame
+        self.ring_bytes = 0
+        self.pinned_bytes = 0        # pinned references, each counted once
+        self.outside_bytes = 0       # pinned references already evicted from the ring
+        self.stats = dict(frames=0, evicted=0, evicted_bytes=0, not_analysed=0, analysed=0,
+                          jpeg_failures=0, epochs=0, dimension_changes=0, stale_results=0)
 
-    #Set the newest frame from the video source and add to queue
-    def set_frame(self,frame_in: np.ndarray,fps):
+    # --- capture -----------------------------------------------------------------
+
+    def new_epoch(self):
+        """A new connection of the source: windows of the previous one must close."""
+        with self.lock:
+            self.epoch += 1
+            self.stats["epochs"] += 1
+            self._drop_latest()
+            self._size = None
+            return self.epoch
+
+    def set_frame(self, frame_in: np.ndarray, fps=None, *, pts=None) -> FrameMeta:
+        """Publish the newest capture. Returns its metadata."""
+        mono, utc = self.monotonic(), self.clock()
+        h, w = frame_in.shape[:2]
+        data = None
+        try:  # compression outside the lock, and its result always checked
+            ok, jpg = cv2.imencode(".jpg", frame_in, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+            if ok and jpg is not None and jpg.size:
+                data = jpg.tobytes()
+        except cv2.error as e:
+            log.warning("camera %s: JPEG compression failed (%s)", self.camera_id, e)
         with self.lock:
             if fps and MIN_FPS <= fps <= MAX_FPS:
                 self.fps = float(fps)
-            self.ite +=1
-            try:
-                self.current_frame.get_nowait()
-            except queue.Empty:
-                pass
-            self.last_frame_at = time.monotonic()
-            self.current_frame.put(Frame(self.ite,frame_in,ts=time.time()))
-            self.buffer.appendleft(cv2.imencode(".jpg",frame_in)[1])
-
-    #Get the newest frame from the video source
-    def get_frame(self,timeout):
-        return self.current_frame.get(timeout=timeout)
-
-    #Encoded frames first..last (inclusive) still held by the ring, oldest first
-    def jpegs(self, first, last):
-        with self.lock:
-            oldest = self.ite - len(self.buffer) + 1
-            return [(i, self.buffer[self.ite - i]) for i in range(max(first, oldest), min(last, self.ite) + 1)]
-
-    #Generate clip from frames 
-    def get_clip(self,detections: list[Frame]):
-        print("running get_clip...")
-        clip_start = detections[0]
-        clip_end = detections[len(detections)-1]
-        total_frames_received = clip_end.id - clip_start.id + 1
-        total_frames_processed = len(detections)
-        missing = total_frames_received - total_frames_processed
-        print(f"Missed {missing} frames..")
-        detections_post_missing = detections
-        #If frame are missing, frab them from deque and run the model on each frame
-        if(missing > 0):
-            detections_post_missing = self.get_missing(detections)
-        clip = self.decode(detections_post_missing)
-        print(f"finished running get_clip ({len(clip)} bytes)")
-        return clip, detections_post_missing
-
-
-    #Get missing frames from buffer and run model on these to fill the gaps
-    def get_missing(self,detections: list[Frame]):
-        clip_start_id = detections[0].id
-        clip_end_id = detections[len(detections)-1].id
-        missing_ids = []
-        expected_id = clip_start_id
-        for det in detections:
-            if(expected_id==det.id):
-                expected_id+=1
+            if self._size is not None and self._size != (w, h):
+                # New geometry, new stream: recordings of the previous one close.
+                self.epoch += 1
+                self.stats["dimension_changes"] += 1
+            self._size = (w, h)
+            self.ite += 1
+            meta = FrameMeta(self.camera_id, self.epoch, self.ite, mono, utc, w, h, pts)
+            ref = JpegRef(meta, data) if data is not None else None
+            self._drop_latest()
+            self._latest = Frame(self.ite, frame_in, ts=utc, meta=meta, jpeg=ref)
+            self.stats["frames"] += 1
+            if ref is None:
+                self.stats["jpeg_failures"] += 1  # a counted hole in the evidence
             else:
-                diff = det.id-expected_id
-                if(diff>1):
-                    for i in range(expected_id,det.id):
-                        missing_ids.append(i)
-                    expected_id = det.id+1
-                else:
-                    missing_ids.append(expected_id)
-                    expected_id=det.id+1
+                self.buffer.append(ref)
+                self.ring_bytes += ref.nbytes
+                self._analysis[meta.key] = PENDING
+            self.last_frame_at = mono
+            self._trim(mono)
+            self._ready.notify_all()
+            return meta
 
+    def _drop_latest(self):
+        if self._latest is not None:
+            key = self._latest.meta.key
+            if self._analysis.get(key) is PENDING:
+                self._analysis[key] = SKIPPED
+            self.stats["not_analysed"] += 1
+            self._latest = None
+
+    def _trim(self, now):
+        ring = self.buffer
+        while ring and (len(ring) > self.max_frames or self.ring_bytes > self.max_bytes
+                        or now - ring[0].meta.captured_mono > self.max_seconds):
+            ref = ring.popleft()
+            self.ring_bytes -= ref.nbytes
+            self.stats["evicted"] += 1
+            self.stats["evicted_bytes"] += ref.nbytes
+            if ref in self._pins:
+                self.outside_bytes += ref.nbytes
+            else:
+                self._analysis.pop(ref.key, None)
+
+    def trim(self):
+        """Apply the age limit even when no frame arrives (stream cut)."""
         with self.lock:
-            frames = []
-            evicted = 0
-            for m in missing_ids:
-                index = self.ite - m
-                if 0 <= index < len(self.buffer):
-                    frames.append(Frame(m,self.buffer[index]))
-                else:
-                    evicted += 1
-        if evicted:
-            print(f"{evicted} missing frames already dropped from the buffer, clip will skip them")
+            self._trim(self.monotonic())
 
-        decoded_frames = []
-        for f in frames:
-            decoded_frames.append(Frame(f.id,cv2.imdecode(f.image,cv2.IMREAD_COLOR)))
-        
-        additional_detections = self.recognizer.run_async(decoded_frames)
+    # --- inference side -------------------------------------------------------------
 
-        combined = sorted(detections+additional_detections, key=lambda f: f.id)
+    def get_frame(self, timeout):
+        """The newest frame (image, metadata and JPEG of the same capture)."""
+        with self._ready:
+            if not self._ready.wait_for(lambda: self._latest is not None, timeout):
+                raise queue.Empty
+            frame, self._latest = self._latest, None
+            if self._analysis.get(frame.meta.key) is PENDING:
+                self._analysis[frame.meta.key] = IN_FLIGHT
+            return frame
 
-        return combined
+    def annotate(self, meta: FrameMeta, objs) -> bool:
+        """Record the inference result of exactly this capture (empty = analysed, no person)."""
+        with self.lock:
+            key = meta.key
+            if key[0] != self.camera_id or key not in self._analysis:
+                self.stats["stale_results"] += 1
+                return False
+            self._analysis[key] = tuple(objs or ())
+            self.stats["analysed"] += 1
+            return True
 
-    #Encode frames into an in-memory H.264 mp4 and return its bytes
-    def decode(self,frames: list[Frame]) -> bytes:
-        h, w = frames[0].image.shape[:2]
-        buf = io.BytesIO()
-        with av.open(buf, mode="w", format="mp4") as container:
-            stream = container.add_stream("h264", rate=Fraction(self.fps).limit_denominator(1001))
-            stream.width = w - (w % 2)  #yuv420p requires even dimensions
-            stream.height = h - (h % 2)
-            stream.pix_fmt = "yuv420p"
-            for f in self.paint_objs(frames):
-                img = f.image[:stream.height, :stream.width]
-                vf = av.VideoFrame.from_ndarray(img, format="bgr24")
-                for packet in stream.encode(vf):
-                    container.mux(packet)
-            #Flush remaining packets from the encoder
-            for packet in stream.encode():
-                container.mux(packet)
-        return buf.getvalue()
+    def analysis(self, ref: JpegRef):
+        """``tuple`` of boxes, PENDING/IN_FLIGHT (still possible), SKIPPED, or None (unknown)."""
+        with self.lock:
+            return self._analysis.get(ref.key)
 
-    def paint_objs(self,frames: list[Frame]):
-        painted_frames = []
-        for frame in frames:
-            im = frame.image.copy()
-            for obj in frame.objs:
-                cv2.rectangle(im,(int(obj.x1),int(obj.y1)),(int(obj.x2),int(obj.y2)), color=(255,0,0),thickness=1)
-            painted_frames.append(Frame(frame.id,im,frame.objs))
-        return painted_frames
+    # --- recordings ---------------------------------------------------------------------
+
+    def refs_since(self, after_id: int) -> list[JpegRef]:
+        """References still in the ring with ``frame_id > after_id``, oldest first."""
+        with self.lock:
+            out = []
+            for ref in reversed(self.buffer):
+                if ref.meta.frame_id <= after_id:
+                    break
+                out.append(ref)
+            out.reverse()
+            return out
+
+    def find(self, key):
+        """The ring's reference for exactly ``key``, or None once evicted."""
+        with self.lock:
+            for ref in reversed(self.buffer):
+                if ref.key == key:
+                    return ref
+                if ref.meta.frame_id < key[2]:
+                    return None
+            return None
+
+    def window(self, epoch: int, start_mono: float):
+        """Frames of ``epoch`` captured at or after ``start_mono``, and whether the ring
+        still held the whole preroll (an older frame of the same epoch exists)."""
+        with self.lock:
+            refs, complete = [], False
+            for ref in reversed(self.buffer):
+                if ref.meta.stream_epoch != epoch:
+                    if ref.meta.stream_epoch < epoch:
+                        break
+                    continue
+                if ref.meta.captured_mono < start_mono:
+                    complete = True
+                    break
+                refs.append(ref)
+            refs.reverse()
+            return refs, complete
+
+    def pin(self, refs):
+        with self.lock:
+            for ref in refs:
+                n = self._pins.get(ref, 0)
+                if n == 0:
+                    self.pinned_bytes += ref.nbytes
+                    if not self._in_ring(ref):
+                        self.outside_bytes += ref.nbytes
+                self._pins[ref] = n + 1
+
+    def unpin(self, refs):
+        with self.lock:
+            for ref in refs:
+                n = self._pins.get(ref, 0)
+                if n <= 0:
+                    raise ValueError("reference was not pinned")
+                if n > 1:
+                    self._pins[ref] = n - 1
+                    continue
+                del self._pins[ref]
+                self.pinned_bytes -= ref.nbytes
+                if not self._in_ring(ref):
+                    self.outside_bytes -= ref.nbytes
+                    self._analysis.pop(ref.key, None)
+
+    def _in_ring(self, ref):
+        return bool(self.buffer) and ref.meta.frame_id >= self.buffer[0].meta.frame_id
+
+    def metrics(self) -> dict:
+        """Exact memory accounting: ``resident_bytes`` is every JPEG byte this camera
+        keeps alive (ring plus pinned references that already left it)."""
+        with self.lock:
+            return dict(frames_in_ring=len(self.buffer), ring_bytes=self.ring_bytes,
+                        pinned_refs=len(self._pins), pinned_bytes=self.pinned_bytes,
+                        pinned_outside_ring_bytes=self.outside_bytes,
+                        resident_bytes=self.ring_bytes + self.outside_bytes,
+                        tracked_results=len(self._analysis), epoch=self.epoch,
+                        max_frames=self.max_frames, max_bytes=self.max_bytes,
+                        max_seconds=self.max_seconds, **self.stats)

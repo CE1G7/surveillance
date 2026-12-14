@@ -227,7 +227,7 @@ class GatedEncoder:
         self.entered = threading.Event()
         self.release = threading.Event()
 
-    def __call__(self, paths, fps, quality=0):
+    def __call__(self, frames, out, **kw):
         self.entered.set()
         self.release.wait(5)
         raise RuntimeError("encoder stopped")
@@ -374,9 +374,10 @@ def test_worker_to_api_end_to_end(http, tmp_path):
     server = FakeApi()
     http(server.replies())
     buffer = EventBuffer(tmp_path)
-    manager = EventManager(buffer, type("Hb", (), {"config_version": 4})())
+    # Short post-roll so the window seals quickly once the stream goes quiet.
+    manager = EventManager(buffer, type("Hb", (), {"config_version": 4})(), post_empty_s=0.3, tick_s=0.02)
     emitter = EventEmitter(EdgeApi("http://proxy", KEY), buffer, idle_s=0.05)
-    fb = FrameBuffer(10, 5, None)
+    fb = FrameBuffer(10, 5, camera_id=3)
     recognizer = ScriptedRecognizer()
     recognizer.person_ids.update({1, 2, 5})
     worker = Worker(manager, 3, "rtmp://test", recognizer=recognizer, framebuffer=fb, min_frames=2)
@@ -398,4 +399,8 @@ def test_worker_to_api_end_to_end(http, tmp_path):
     body = server.events[server.created[0]]["body"]
     assert body["camera_id"] == 3 and body["config_version"] == 4 and body["snapshot_base64"]
     with av.open(io.BytesIO(server.events[server.created[0]]["clip"])) as container:
-        assert len(list(container.decode(video=0))) == 5  # frames 1..5, gaps 3-4 from the ring
+        # Preroll (frame 0), hits 1, 2, 5, analysed frames between them and the
+        # post-roll (frame 6): every captured frame of the window, none invented.
+        assert len(list(container.decode(video=0))) == 7
+    # The stream went quiet after the last hit: sealed once, by the idle post-roll.
+    assert sum(manager.seals.values()) == 1 and set(manager.seals) <= {"post_empty", "stream_idle"}

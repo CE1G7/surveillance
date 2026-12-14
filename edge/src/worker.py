@@ -31,14 +31,14 @@ class Worker:
                  min_frames: int | None = None):
         self.recognizer = recognizer or Recognize()
         # No second model: frames between analysed ones are recorded without boxes.
-        self.framebuffer = framebuffer or FrameBuffer(24, 30, None)
+        self.framebuffer = framebuffer or FrameBuffer(camera_id=camera_id)
         self.rtmp_server = RTMPServer(self.framebuffer, rtmp_url)
         self.eventmanager = eventmanager
         self.min_frames = default_min_frames() if min_frames is None else max(1, int(min_frames))
         self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}")
         self._stop = threading.Event()
         self._episode = threading.Lock()
-        self.detections = []   # unconfirmed candidate hits of the current episode
+        self.detections = []   # unconfirmed candidate hits: metadata and boxes, never images
         self.session = None    # the confirmed episode's alert, if any
         self.steps_since_valid_detection = 0
         self.stale_count = 0
@@ -89,11 +89,20 @@ class Worker:
                 if bcls == 0:
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
                     objs.append(Obj(x1, y1, x2, y2, bcls, float(box.conf[0])))
-        if not objs:
+        if objs:
+            self.steps_since_valid_detection = 0
+            self._hit(frame, objs)
+        else:
             self.steps_since_valid_detection += 1
-            return
-        self.steps_since_valid_detection = 0
-        hit = Frame(frame.id, frame.image, objs, frame.ts)
+        # The result belongs to exactly this capture. Reported after the episode
+        # decision, so a recording never sees a hit before its episode does.
+        annotate = getattr(self.framebuffer, "annotate", None)
+        if annotate is not None and getattr(frame, "meta", None) is not None:
+            self._call(annotate, frame.meta, objs)
+
+    def _hit(self, frame: Frame, objs):
+        # No BGR image in the episode history: the evidence is the JPEG ring (P1-01).
+        hit = Frame(frame.id, None, objs, frame.ts, meta=getattr(frame, "meta", None))
         with self._episode:
             if self.session is not None:
                 self._call(self.eventmanager.extend, self.session, hit)

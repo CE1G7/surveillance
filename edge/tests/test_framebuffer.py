@@ -1,26 +1,34 @@
-import io
+"""FrameBuffer: newest frame for inference and a bounded ring of immutable JPEG
+references (1B). The clip/drawing regressions of the former FrameBuffer.decode and
+paint_objs live in test_encoder.py; get_missing is gone (no re-inference)."""
+import queue
 
-import av
 import cv2
 import numpy as np
 import pytest
 
-from conftest import make_image
-from data import Frame, Obj
-from framebuffer import FrameBuffer
+from conftest import FakeClock, make_image
+from data import FrameMeta, JpegRef, Obj
+from framebuffer import IN_FLIGHT, PENDING, SKIPPED, FrameBuffer
 
 
-def decode_mp4(data: bytes):
-    """Read an mp4 back and return (frame count, width, height)."""
-    with av.open(io.BytesIO(data)) as container:
-        frames = list(container.decode(video=0))
-    return len(frames), frames[0].width, frames[0].height
+def make_fb(clock=None, fps=10, seconds=30, **kw):
+    clock = clock or FakeClock(1000.0)
+    return FrameBuffer(fps, seconds, monotonic=clock, clock=clock, **kw)
+
+
+def feed(fb, clock, n, step=0.1, value=None, h=48, w=64):
+    metas = []
+    for i in range(n):
+        metas.append(fb.set_frame(make_image(i if value is None else value, h, w), fps=10))
+        clock.advance(step)
+    return metas
 
 
 # --- set_frame / get_frame -------------------------------------------------
 
-def test_get_frame_returns_newest_only(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
+def test_get_frame_returns_newest_only():
+    fb = make_fb()
     fb.set_frame(make_image(0), fps=10)
     fb.set_frame(make_image(1), fps=10)
     fb.set_frame(make_image(2), fps=10)
@@ -28,154 +36,215 @@ def test_get_frame_returns_newest_only(recognizer):
     frame = fb.get_frame(timeout=0.1)
     assert frame.id == 2
     assert frame.image[0, 0, 0] == 2
+    with pytest.raises(queue.Empty):
+        fb.get_frame(timeout=0.01)
 
 
-def test_ids_increase_from_zero(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
+def test_ids_increase_from_zero():
+    fb = make_fb()
     fb.set_frame(make_image(), fps=10)
     assert fb.get_frame(timeout=0.1).id == 0
     fb.set_frame(make_image(), fps=10)
     assert fb.get_frame(timeout=0.1).id == 1
 
 
-def test_set_frame_updates_fps(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
+def test_set_frame_updates_fps():
+    fb = make_fb()
     fb.set_frame(make_image(), fps=29.97)
     assert fb.fps == pytest.approx(29.97)  # not truncated to 29
 
 
 @pytest.mark.parametrize("bad_fps", [0, 0.0, None, 1000, -5])
-def test_set_frame_ignores_unusable_fps(recognizer, bad_fps):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
+def test_set_frame_ignores_unusable_fps(bad_fps):
+    fb = make_fb()
     fb.set_frame(make_image(), fps=25)
     fb.set_frame(make_image(), fps=bad_fps)
     assert fb.fps == 25
 
 
-def test_clip_encodes_at_fractional_fps(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
-    fb.set_frame(make_image(), fps=29.97)
-    clip = fb.decode([Frame(i, make_image(i), []) for i in range(3)])
-    assert decode_mp4(clip)[0] == 3
+def test_image_metadata_and_jpeg_are_published_together():
+    clock = FakeClock(500.0)
+    fb = make_fb(clock, camera_id=7)
+    meta = fb.set_frame(make_image(9, 49, 65), fps=10, pts=1.25)
+    frame = fb.get_frame(timeout=0.1)
+
+    assert frame.meta is meta and frame.jpeg.meta is meta
+    assert meta.key == (7, 0, 0) and (meta.width, meta.height) == (65, 49)
+    assert meta.captured_mono == 500.0 and meta.captured_utc == 500.0 and meta.pts == 1.25
+    decoded = cv2.imdecode(np.frombuffer(frame.jpeg.data, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded.shape == (49, 65, 3) and abs(int(decoded[0, 0, 0]) - 9) <= 2
+    assert isinstance(frame.jpeg.data, bytes)  # immutable
+    with pytest.raises(AttributeError):
+        frame.jpeg.data = b""
+    assert frame.to_dict() == {"id": 0, "objs": []}  # nothing new reaches the API
 
 
-def test_buffer_is_capped_and_stores_jpegs(recognizer):
-    fb = FrameBuffer(fps=5, queue_len_s=2, recognizer=recognizer)  # maxlen 10
-    for i in range(25):
-        fb.set_frame(make_image(i), fps=5)
+def test_failed_compression_is_checked_and_counted(monkeypatch):
+    import framebuffer
+    fb = make_fb()
+    monkeypatch.setattr(framebuffer.cv2, "imencode", lambda *a, **k: (False, None))
+    meta = fb.set_frame(make_image(), fps=10)
+    frame = fb.get_frame(timeout=0.1)
+    assert frame.jpeg is None and frame.image is not None  # inference still gets it
+    assert fb.metrics()["jpeg_failures"] == 1 and len(fb.buffer) == 0
+    assert not fb.annotate(meta, [])  # no evidence to attach a result to
 
+
+# --- bounded ring ---------------------------------------------------------------
+
+def test_ring_is_trimmed_by_monotonic_age():
+    clock = FakeClock()
+    fb = make_fb(clock, seconds=2)
+    feed(fb, clock, 50, step=0.1)
+    ages = [clock() - 0.1 - r.meta.captured_mono for r in fb.buffer]
+    assert max(ages) <= 2.0 + 1e-9 and len(fb.buffer) in (20, 21)
+    assert fb.metrics()["evicted"] == 50 - len(fb.buffer)
+
+
+def test_wall_clock_jumps_do_not_touch_the_ring():
+    clock = FakeClock()
+    wall = FakeClock(2_000_000_000.0)
+    fb = FrameBuffer(10, 2, monotonic=clock, clock=wall)
+    for i in range(10):
+        fb.set_frame(make_image(i), fps=10)
+        clock.advance(0.1)
+        wall.advance(-3600 if i == 4 else 0.1)  # NTP step backwards
+    assert len(fb.buffer) == 10  # age is monotonic: nothing evicted by the jump
+
+
+def test_ring_is_trimmed_by_frame_count():
+    clock = FakeClock()
+    fb = make_fb(clock, max_frames=10)
+    feed(fb, clock, 25)
     assert len(fb.buffer) == 10
-    newest = cv2.imdecode(fb.buffer[0], cv2.IMREAD_COLOR)
+    assert [r.meta.frame_id for r in fb.buffer] == list(range(15, 25))
+    newest = cv2.imdecode(np.frombuffer(fb.buffer[-1].data, np.uint8), cv2.IMREAD_COLOR)
     assert newest.shape == (48, 64, 3)
 
 
-# --- decode (mp4 encoding) -------------------------------------------------
-
-def test_decode_produces_playable_mp4(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
-    frames = [Frame(i, make_image(i * 20), []) for i in range(5)]
-
-    clip = fb.decode(frames)
-
-    assert clip[4:8] == b"ftyp"  # mp4 signature
-    count, w, h = decode_mp4(clip)
-    assert count == 5
-    assert (w, h) == (64, 48)
+def test_ring_is_trimmed_by_bytes_and_accounting_is_exact():
+    clock = FakeClock()
+    one = len(cv2.imencode(".jpg", make_image(5), [cv2.IMWRITE_JPEG_QUALITY, 90])[1])
+    fb = make_fb(clock, max_bytes=one * 4 + 1)
+    feed(fb, clock, 20, value=5)
+    m = fb.metrics()
+    assert m["frames_in_ring"] == 4
+    assert m["ring_bytes"] == sum(r.nbytes for r in fb.buffer) <= fb.max_bytes
+    assert m["evicted"] == 16 and m["evicted_bytes"] == 16 * one
+    assert m["resident_bytes"] == m["ring_bytes"]
 
 
-def test_decode_trims_odd_dimensions(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
-    frames = [Frame(i, make_image(h=49, w=65), []) for i in range(3)]
-
-    _, w, h = decode_mp4(fb.decode(frames))
-    assert (w, h) == (64, 48)
-
-
-def test_paint_objs_draws_box_without_touching_original(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=1, recognizer=recognizer)
-    original = make_image(0)
-    frame = Frame(0, original, [Obj(10, 10, 20, 20, 0)])
-
-    painted = fb.paint_objs([frame])[0]
-
-    assert tuple(painted.image[10, 10]) == (255, 0, 0)  # blue in BGR
-    assert original.sum() == 0
+def test_dimension_change_starts_a_new_epoch():
+    clock = FakeClock()
+    fb = make_fb(clock)
+    a = fb.set_frame(make_image(h=48, w=64))
+    b = fb.set_frame(make_image(h=48, w=64))
+    c = fb.set_frame(make_image(h=60, w=80))
+    assert a.stream_epoch == b.stream_epoch == 0 and c.stream_epoch == 1
+    assert fb.new_epoch() == 2
+    d = fb.set_frame(make_image(h=60, w=80))
+    assert d.stream_epoch == 2 and d.frame_id == 3  # ids keep increasing across epochs
+    assert fb.metrics()["dimension_changes"] == 1
 
 
-# --- get_missing / get_clip ------------------------------------------------
+# --- pinned references --------------------------------------------------------------
 
-def fill(fb, n):
-    for i in range(n):
-        fb.set_frame(make_image(i), fps=10)
+def test_pinned_references_outlive_the_ring_and_are_counted_once():
+    clock = FakeClock()
+    fb = make_fb(clock, max_frames=5)
+    feed(fb, clock, 5)
+    held = list(fb.buffer)[:3]
+    for _ in range(30):  # 30 overlapping recordings hold the same three frames
+        fb.pin(held)
+    total = sum(r.nbytes for r in held)
+    assert fb.metrics()["pinned_bytes"] == total and fb.metrics()["pinned_refs"] == 3
+    assert fb.metrics()["pinned_outside_ring_bytes"] == 0
 
+    feed(fb, clock, 5)  # the pinned frames leave the ring
+    m = fb.metrics()
+    assert m["frames_in_ring"] == 5 and m["pinned_outside_ring_bytes"] == total
+    assert m["resident_bytes"] == m["ring_bytes"] + total
 
-def test_get_missing_fills_gaps(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=2, recognizer=recognizer)
-    fill(fb, 10)
-    detections = [Frame(i, make_image(), []) for i in (2, 3, 6, 8)]
-
-    result = fb.get_missing(detections)
-
-    assert recognizer.seen_ids == [4, 5, 7]
-    assert [f.id for f in result] == [2, 3, 4, 5, 6, 7, 8]
-
-
-def test_get_missing_fetches_correct_frames(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=2, recognizer=recognizer)
-    fill(fb, 10)  # frame i has pixel value i
-    detections = [Frame(3, make_image(), []), Frame(5, make_image(), [])]
-
-    result = fb.get_missing(detections)
-
-    filled = next(f for f in result if f.id == 4)
-    assert filled.image[0, 0, 0] == pytest.approx(4, abs=2)  # JPEG is lossy
-
-
-def test_get_missing_skips_frames_dropped_from_buffer(recognizer):
-    # Regression: an event longer than the buffer raised IndexError.
-    fb = FrameBuffer(fps=5, queue_len_s=2, recognizer=recognizer)  # maxlen 10
-    fill(fb, 30)  # ids 0..29, only 20..29 still buffered
-    detections = [Frame(i, make_image(), []) for i in (5, 25)]
-
-    result = fb.get_missing(detections)
-
-    assert recognizer.seen_ids == [20, 21, 22, 23, 24]
-    assert [f.id for f in result] == [5, 20, 21, 22, 23, 24, 25]
+    for _ in range(29):
+        fb.unpin(held)
+    assert fb.metrics()["pinned_outside_ring_bytes"] == total  # one holder left
+    fb.unpin(held)
+    m = fb.metrics()
+    assert m["pinned_bytes"] == m["pinned_outside_ring_bytes"] == 0 and m["pinned_refs"] == 0
+    assert m["tracked_results"] == 5  # results of evicted frames are released too
+    with pytest.raises(ValueError):
+        fb.unpin(held[:1])
 
 
-def test_get_clip_without_gaps_skips_recognizer(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=2, recognizer=recognizer)
-    fill(fb, 5)
-    detections = [Frame(i, make_image(), []) for i in range(5)]
+def test_window_returns_the_preroll_and_whether_it_was_complete():
+    clock = FakeClock()
+    fb = make_fb(clock)
+    metas = feed(fb, clock, 50)  # 5 s at 10 fps
+    hit = metas[40]
+    refs, complete = fb.window(hit.stream_epoch, hit.captured_mono - 3)
+    assert complete and refs[0].meta.frame_id == 10 and refs[-1].meta.frame_id == 49
 
-    clip, frames = fb.get_clip(detections)
-
-    assert recognizer.seen_ids == []
-    assert len(frames) == 5
-    assert decode_mp4(clip)[0] == 5
-
-
-def test_get_clip_with_gaps_includes_filled_frames(recognizer):
-    fb = FrameBuffer(fps=10, queue_len_s=2, recognizer=recognizer)
-    fill(fb, 10)
-    detections = [Frame(i, make_image(), []) for i in (1, 4)]
-
-    clip, frames = fb.get_clip(detections)
-
-    assert [f.id for f in frames] == [1, 2, 3, 4]
-    assert decode_mp4(clip)[0] == 4
+    refs, complete = fb.window(0, metas[20].captured_mono - 3)  # only 2 s before it exist
+    assert not complete and refs[0].meta.frame_id == 0
+    fb.new_epoch()
+    assert fb.window(1, 0) == ([], False)
 
 
-# --- jpegs: ring lookup used for frames captured between analysed hits -------
+def test_refs_since_and_find():
+    clock = FakeClock()
+    fb = make_fb(clock, max_frames=10)
+    feed(fb, clock, 30)
+    assert [r.meta.frame_id for r in fb.refs_since(25)] == [26, 27, 28, 29]
+    assert [r.meta.frame_id for r in fb.refs_since(3)] == list(range(20, 30))  # evicted ids skipped, never invented
+    assert fb.refs_since(29) == []
+    assert fb.find((0, 0, 22)).meta.frame_id == 22
+    assert fb.find((0, 0, 5)) is None and fb.find((0, 1, 22)) is None
 
-def test_jpegs_returns_frames_still_in_the_ring(recognizer):
-    fb = FrameBuffer(fps=5, queue_len_s=2, recognizer=recognizer)  # maxlen 10
-    fill(fb, 30)  # ids 0..29, only 20..29 still buffered
 
-    frames = fb.jpegs(18, 23)
+# --- association of inference results ------------------------------------------------------
 
-    assert [i for i, _ in frames] == [20, 21, 22, 23]  # evicted ids are skipped, never invented
-    image = cv2.imdecode(frames[0][1], cv2.IMREAD_COLOR)
-    assert image[0, 0, 0] == pytest.approx(20, abs=2)
-    assert fb.jpegs(29, 40) == [(29, fb.buffer[0])]
-    assert fb.jpegs(5, 4) == []
+def test_results_attach_only_to_the_exact_capture():
+    clock = FakeClock()
+    fb = make_fb(clock, camera_id=3)
+    first = fb.set_frame(make_image(1))
+    taken = fb.get_frame(timeout=0.1)
+    assert fb.analysis(taken.jpeg) is IN_FLIGHT
+    second = fb.set_frame(make_image(2))
+    third = fb.set_frame(make_image(3))   # replaces 'second' before inference took it
+    ref2, ref3 = fb.buffer[1], fb.buffer[2]
+    assert fb.analysis(ref2) is SKIPPED and fb.analysis(ref3) is PENDING
+
+    box = Obj(1, 2, 3, 4, 0, 0.9)
+    assert fb.annotate(first, [box])
+    assert fb.analysis(fb.buffer[0]) == (box,)
+    # Same frame id, other epoch or camera: never attached.
+    assert not fb.annotate(FrameMeta(3, 1, third.frame_id, 0, 0, 64, 48), [box])
+    assert not fb.annotate(FrameMeta(4, 0, third.frame_id, 0, 0, 64, 48), [box])
+    assert fb.analysis(ref3) is PENDING
+    assert fb.annotate(third, [])  # analysed, nobody there
+    assert fb.analysis(ref3) == ()
+    m = fb.metrics()
+    assert m["not_analysed"] == 1 and m["stale_results"] == 2 and m["analysed"] == 2
+    assert second.frame_id == 1
+
+
+def test_frame_buffer_has_no_recognizer_and_never_reinfers(recognizer):
+    import framebuffer
+    assert not hasattr(FrameBuffer, "get_missing") and not hasattr(FrameBuffer, "get_clip")
+    assert "Recognize" not in vars(framebuffer) and "inference" not in vars(framebuffer)
+    fb = make_fb()
+    assert not hasattr(fb, "recognizer")
+    clock = FakeClock()
+    feed(make_fb(clock), clock, 10)
+    assert recognizer.calls == 0
+
+
+def test_jpeg_ref_is_shared_not_copied():
+    clock = FakeClock()
+    fb = make_fb(clock)
+    fb.set_frame(make_image(4))
+    a = fb.refs_since(-1)[0]
+    b = fb.window(0, 0)[0][0]
+    c = fb.get_frame(timeout=0.1).jpeg
+    assert a is b is c
+    assert isinstance(a, JpegRef)
