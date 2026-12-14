@@ -15,14 +15,14 @@ def utcnow() -> datetime:
 
 
 @contextmanager
-def conflict_on_integrity(session: Session, detail: str) -> Iterator[None]:
-    """Turn a database constraint violation inside the block (duplicate email, area still in use, ...) into a
-    409 instead of a 500, after rolling the transaction back. Wrap the writes *and* the commit: repositories
-    flush right away, so a violation can surface at either point. Also covers two requests racing to create
-    the same unique value."""
+def conflict_on_integrity(session: Session, detail: str, *constraints: str) -> Iterator[None]:
+    """Translate only expected PostgreSQL constraints, whether raised on flush or commit."""
     try:
         yield
-    except IntegrityError:
+    except IntegrityError as exc:
+        constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+        if constraint not in constraints:
+            raise
         session.rollback()
         raise HTTPException(status_code=409, detail=detail) from None
 

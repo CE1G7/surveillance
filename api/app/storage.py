@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -8,6 +9,8 @@ from uuid import UUID
 from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class ClipTooLarge(Exception):
@@ -28,16 +31,19 @@ class LocalStorage:
         target = self.path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def save_snapshot(self, event_id: UUID, data: bytes) -> str:
-        key = f"snapshots/{event_id}.jpg"
+        key = f"snapshots/{event_id}-{uuid.uuid4().hex}.jpg"
         self._write_atomic(key, data)
         return key
 
     async def save_clip(self, event_id: UUID, chunks: AsyncIterator[bytes], max_bytes: int) -> tuple[str, int]:
-        key = f"clips/{event_id}.mp4"
+        key = f"clips/{event_id}-{uuid.uuid4().hex}.mp4"
         target = self.path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
@@ -56,7 +62,10 @@ class LocalStorage:
         return key, size
 
     def delete(self, key: str) -> None:
-        self.path(key).unlink(missing_ok=True)
+        try:
+            self.path(key).unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove unused media file %s", key)
 
 
 @lru_cache

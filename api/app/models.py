@@ -102,7 +102,7 @@ class Camera(Base):
     kind: Mapped[CameraKind] = mapped_column(SAEnum(CameraKind, name="camera_kind"), default=CameraKind.fixed)
     area_id: Mapped[int] = mapped_column(ForeignKey("areas.id"), index=True)
     # Pull URL for fixed cameras; None for the drone, which pushes its stream (RTMP) to stream_path instead.
-    rtsp_url: Mapped[str | None] = mapped_column(EncryptedString, nullable=True)
+    rtsp_url: Mapped[str | None] = mapped_column(EncryptedString, nullable=True, deferred=True)
     stream_path: Mapped[str] = mapped_column(String(100), unique=True)  # path name on the media server
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     zones: Mapped[list] = mapped_column(JsonType, default=list)

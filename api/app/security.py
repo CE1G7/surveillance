@@ -63,8 +63,13 @@ def create_access_token(user_id: int) -> tuple[str, int]:
     return token, int(ttl.total_seconds())
 
 
+def decode_access_claims(token: str) -> tuple[int, int]:
+    payload = _decode(token, get_settings().jwt_secret, "access")
+    return _user_id(payload), int(payload["exp"])
+
+
 def decode_access_token(token: str) -> int:
-    return _user_id(_decode(token, get_settings().jwt_secret, "access"))
+    return decode_access_claims(token)[0]
 
 
 def create_refresh_token(user_id: int) -> tuple[str, str, datetime]:
