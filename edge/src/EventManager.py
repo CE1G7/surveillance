@@ -261,6 +261,7 @@ class EventManager:
             return session
         dropped_snap = False
         fenced = False
+        admitted = False
         with self._cv:
             if not self._accepting:
                 session.rejected = True
@@ -290,6 +291,7 @@ class EventManager:
                         if accounted_snap is not None:
                             self._unaccount(accounted_snap)
                     else:
+                        admitted = True
                         self._pending.add(session)
                         self._alerts.append(("begin", session, (body, best_frame, best, snap_ref, fps)))
                         if window is not None:
@@ -300,7 +302,7 @@ class EventManager:
                         self._cv.notify_all()
         if dropped_snap:
             log.warning("event %s: snapshot dropped, persistence queue full", session.uid)
-        if not session.rejected:
+        if admitted:
             return session
         if fenced:
             log.info("event %s refused: camera %s fenced before admission", session.uid, camera_id)

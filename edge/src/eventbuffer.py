@@ -505,6 +505,9 @@ class EventBuffer:
         with self._lock:
             if path in self._index or path.exists():
                 return False
+            if self._has_unmeasured_deferred():
+                self.stats["rejected_alerts"] += 1
+                raise BufferError("event capacity exceeded")
             while ((len(self._index) + self._deferred_entry_count() >= self.max_events
                     or not self._room(2 * SLOT, False)) and self._evict()):
                 pass

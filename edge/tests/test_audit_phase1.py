@@ -1316,3 +1316,63 @@ def test_p1_11_confirm_blocked_on_cv_never_admits_after_stop_returns_false(tmp_p
         release_account.set()
         supervisor.stop_all(2)
         em.stop(timeout=2)
+
+
+def test_p1_7_unmeasured_deferred_does_not_evict_existing_pending_clips(tmp_path, clock, mp4, monkeypatch):
+    import av
+    budget = 256 * 1024
+    first = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
+    uid_fail = uuid.uuid4()
+    uid_keep = uuid.uuid4()
+    for uid in (uid_fail, uid_keep):
+        first.begin(uid, BODY)
+        first.append(uid, 0, tiny_noise_jpeg(1), {"t": 0.0})
+        first.close(uid)
+        assert first.publish(first.reserve("encode", uid), mp4)
+        assert first.complete(first.reserve("post", uid), event_ack(uid))
+
+    real_info = eventbuffer.clip_file_info
+    real_measure = EventBuffer._entry_disk_bytes
+
+    def flaky_info(path):
+        if Path(path).parent.name == str(uid_fail):
+            raise av.error.OSError(errno.EIO, "transient pyav io error")
+        return real_info(path)
+
+    def flaky_measure(self, path, kind="entry"):
+        if Path(path).name == str(uid_fail):
+            return 2 * eventbuffer.SLOT, False
+        return real_measure(self, path, kind)
+
+    monkeypatch.setattr(eventbuffer, "clip_file_info", flaky_info)
+    monkeypatch.setattr(EventBuffer, "_entry_disk_bytes", flaky_measure)
+    reopened = EventBuffer(tmp_path, clock=clock, max_bytes=budget)
+    assert reopened.degraded is True
+    assert reopened.state(uid_keep)["upload"] == "pending"
+    with pytest.raises(BufferError):
+        reopened.begin(uuid.uuid4(), BODY)
+    assert reopened.stats["evicted"] == 0
+    assert reopened.state(uid_keep)["upload"] == "pending"
+
+
+def test_p1_11_confirm_does_not_double_unpin_when_persistence_rejects_after_cv(tmp_path, monkeypatch):
+    buf = EventBuffer(tmp_path)
+    em = EventManager(buf, None)
+    fb = FrameBuffer(10, 30, camera_id=1)
+    fb.set_frame(make_image(0))
+    frame = fb.get_frame(timeout=0.1)
+    frame_no_img = Frame(frame.id, frame.ts, None, [BOX], meta=frame.meta)
+    real_notify = em._cv.notify_all
+
+    def reject_immediately():
+        # Simulate persistence thread consuming and rejecting session before confirm() returns
+        for _, sess, _ in list(em._alerts):
+            sess.rejected = True
+        real_notify()
+
+    monkeypatch.setattr(em._cv, "notify_all", reject_immediately)
+    try:
+        sess = em.confirm(1, fb, [frame_no_img], zone_id=None, config_version=1)
+        assert sess.rejected is True  # returned cleanly without double-unpinning ValueError
+    finally:
+        em.stop(timeout=2)
