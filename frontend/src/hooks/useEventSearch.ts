@@ -21,15 +21,20 @@ export const PAGE_SIZE = 25;
 
 const DEBOUNCE_MS = 300;
 
-/** A date in `to` means the end of that day. Both bounds are UTC, as the API stores them. */
-const endOfDay = (date: string) => `${date}T23:59:59`;
+/**
+ * Both bounds are sent without an offset, which the API reads as UTC, so the
+ * browser's timezone never enters. `to` is exclusive in the API
+ * (detected_at < until), so a picked date is sent as the following midnight:
+ * the window is then exactly that UTC day, final second included.
+ */
+const dayAfter = (date: string) => new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 19);
 
 export const isFiltered = ({ from, to, areaId, cameraId, acknowledged }: Filters) =>
   Boolean(from || to || areaId !== null || cameraId !== null || acknowledged !== null);
 
 const matches = (e: ApiEvent, f: Filters) =>
   (!f.from || e.detected_at >= f.from)
-  && (!f.to || e.detected_at <= endOfDay(f.to))
+  && (!f.to || e.detected_at < dayAfter(f.to))
   && (f.areaId === null || e.area_id === f.areaId)
   && (f.cameraId === null || e.camera_id === f.cameraId)
   && (f.acknowledged === null || e.starred === f.acknowledged);
@@ -65,7 +70,7 @@ export function useEventSearch(filters: Filters, live: ApiEvent[]) {
     setError("");
     listEvents({
       from: query.from || undefined,
-      to: query.to ? endOfDay(query.to) : undefined,
+      to: query.to ? dayAfter(query.to) : undefined,
       area_id: query.areaId ?? undefined,
       camera_id: query.cameraId ?? undefined,
       starred: query.acknowledged ?? undefined,
