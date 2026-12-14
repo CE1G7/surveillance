@@ -45,9 +45,15 @@ def main():
     event_manager.start()
     event_emitter.start()
 
-    from inference import Recognize
+    from inference import Detector
     from worker import Worker
-    recognizer = Recognize()  # one detector per process, shared by the cameras
+    # One detector per process, shared by the cameras (one consumer, one batch interface).
+    # EDGE_MODEL_PATH selects .pt or a published .engine; a rejected engine falls back
+    # to EDGE_MODEL_FALLBACK explicitly (ERROR log + metrics), never silently.
+    recognizer = Detector()
+    info = recognizer.info()
+    log.info("detector: %s (%s output, input %s, fallback %s)", info["model"], info["layout"], info["imgsz"],
+             "ACTIVE: " + info["fallback"]["reason"] if info["fallback"] else "no")
 
     def make_worker(runtime, source):
         if source[0] == DRONE_STREAM:

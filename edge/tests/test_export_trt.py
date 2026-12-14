@@ -1,0 +1,366 @@
+"""export_trt.py on CPU: no TensorRT, no GPU, no weights. Exporter, inspection and
+load test are injected doubles.
+
+P0-07: the quantize/nms matrix of §1D (quantize=8 with nms=True rejected before any
+work, quantize=8 with nms=False never labelled NMS-free), raw [B,4+nc,N] vs final
+[B,K,6] including [B,6,N] with two classes, header/policy cross-checks and manifest.
+P1-10: every build in its own directory with a copy of the weights, nothing written
+beside the source weights, no artefact overwritten, atomic publication."""
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+tool = Path(__file__).resolve().parents[1] / "tools" / "export_trt.py"
+spec = importlib.util.spec_from_file_location("export_trt_tool", tool)
+ex = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ex)
+
+COCO = {i: ("person" if i == 0 else f"class{i}") for i in range(80)}
+JP6 = dict(tensorrt="10.3.0", l4t="# R36 (release), REVISION: 5.2", ultralytics="8.4.210")
+
+
+# --- matrix ---------------------------------------------------------------------------------
+
+
+def test_fp16_external_nms_is_the_reference():
+    p = ex.resolve_policy(16, None)
+    assert (p["expected_layout"], p["expected_end2end"], p["nms_external"], p["nms_free"]) == ("raw", False, True, False)
+    assert p["warnings"] == []
+
+
+def test_fp16_nms_free_is_a_separate_experiment():
+    p = ex.resolve_policy(16, False)
+    assert (p["expected_layout"], p["expected_end2end"], p["nms_free"]) == ("final", True, True)
+    assert "separate experiment" in p["warnings"][0]
+
+
+def test_int8_external_nms_requires_calibration_data():
+    with pytest.raises(ex.PolicyError, match="calibration"):
+        ex.resolve_policy(8, None)
+    p = ex.resolve_policy(8, None, data="calib.yaml")
+    assert p["expected_layout"] == "raw" and p["nms_external"]
+
+
+def test_int8_nms_false_is_never_classified_nms_free_on_jetpack6():
+    p = ex.resolve_policy(8, False, data="calib.yaml", jetpack6_trt103=True)
+    assert (p["expected_layout"], p["expected_end2end"], p["nms_free"], p["nms_external"]) == ("raw", False, False, True)
+    assert "NOT classified as NMS-free" in p["warnings"][0]
+    other = ex.resolve_policy(8, False, data="calib.yaml", jetpack6_trt103=False)
+    assert other["expected_layout"] == "final"
+
+
+@pytest.mark.parametrize("jp6", [True, False])
+def test_int8_embedded_nms_is_rejected_before_any_work(tmp_path, monkeypatch, jp6):
+    with pytest.raises(ex.PolicyError, match="nms=True"):
+        ex.resolve_policy(8, True, data="calib.yaml", jetpack6_trt103=jp6)
+    weights = tmp_path / "models" / "w.pt"
+    weights.parent.mkdir()
+    weights.write_bytes(b"weights")
+    called = []
+    monkeypatch.setattr(ex, "make_job", lambda *a, **k: called.append("job"))
+    monkeypatch.setattr(ex, "check_space", lambda *a, **k: called.append("space"))
+    a = ex.cli(["--weights", str(weights), "--quantize", "8", "--nms", "true", "--data", str(tmp_path / "c.yaml"),
+                "--output-dir", str(tmp_path / "out"), "--work-dir", str(tmp_path / "work")])
+    with pytest.raises(ex.PolicyError):
+        ex.run(a, export_fn=lambda *a, **k: called.append("export"), info=JP6)
+    assert called == [] and not (tmp_path / "work").exists() and not (tmp_path / "out").exists()
+    monkeypatch.setattr(ex, "platform_info", lambda: dict(JP6))   # never import TensorRT in CPU tests
+    assert ex.main(["--weights", str(weights), "--quantize", "8", "--nms", "true", "--data", "c.yaml",
+                    "--output-dir", str(tmp_path / "out"), "--work-dir", str(tmp_path / "work")]) == 2
+
+
+def test_embedded_nms_fp16_is_outside_the_matrix():
+    p = ex.resolve_policy(16, True)
+    assert p["expected_layout"] == "final" and not p["nms_free"] and "outside" in p["warnings"][0]
+    for bad in [(32, None), (16, "maybe")]:
+        with pytest.raises(ex.PolicyError):
+            ex.resolve_policy(*bad)
+
+
+def test_cli_nms_values_and_defaults():
+    a = ex.cli(["--weights", "w.pt"])
+    assert (a.imgsz, a.batch, a.quantize, a.nms, a.nms_given, a.workspace, a.simplify) == (640, 1, 16, None, False, 4.0, True)
+    assert a.output_dir == ex.DEFAULT_OUTPUT and not a.output_dir.is_relative_to(ex.REPO)
+    assert ex.cli(["--weights", "w.pt", "--nms", "false"]).nms is False
+    assert ex.cli(["--weights", "w.pt", "--nms", "True"]).nms is True
+    with pytest.raises(SystemExit):
+        ex.cli(["--weights", "w.pt", "--nms", "maybe"])
+    with pytest.raises(SystemExit):
+        ex.cli(["--weights", "w.pt", "--imgsz", "1000"])
+    with pytest.raises(argparse.ArgumentTypeError):
+        ex.parse_nms("x")
+
+
+# --- inspection (P0-07) ----------------------------------------------------------------------
+
+
+def inspection(out_shape, *, names=COCO, end2end=False, nms=None, quantize=16, in_shape=(1, 3, 640, 640),
+               dynamic=False, profile=None, outputs=1, task="detect"):
+    inp = dict(name="images", dtype="FLOAT", shape=list(in_shape), dynamic=dynamic, format="linear")
+    if dynamic:
+        inp["profile"] = profile
+    out = [dict(name=f"output{i}", dtype="FLOAT", shape=list(out_shape), dynamic=-1 in out_shape, format="linear")
+           for i in range(outputs)]
+    header = dict(task=task, names={str(k): v for k, v in names.items()}, end2end=end2end, batch=in_shape[0],
+                  imgsz=list(in_shape[2:]), args=dict(quantize=quantize, nms=nms, dynamic=dynamic, batch=in_shape[0]))
+    return dict(header=header, io=dict(inputs=[inp], outputs=out, profiles=1, layers=10), tensorrt="10.3.0")
+
+
+def test_raw_reference_engine_validates():
+    v = ex.validate_inspection(inspection((1, 84, 8400)), policy=ex.resolve_policy(16, None), imgsz=640, batch=1)
+    assert v["layout"] == "raw" and v["output"]["nms_external"] and not v["effective_end2end"]
+    assert v["profile"] == dict(kind="static", shape=[1, 3, 640, 640]) and v["nc"] == 80
+
+
+def test_two_class_raw_output_is_not_mistaken_for_final():
+    insp = inspection((1, 6, 8400), names={0: "person", 1: "car"})
+    v = ex.validate_inspection(insp, policy=ex.resolve_policy(16, None), imgsz=640)
+    assert v["layout"] == "raw" and v["nc"] == 2
+    insp["header"]["end2end"] = True                      # header claims a final output
+    with pytest.raises(ValueError, match="metadata declares"):
+        ex.validate_inspection(insp)
+
+
+def test_nms_free_engine_validates_as_final():
+    insp = inspection((1, 300, 6), end2end=True, nms=False)
+    v = ex.validate_inspection(insp, policy=ex.resolve_policy(16, False), imgsz=640)
+    assert v["layout"] == "final" and v["effective_end2end"] and not v["output"]["nms_external"]
+
+
+def test_nms_free_request_on_a_raw_head_is_reported_not_nms_free():
+    insp = inspection((1, 84, 8400), end2end=False, nms=False)
+    v = ex.validate_inspection(insp, policy=ex.resolve_policy(16, False), imgsz=640)
+    assert v["layout"] == "raw" and v["policy"]["nms_free"] is False
+    assert any("not NMS-free" in w for w in v["policy"]["warnings"])
+
+
+def test_int8_nms_false_engine_must_be_raw():
+    policy = ex.resolve_policy(8, False, data="c.yaml")
+    ok = ex.validate_inspection(inspection((1, 84, 8400), quantize=8, nms=False), policy=policy, imgsz=640)
+    assert ok["layout"] == "raw" and not ok["policy"]["nms_free"]
+    with pytest.raises(ValueError):
+        ex.validate_inspection(inspection((1, 300, 6), quantize=8, nms=False, end2end=True), policy=policy)
+
+
+@pytest.mark.parametrize("kw,match", [
+    (dict(names={0: "car", 1: "person"}), "person"),
+    (dict(task="segment"), "task"),
+    (dict(outputs=2), "1 output"),
+])
+def test_inspection_rejects_unusable_engines(kw, match):
+    with pytest.raises(ValueError, match=match):
+        ex.validate_inspection(inspection((1, 84, 8400), **kw))
+
+
+def test_inspection_rejects_requests_the_engine_does_not_match():
+    insp = inspection((1, 84, 8400))
+    with pytest.raises(ValueError, match="imgsz"):
+        ex.validate_inspection(insp, imgsz=960)
+    with pytest.raises(ValueError, match="batch"):
+        ex.validate_inspection(insp, batch=4)
+    with pytest.raises(ValueError, match="quantize"):
+        ex.validate_inspection(insp, policy=ex.resolve_policy(8, None, data="c.yaml"))
+    with pytest.raises(ValueError, match="dynamic"):
+        ex.validate_inspection(insp, dynamic=True)
+    with pytest.raises(ValueError, match="neither"):
+        ex.validate_inspection(inspection((1, 84, 9000)))     # anchors of another size
+
+
+def test_dynamic_profile_is_recorded():
+    prof = [[1, 3, 32, 32], [2, 3, 640, 640], [4, 3, 1280, 1280]]
+    insp = inspection((-1, 84, -1), in_shape=(-1, 3, -1, -1), dynamic=True, profile=prof)
+    v = ex.validate_inspection(insp, policy=ex.resolve_policy(16, None), batch=4, dynamic=True)
+    assert v["profile"] == dict(kind="dynamic", min=prof[0], opt=prof[1], max=prof[2]) and v["layout"] == "raw"
+
+
+# --- isolated builds and publication (P1-10) ------------------------------------------------
+
+
+def fake_export(content):
+    """Writes <stem>.onnx and <stem>.engine beside the weights it is given, as Ultralytics."""
+    def export(weights, **kwargs):
+        weights = Path(weights)
+        weights.with_suffix(".onnx").write_bytes(b"onnx")
+        engine = weights.with_suffix(".engine")
+        engine.write_bytes(content + json.dumps(kwargs, sort_keys=True).encode())
+        return engine.name
+    return export
+
+
+def source_weights(tmp_path):
+    models = tmp_path / "src" / "models"
+    models.mkdir(parents=True)
+    w = models / "yolo26m.pt"
+    w.write_bytes(b"pt-weights")
+    return w
+
+
+def test_builds_are_isolated_and_never_touch_the_source(tmp_path):
+    w = source_weights(tmp_path)
+    jobs = []
+    for content, size in ((b"A", 960), (b"B", 1280)):
+        job, copy = ex.make_job(tmp_path / "work", w, f"t{size}")
+        result = ex.build(copy, job, dict(imgsz=size, workspace=4), export_fn=fake_export(content))
+        jobs.append((job, result["engine"]))
+    assert sorted(p.name for p in w.parent.iterdir()) == ["yolo26m.pt"]       # nothing beside the original
+    (job_a, eng_a), (job_b, eng_b) = jobs
+    assert job_a != job_b and eng_a.parent == job_a and eng_b.parent == job_b
+    assert eng_a.read_bytes().startswith(b"A") and eng_b.read_bytes().startswith(b"B")
+    assert b'"workspace": 4' in eng_a.read_bytes()                             # workspace really passed
+
+
+def test_exporter_writing_outside_its_job_is_refused(tmp_path):
+    w = source_weights(tmp_path)
+    job, copy = ex.make_job(tmp_path / "work", w, "t")
+    stray = tmp_path / "elsewhere.engine"
+    with pytest.raises(RuntimeError, match="outside its job"):
+        ex.build(copy, job, {}, export_fn=lambda *a, **k: (stray.write_bytes(b"x"), stray)[1])
+
+
+def test_paths_inside_the_repository_are_refused(tmp_path):
+    with pytest.raises(ex.PolicyError, match="inside the Git repository"):
+        ex.outside_repo(ex.EDGE / "engines", "--output-dir")
+    with pytest.raises(ex.PolicyError):
+        ex.make_job(ex.EDGE / "src" / "models", Path(__file__), "t")
+
+
+def args_for(tmp_path, w, *extra):
+    return ex.cli(["--weights", str(w), "--imgsz", "640", "--output-dir", str(tmp_path / "published"),
+                   "--work-dir", str(tmp_path / "work"), *extra])
+
+
+def run_build(tmp_path, monkeypatch, content=b"E", *extra, insp=None):
+    w = source_weights(tmp_path)
+    monkeypatch.setattr(ex, "check_space", lambda *a, **k: {"/": 99.0})
+    smoke = dict(layout="raw", gpu_executions=1, persons=[0])
+    return ex.run(args_for(tmp_path, w, *extra), export_fn=fake_export(content),
+                  inspect_fn=lambda e: insp or inspection((1, 84, 8400)), smoke_fn=lambda *a: smoke, info=JP6), w
+
+
+def test_full_build_publishes_engine_and_manifest_atomically(tmp_path, monkeypatch):
+    result, w = run_build(tmp_path, monkeypatch)
+    dest = Path(result["published"])
+    assert sorted(p.name for p in dest.iterdir()) == ["model.engine", "model.engine.json"]
+    m = json.loads((dest / "model.engine.json").read_text())
+    assert m["weights"]["sha256"] == ex.sha256_file(w) and m["engine"]["sha256"] == ex.sha256_file(dest / "model.engine")
+    assert m["policy"] == dict(quantize=16, nms=None, nms_external=True, nms_free=False, warnings=[])
+    assert m["effective_end2end"] is False and m["output"]["layout"] == "raw" and m["profile"]["kind"] == "static"
+    assert m["export_args"]["workspace"] == 4.0 and m["platform"]["tensorrt"] == "10.3.0"
+    assert m["validation"]["passed"] and m["origin"] == "built" and m["calibration"] is None
+    assert dest.name == f"yolo26m_fp16_640_b1_nmsext_{m['weights']['sha256'][:12]}"
+    assert not list(dest.parent.glob(".staging-*"))
+    assert sorted(p.name for p in w.parent.iterdir()) == ["yolo26m.pt"]
+
+
+def test_republishing_never_overwrites_a_different_engine(tmp_path, monkeypatch):
+    first, _ = run_build(tmp_path, monkeypatch, b"E")
+    again, _ = run_build(tmp_path / "x", monkeypatch, b"E")  # same name, other tree: independent
+    assert Path(first["published"]).exists() and Path(again["published"]).exists()
+    m = first["manifest"]
+    engine = Path(first["published"]) / "model.engine"
+    assert ex.publish(engine, m, Path(first["published"]).parent) == Path(first["published"])   # identical: no-op
+    other = tmp_path / "other.engine"
+    other.write_bytes(b"different")
+    changed = dict(m, engine=dict(m["engine"], sha256=ex.sha256_file(other)))
+    with pytest.raises(FileExistsError):
+        ex.publish(other, changed, Path(first["published"]).parent)
+    assert ex.sha256_file(engine) == m["engine"]["sha256"]                                     # untouched
+    dest = ex.publish(other, changed, Path(first["published"]).parent, force=True)
+    assert ex.sha256_file(dest / "model.engine") == changed["engine"]["sha256"]
+    assert list(dest.parent.glob(".retired-*"))                                                 # previous kept aside
+
+
+def test_failed_validation_publishes_nothing(tmp_path, monkeypatch):
+    with pytest.raises(ValueError):
+        run_build(tmp_path, monkeypatch, b"E", insp=inspection((1, 300, 6), end2end=True))
+    assert not (tmp_path / "published").exists() or not any((tmp_path / "published").iterdir())
+
+
+def test_published_manifest_is_accepted_by_the_edge_engine(tmp_path, monkeypatch):
+    import inference
+    result, _ = run_build(tmp_path, monkeypatch)
+    engine = Path(result["published"]) / "model.engine"
+    assert inference.verify_manifest(engine)["name"] == result["manifest"]["name"]
+    with open(engine, "r+b") as f:
+        f.write(b"X")                                                                           # corruption
+    with pytest.raises(inference.IncompatibleModel, match="corrupt"):
+        inference.verify_manifest(engine)
+
+
+def test_dry_run_reports_the_plan(tmp_path):
+    w = source_weights(tmp_path)
+    r = ex.run(args_for(tmp_path, w, "--dry-run", "--nms", "false"), info=JP6)
+    assert r["mode"] == "dry-run" and r["export_args"]["nms"] is False and r["export_args"]["workspace"] == 4.0
+    assert r["policy"]["expected_layout"] == "final" and "nmsfree" in r["name"]
+    assert not (tmp_path / "work").exists()
+
+
+# --- adopt / verify ----------------------------------------------------------------------------
+
+
+def adopt_setup(tmp_path, monkeypatch, weights_sha=None):
+    w = source_weights(tmp_path)
+    src = tmp_path / "probe"
+    src.mkdir()
+    engine = src / "yolo26m.engine"
+    engine.write_bytes(b"compiled")
+    (src / "SHA256SUMS").write_text(f"{weights_sha or ex.sha256_file(w)}  yolo26m.pt\n"
+                                    f"{ex.sha256_file(engine)}  yolo26m.engine\n")
+    (src / "build_True.json").write_text(json.dumps(dict(args=dict(workspace=4), file="yolo26m.engine", elapsed_s=1.0)))
+    monkeypatch.setattr(ex, "check_space", lambda *a, **k: {"/": 99.0})
+    return w, engine
+
+
+def adopt(tmp_path, w, engine, *extra):
+    a = ex.cli(["--weights", str(w), "--adopt-engine", str(engine), "--output-dir", str(tmp_path / "published"),
+                *extra])
+    return ex.run(a, inspect_fn=lambda e: inspection((1, 84, 33600), in_shape=(1, 3, 1280, 1280)),
+                  smoke_fn=lambda *a: dict(layout="raw"), info=JP6)
+
+
+def test_adopt_publishes_an_existing_engine_with_its_build_record(tmp_path, monkeypatch):
+    w, engine = adopt_setup(tmp_path, monkeypatch)
+    r = adopt(tmp_path, w, engine)
+    m = r["manifest"]
+    assert m["origin"] == "adopted" and m["build"]["elapsed_s"] == 1.0 and m["input"]["shape"] == [1, 3, 1280, 1280]
+    assert Path(r["published"]).name.startswith("yolo26m_fp16_1280_b1_nmsext_")
+    assert engine.read_bytes() == b"compiled"                                                   # source untouched
+
+
+def test_adopt_refuses_contradictions(tmp_path, monkeypatch):
+    w, engine = adopt_setup(tmp_path, monkeypatch)
+    with pytest.raises(ex.PolicyError, match="nms"):
+        adopt(tmp_path, w, engine, "--nms", "false")
+    with pytest.raises(ex.PolicyError, match="quantize"):
+        adopt(tmp_path, w, engine, "--quantize", "8")
+    w2, engine2 = adopt_setup(tmp_path / "b", monkeypatch, weights_sha="0" * 64)
+    with pytest.raises(ValueError, match="checkpoint"):
+        adopt(tmp_path / "b", w2, engine2)
+
+
+def test_calibration_hash_and_separation(tmp_path):
+    images = tmp_path / "calib" / "images"
+    images.mkdir(parents=True)
+    for i in range(3):
+        (images / f"{i}.jpg").write_bytes(b"x" * (i + 1))
+    yaml_file = tmp_path / "calib" / "calib.yaml"
+    yaml_file.write_text("path: .\ntrain: images\nnames: {0: person}\n")
+    h = ex.calibration_hash(yaml_file, forbidden=[tmp_path / "eval"])
+    assert h["files"] == 3 and len(h["sha256"]) == 64
+    (images / "3.jpg").write_bytes(b"new")
+    assert ex.calibration_hash(yaml_file, forbidden=[tmp_path / "eval"])["sha256"] != h["sha256"]
+    with pytest.raises(ex.PolicyError, match="validation area"):
+        ex.calibration_hash(yaml_file, forbidden=[tmp_path / "calib"])
+    evalset = tmp_path / "eval" / "visdrone_val"
+    evalset.mkdir(parents=True)
+    leak = tmp_path / "calib" / "leak.yaml"
+    leak.write_text(f"path: {evalset}\ntrain: .\n")
+    with pytest.raises(ex.PolicyError, match="validation area"):
+        ex.calibration_hash(leak, forbidden=[tmp_path / "eval"])
+    same = tmp_path / "calib" / "same.yaml"
+    same.write_text("path: .\ntrain: images\nval: images\n")
+    with pytest.raises(ex.PolicyError, match="same images"):
+        ex.calibration_hash(same, forbidden=[tmp_path / "eval"])

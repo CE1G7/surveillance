@@ -70,9 +70,9 @@ class Worker:
             runtime = default_runtime(camera_id, min_frames=3 if min_frames is None else max(1, int(min_frames)))
         if runtime.camera.id != camera_id:
             raise ValueError(f"runtime of camera {runtime.camera.id} given to worker {camera_id}")
-        if recognizer is None:
-            from inference import Recognize
-            recognizer = Recognize()
+        if recognizer is None:  # normally the process-wide Detector is handed in (main.py)
+            from inference import Detector
+            recognizer = Detector()
         self.recognizer = recognizer
         self.camera_id = camera_id
         self.kind = runtime.zonemap.kind

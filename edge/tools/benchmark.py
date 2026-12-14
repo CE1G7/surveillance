@@ -81,13 +81,27 @@ def cli():
             p.error("provide a separate --trace and conf >= 0.25")
     elif a.delivery_ms or a.trace or a.tracker != "off" or a.temporal != "historical":
         p.error("trace, optional tracking and temporal changes require pipeline")
-    if a.profile == "detector" and (a.model.suffix != ".pt" or a.batch > 546):
-        p.error("use PyTorch weights and a batch no larger than the split")
+    if a.profile == "detector" and (a.model.suffix not in (".pt", ".engine") or a.batch > 546):
+        p.error("use PyTorch weights or a published engine and a batch no larger than the split")
+    if a.model.suffix == ".engine":
+        side = engine_manifest(a.model)
+        if side is None:
+            p.error("an engine needs its export_trt.py manifest (model.engine.json)")
+        quantize = side["policy"]["quantize"]
+        if {16: "fp16", 8: "int8"}.get(quantize) != a.precision or side["profile"].get("shape", [a.batch])[0] != a.batch \
+                or side["input"]["shape"][2:] != [a.imgsz, a.imgsz]:
+            p.error("precision, batch and imgsz must match the engine manifest")
     if a.profile == "detector" and (a.videos or a.negatives or a.replay_fps):
         p.error("detector uses only frozen VisDrone stills")
-    if a.precision == "int8":
+    if a.precision == "int8" and a.model.suffix != ".engine":
         p.error("0B PyTorch has no calibrated INT8 backend. Refusing to report a fallback as INT8")
     return a
+
+
+def engine_manifest(path):
+    """Sidecar manifest written by export_trt.py, or None."""
+    side = Path(str(path) + ".json")
+    return json.loads(side.read_text()) if side.exists() else None
 
 
 def digest(path, expected=None):
@@ -178,6 +192,7 @@ def manifest(a):
     info = dict(git=head, started_utc=datetime.now(timezone.utc).isoformat(),
                 script_sha256=digest(Path(__file__)), frozen=frozen,
                 model_sha256=digest(a.model, ref["weights_sha256"] if a.model == MODEL else None),
+                engine_manifest=engine_manifest(a.model) if a.model.suffix == ".engine" else None,
                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()},
                 python=sys.version, autoinstall=os.environ["YOLO_AUTOINSTALL"])
     return info, sequences, sources
@@ -364,7 +379,9 @@ def detector(a, seq, sources):
         end = CLOCK()
         if offset == 0:
             settings = effective(model)
-            if settings["half"] != (a.precision == "fp16") or a.nms not in ("auto", settings["nms"]):
+            # A TensorRT engine has FP32 I/O and its precision baked in (checked against its manifest in cli)
+            half = False if a.model.suffix == ".engine" else a.precision == "fp16"
+            if settings["half"] != half or a.nms not in ("auto", settings["nms"]):
                 raise ValueError(settings)
             model.predictor.model.register_forward_pre_hook(shape_hook)
             service_start = CLOCK()
