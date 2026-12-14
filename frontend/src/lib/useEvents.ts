@@ -1,98 +1,101 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, apiFetch, getJson, type ApiEvent, type Page } from "../api";
+import { KEEP, mergeEvents, type EventStore } from "./eventStore";
 import { readSse } from "./sse";
 
 export type StreamState = "connecting" | "live" | "reconnecting";
 
-const KEEP = 200;
-
-/**
- * Recent events, kept current: one page from GET /events, then every new or
- * changed event from the SSE stream. The stream starts after the newest seq
- * already loaded, so nothing created in between is missed; after a dropped
- * connection it resumes from the last seq it saw.
- *
- * Merging is by event id, keeping the higher seq: a starred event or an
- * uploaded clip arrives again with the same id and replaces the old copy.
- */
 export function useEvents() {
-  const [byId, setById] = useState<Map<string, ApiEvent>>(new Map());
+  const [{ recent, opened }, setStore] = useState<EventStore>({ recent: new Map(), opened: null });
   const [stream, setStream] = useState<StreamState>("connecting");
-
+  const [refresh, setRefresh] = useState(0);
+  const reload = useCallback(() => setRefresh(n => n + 1), []);
+  const open = useCallback((event: ApiEvent | null) => {
+    setStore(prev => ({ ...prev, opened: event && (prev.recent.get(event.id) ?? event) }));
+  }, []);
   const merge = useCallback((incoming: ApiEvent[]) => {
-    setById((prev) => {
-      const next = new Map(prev);
-      for (const e of incoming) {
-        const old = next.get(e.id);
-        if (!old || e.seq >= old.seq) next.set(e.id, e);
-      }
-      return next;
-    });
+    setStore(prev => mergeEvents(prev, incoming));
   }, []);
 
   useEffect(() => {
     const ctrl = new AbortController();
+    const { signal } = ctrl;
     let lastSeq: number | null = null;
-
     (async () => {
       try {
-        const page = await getJson<Page<ApiEvent>>(`/events?limit=${KEEP}`, { signal: ctrl.signal });
+        const page = await getJson<Page<ApiEvent>>(`/events?limit=${KEEP}`, { signal });
+        if (signal.aborted) return;
         merge(page.items);
-        if (page.items.length) lastSeq = Math.max(...page.items.map((e) => e.seq));
+        // An empty area still has a cursor. Cover arrivals between GET and SSE.
+        lastSeq = Math.max(0, ...page.items.map(e => e.seq));
       } catch {
-        if (ctrl.signal.aborted) return;
+        if (signal.aborted) return;
       }
 
-      for (let attempt = 0; !ctrl.signal.aborted; ) {
+      for (let attempt = 0; !signal.aborted; ) {
         try {
           const r = await apiFetch("/events/stream", {
-            signal: ctrl.signal,
-            headers: lastSeq != null ? { "Last-Event-ID": String(lastSeq) } : {},
+            signal, headers: lastSeq != null ? { "Last-Event-ID": String(lastSeq) } : {},
           });
+          if (signal.aborted) return;
+          if (attempt) reload();
           setStream("live");
           attempt = 0;
           for await (const msg of readSse(r.body!)) {
-            if (msg.id) lastSeq = Number(msg.id);
+            if (signal.aborted) return;
             if (msg.event === "event") merge([JSON.parse(msg.data)]);
+            if (msg.id) lastSeq = Math.max(lastSeq ?? 0, Number(msg.id));
           }
         } catch (e) {
-          if (ctrl.signal.aborted) return;
-          if (e instanceof ApiError && e.status === 401) return; // signed out
+          if (signal.aborted || (e instanceof ApiError && e.status === 401)) return;
         }
         setStream("reconnecting");
-        await sleep(Math.min(1000 * 2 ** attempt++, 15_000), ctrl.signal);
+        await sleep(Math.min(1000 * 2 ** attempt++, 15_000), signal);
       }
     })();
-
     return () => ctrl.abort();
-  }, [merge]);
+  }, [merge, reload]);
 
-  const events = useMemo(
-    () => [...byId.values()]
-      .sort((a, b) => b.detected_at.localeCompare(a.detected_at) || b.seq - a.seq)
-      .slice(0, KEEP),
-    [byId],
-  );
+  const id = opened?.id;
+  const waiting = opened && !opened.has_clip;
+  useEffect(() => {
+    if (!id) return;
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    (async () => {
+      for (let n = 0; n < (waiting ? 12 : 3) && !signal.aborted; n++) {
+        try {
+          const event: ApiEvent = await getJson<ApiEvent>(`/events/${id}`, { signal });
+          if (signal.aborted) return;
+          setStore(prev => mergeEvents(prev, [event], id));
+          if (event.id === id && event.has_clip) return;
+        } catch (e) {
+          if (signal.aborted || (e instanceof ApiError && e.status === 401)) return;
+        }
+        await sleep(Math.min(2000 * 2 ** n, 30_000), signal);
+      }
+    })();
+    return () => ctrl.abort();
+  }, [id, waiting, refresh]);
 
-  /** Acknowledge = star (until the API has an event status). */
+  const events = useMemo(() => [...recent.values()], [recent]);
   const setAcknowledged = useCallback(async (id: string, acknowledged: boolean) => {
     const r = await apiFetch(`/events/${id}/star`, { method: acknowledged ? "PUT" : "DELETE" });
     merge([await r.json()]);
   }, [merge]);
 
-  /** Re-read one event: its media URLs are signed for 15 minutes only. */
-  const reload = useCallback(async (id: string) => {
-    const e = await getJson<ApiEvent>(`/events/${id}`);
-    merge([e]);
-    return e;
-  }, [merge]);
-
-  return { events, stream, setAcknowledged, reload };
+  return { events, opened, open, stream, setAcknowledged, reload };
 }
 
 function sleep(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve) => {
-    const t = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+    if (signal.aborted) finish();
   });
 }

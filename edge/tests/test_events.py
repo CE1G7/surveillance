@@ -1,4 +1,5 @@
 import base64
+import json
 import uuid
 
 import cv2
@@ -6,188 +7,111 @@ import numpy as np
 import pytest
 import requests
 
-import eventemitter
+from conftest import KEY, FakeApi, FakeResponse, event_ack, make_image, make_jpeg, settle
 from data import Frame, Obj
 from eventbuffer import EventBuffer
 from eventemitter import EdgeApi, EventEmitter
 from EventManager import EventManager
 from heartbeat import Heartbeat
 
-
-class FakeResponse:
-    def __init__(self, status=200, body=None):
-        self.status_code = status
-        self._body = body or {}
-
-    def json(self):
-        return self._body
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.HTTPError(f"status {self.status_code}", response=self)
-
-
-class FakeHttp:
-    """Replaces requests.request. `replies` maps (method, path-suffix) to a list
-    of responses (or exceptions) handed out in order; the last one repeats."""
-
-    def __init__(self, replies):
-        self.replies = replies
-        self.calls = []
-
-    def __call__(self, method, url, **kw):
-        self.calls.append((method, url, kw))
-        for (m, suffix), queue in self.replies.items():
-            if m == method and url.endswith(suffix):
-                reply = queue.pop(0) if len(queue) > 1 else queue[0]
-                if isinstance(reply, Exception):
-                    raise reply
-                return reply
-        raise AssertionError(f"unexpected {method} {url}")
-
-
-@pytest.fixture
-def http(monkeypatch):
-    def install(replies):
-        fake = FakeHttp(replies)
-        monkeypatch.setattr(requests, "request", fake)
-        monkeypatch.setattr(eventemitter.time, "sleep", lambda s: None)  # no real backoff
-        return fake
-    return install
-
-
 EVENT_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
-ACK = {"id": str(EVENT_ID), "created": True, "has_snapshot": True, "has_clip": False,
-       "clip_upload_url": f"/api/v1/edge/events/{EVENT_ID}/clip"}
+ACK = event_ack(EVENT_ID)
+BODY = {"camera_id": 1, "detected_at": "2023-11-14T22:13:20.500000+00:00", "confidence": 0.9,
+        "bbox": {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4}, "zone_id": None, "config_version": 3,
+        "snapshot_base64": None}
 
 
 def api():
-    return EdgeApi("http://proxy/", "edge-secret")
+    return EdgeApi("http://proxy/", KEY)
+
+
+@pytest.fixture
+def buffer(tmp_path, clock):
+    return EventBuffer(tmp_path / "buffer", clock=clock)
+
+
+def emitter_for(buffer, clock, **kw):
+    return EventEmitter(api(), buffer, clock=clock, rand=lambda: 1.0, **kw)
+
+
+def ready_event(buffer, mp4, uid=EVENT_ID, body=BODY, snapshot=b""):
+    """An alert on disk whose recording is already encoded."""
+    buffer.begin(uid, body, snapshot or None)
+    buffer.append(uid, 0, make_jpeg())
+    buffer.close(uid)
+    assert buffer.publish(buffer.reserve("encode", uid), mp4)
 
 
 # --- EdgeApi / EventEmitter: the wire contract -----------------------------
 
-def test_event_then_clip_to_api_paths_with_edge_key(http):
+def test_event_then_clip_to_api_paths_with_edge_key(http, buffer, clock, mp4):
     fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(201, ACK)],
-                 ("PUT", "/clip"): [FakeResponse(200, {"id": str(EVENT_ID), "size_bytes": 5})]})
+                 ("PUT", "/clip"): [FakeResponse(200, {"id": str(EVENT_ID), "size_bytes": len(mp4)})]})
+    ready_event(buffer, mp4, snapshot=make_jpeg(7))
+    emitter = emitter_for(buffer, clock)
 
-    assert EventEmitter(api()).emit(EVENT_ID, {"camera_id": 1}, b"video")
+    assert emitter.run_once("alerts") and emitter.run_once("clips")
 
     (m1, url1, kw1), (m2, url2, kw2) = fake.calls
     assert (m1, url1) == ("POST", f"http://proxy/api/v1/edge/events/{EVENT_ID}")
-    assert kw1["json"] == {"camera_id": 1}
-    assert kw1["headers"]["X-Edge-Key"] == "edge-secret"
+    assert {**kw1["json"], "snapshot_base64": None} == BODY
+    assert base64.b64decode(kw1["json"]["snapshot_base64"]) == make_jpeg(7)
+    assert kw1["headers"] == {"X-Edge-Key": KEY}
+    assert kw1["timeout"] == 10
     assert (m2, url2) == ("PUT", f"http://proxy/api/v1/edge/events/{EVENT_ID}/clip")
-    assert kw2["data"] == b"video"
-    assert kw2["headers"] == {"X-Edge-Key": "edge-secret", "Content-Type": "video/mp4"}
+    assert kw2["data"] == mp4
+    assert kw2["headers"] == {"X-Edge-Key": KEY, "Content-Type": "video/mp4"}
+    assert kw2["timeout"] == 120
+    assert len(buffer) == 0 and emitter.stats["delivered"] == 1 and emitter.stats["clips"] == 1
 
 
-def test_clip_not_reuploaded_when_api_already_has_it(http):
+def test_clip_not_reuploaded_when_api_already_has_it(http, buffer, clock, mp4):
     fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(200, {**ACK, "created": False, "has_clip": True})]})
-    assert EventEmitter(api()).emit(EVENT_ID, {}, b"video")
-    assert [c[0] for c in fake.calls] == ["POST"]
+    ready_event(buffer, mp4)
+    emitter = emitter_for(buffer, clock)
+    settle(buffer, emitter, clock=clock)
+    assert fake.methods() == ["POST"]
+    assert len(buffer) == 0
 
 
-def test_server_errors_and_dropped_connections_are_retried_with_same_id(http):
+def test_alert_is_posted_while_recording_is_still_open(http, buffer, clock, mp4):
+    # The alert no longer waits for the episode, the gap fill or the encoder.
+    server = FakeApi()
+    fake = http(server.replies())
+    buffer.begin(EVENT_ID, BODY)
+    emitter = emitter_for(buffer, clock)
+
+    assert emitter.run_once("alerts")
+    assert fake.methods() == ["POST"]
+    assert buffer.state(EVENT_ID)["recording"] == "open"
+    assert buffer.state(EVENT_ID)["upload"] == "waiting"
+    assert not emitter.run_once("clips")  # nothing to upload yet
+
+    buffer.append(EVENT_ID, 0, make_jpeg())
+    buffer.close(EVENT_ID)
+    assert buffer.publish(buffer.reserve("encode"), mp4)
+    assert emitter.run_once("clips")
+    assert fake.methods() == ["POST", "PUT"]
+    assert server.events[str(EVENT_ID)]["clip"] == mp4 and len(buffer) == 0
+
+
+def test_retries_reuse_the_same_id_and_body(http, buffer, clock):
     fake = http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down"), FakeResponse(503),
                                                    FakeResponse(201, ACK)]})
-    assert EventEmitter(api()).emit(EVENT_ID, {}, None)
+    buffer.begin(EVENT_ID, BODY, make_jpeg(3))
+    emitter = emitter_for(buffer, clock)
+    settle(buffer, emitter, clock=clock)
     assert len(fake.calls) == 3
     assert {url for _, url, _ in fake.calls} == {f"http://proxy/api/v1/edge/events/{EVENT_ID}"}
+    assert len({json.dumps(kw["json"], sort_keys=True) for _, _, kw in fake.calls}) == 1
+    assert buffer.state(EVENT_ID)["alert"] == "confirmed"
 
 
-def test_client_errors_are_not_retried_and_not_raised(http):
-    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(401)]})
-    assert EventEmitter(api()).emit(EVENT_ID, {}, b"video") is False
-    assert len(fake.calls) == 1
-
-
-def test_gives_up_after_retries(http):
-    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(502)]})
-    assert EventEmitter(api()).emit(EVENT_ID, {}, None) is False
-    assert len(fake.calls) == 4  # 1 + 3 retries
-
-
-# --- EventBuffer: holding events while the API is unreachable --------------
-
-def test_unreachable_api_buffers_event_and_flush_sends_it_later(http, tmp_path):
-    buffer = EventBuffer(tmp_path)
-    emitter = EventEmitter(api(), buffer)
-    http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down")]})
-
-    assert emitter.emit(EVENT_ID, {"camera_id": 1}, b"video") is False
-    assert len(buffer) == 1
-
-    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(201, ACK)],
-                 ("PUT", "/clip"): [FakeResponse(200, {})]})
-    assert emitter.flush() == 1
-    assert len(buffer) == 0
-    assert fake.calls[0][2]["json"] == {"camera_id": 1}  # same id, same body
-    assert fake.calls[1][2]["data"] == b"video"
-
-
-def test_clip_lost_after_event_created_is_uploaded_on_flush(http, tmp_path):
-    buffer = EventBuffer(tmp_path)
-    emitter = EventEmitter(api(), buffer)
-    http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(201, ACK)],
-          ("PUT", "/clip"): [requests.ConnectionError("down")]})
-    assert emitter.emit(EVENT_ID, {}, b"video") is False
-    assert len(buffer) == 1
-
-    # The API already has the event: it answers 200 created=false, without the clip yet.
-    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(200, {**ACK, "created": False})],
-                 ("PUT", "/clip"): [FakeResponse(200, {})]})
-    assert emitter.flush() == 1
-    assert [(m, url) for m, url, _ in fake.calls] == [
-        ("POST", f"http://proxy/api/v1/edge/events/{EVENT_ID}"),
-        ("PUT", f"http://proxy/api/v1/edge/events/{EVENT_ID}/clip")]
-    assert fake.calls[1][2]["data"] == b"video"
-    assert len(buffer) == 0
-
-
-def test_while_offline_new_events_are_queued_without_trying(http, tmp_path):
-    buffer = EventBuffer(tmp_path)
-    emitter = EventEmitter(api(), buffer)
-    http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down")]})
-    emitter.emit(EVENT_ID, {}, None)
-
-    fake = http({})
-    other = uuid.uuid4()
-    assert emitter.emit(other, {}, None) is False
-    assert fake.calls == []
-    assert [i.event_id for i in buffer.pending()] == [EVENT_ID, other]  # oldest first
-
-
-def test_flush_stops_at_first_unreachable_and_keeps_the_rest(http, tmp_path):
-    buffer = EventBuffer(tmp_path)
-    buffer.put(EVENT_ID, {}, None)
-    buffer.put(uuid.uuid4(), {}, None)
-    fake = http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down")]})
-
-    assert EventEmitter(api(), buffer).flush() == 0
-    assert len(buffer) == 2
-    assert {url for _, url, _ in fake.calls} == {f"http://proxy/api/v1/edge/events/{EVENT_ID}"}
-
-
-def test_rejected_events_are_not_buffered(http, tmp_path):
-    buffer = EventBuffer(tmp_path)
-    http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(422)]})
-    assert EventEmitter(api(), buffer).emit(EVENT_ID, {}, None) is False
-    assert len(buffer) == 0
-
-
-def test_buffer_drops_oldest_when_full_and_survives_restart(tmp_path):
-    ids = [uuid.uuid4() for _ in range(3)]
-    buffer = EventBuffer(tmp_path, max_events=2)
-    for i in ids:
-        buffer.put(i, {"n": str(i)}, b"clip")
-    (tmp_path / ".half-written").mkdir()  # as if the edge died mid-write
-
-    reopened = EventBuffer(tmp_path, max_events=2)
-    items = reopened.pending()
-    assert [i.event_id for i in items] == ids[1:]
-    assert items[0].load() == ({"n": str(ids[1])}, b"clip")
-    assert not (tmp_path / ".half-written").exists()
+def test_api_client_only_talks_to_its_own_host():
+    with pytest.raises(ValueError):
+        api().send("PUT", "https://elsewhere.example/upload", timeout=1)
+    with pytest.raises(ValueError):
+        api().send("PUT", "//elsewhere.example/upload", timeout=1)
 
 
 # --- Heartbeat ---------------------------------------------------------------
@@ -195,9 +119,6 @@ def test_buffer_drops_oldest_when_full_and_survives_restart(tmp_path):
 class FakeFrameBuffer:
     fps = 24
     last_frame_at = None
-
-    def get_clip(self, detections):
-        return b"clip", detections
 
 
 def test_heartbeat_reports_cameras_and_stores_latest_config_version(http):
@@ -230,53 +151,96 @@ class FakeHeartbeat:
     config_version = 7
 
 
-class FakeEmitter:
-    def __init__(self):
-        self.sent = None
+class RingBuffer:
+    """The framebuffer ring as the manager sees it: encoded frames by id."""
+    fps = 12.5
 
-    def emit(self, event_id, event, clip):
-        self.sent = (event_id, event, clip)
+    def __init__(self, ids):
+        self.ids = set(ids)
+
+    def jpegs(self, first, last):
+        return [(i, np.frombuffer(make_jpeg(i), np.uint8)) for i in range(first, last + 1) if i in self.ids]
 
 
 def image(h=100, w=200):
     return np.zeros((h, w, 3), dtype=np.uint8)
 
 
-def test_event_matches_api_schema():
-    emitter = FakeEmitter()
+def manager_for(buffer, clock):
+    return EventManager(buffer, FakeHeartbeat(), clock=clock)
+
+
+def test_event_matches_api_schema(buffer, clock):
     detections = [
         Frame(5, image(), [Obj(20, 10, 60, 50, 0, conf=0.6)], ts=1_700_000_000.5),
         Frame(6, image(), [Obj(50, 25, 150, 75, 0, conf=0.9)], ts=1_700_000_001.0),
     ]
+    manager = manager_for(buffer, clock)
 
-    EventManager(emitter, FakeHeartbeat()).event_detection(detections, FakeFrameBuffer(), 9)
+    session = manager.confirm(9, RingBuffer([]), detections)
+    assert len(buffer) == 0  # nothing touches the disk on the inference thread
+    manager.process_queue()
 
-    event_id, event, clip = emitter.sent
-    assert isinstance(event_id, uuid.UUID) and clip == b"clip"
+    assert session.accepted.is_set() and manager.persist_ms
+    event = buffer.reserve("post").payload()
     assert set(event) == {"camera_id", "detected_at", "confidence", "bbox", "zone_id",
                           "config_version", "snapshot_base64"}
     assert event["camera_id"] == 9 and event["config_version"] == 7
     assert event["detected_at"] == "2023-11-14T22:13:20.500000+00:00"  # first frame's time
     assert event["confidence"] == 0.9                                   # best box
     assert event["bbox"] == {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}  # normalised 0..1
+    assert event["zone_id"] is None
     jpg = cv2.imdecode(np.frombuffer(base64.b64decode(event["snapshot_base64"]), np.uint8), cv2.IMREAD_COLOR)
     assert jpg.shape == (100, 200, 3)
+    assert buffer.state(session.uid)["fps"] == 12.5
 
 
-def test_each_event_gets_a_new_id():
-    emitter = FakeEmitter()
-    em = EventManager(emitter, FakeHeartbeat())
+def test_each_event_gets_a_new_id(buffer, clock):
+    manager = manager_for(buffer, clock)
     dets = [Frame(1, image(), [Obj(0, 0, 10, 10, 0, conf=0.5)], ts=1.0)]
-    em.event_detection(dets, FakeFrameBuffer(), 9); first = emitter.sent[0]
-    em.event_detection(dets, FakeFrameBuffer(), 9); assert emitter.sent[0] != first
+    first = manager.confirm(9, RingBuffer([]), dets)
+    second = manager.confirm(9, RingBuffer([]), dets)
+    manager.process_queue()
+    assert first.uid != second.uid and set(buffer.ids()) == {first.uid, second.uid}
 
 
-def test_event_failure_is_logged_not_raised(caplog):
-    class BrokenBuffer:
-        def get_clip(self, detections):
-            raise IndexError("deque index out of range")
+def test_snapshot_failure_keeps_the_alert_without_snapshot(buffer, clock, monkeypatch):
+    import EventManager as em_module
 
-    em = EventManager(FakeEmitter(), FakeHeartbeat())
-    em.event_detection([Frame(3, image(), [Obj(0, 0, 1, 1, 0, conf=0.5)]), Frame(9, image(), [])], BrokenBuffer(), 9)
+    def broken(*args):
+        raise ValueError("encoder down")
 
-    assert "frames 3-9 failed" in caplog.text
+    monkeypatch.setattr(em_module, "snapshot_jpeg", broken)
+    manager = manager_for(buffer, clock)
+    session = manager.confirm(9, RingBuffer([]), [Frame(1, image(), [Obj(0, 0, 10, 10, 0, conf=0.5)], ts=1.0)])
+    manager.process_queue()
+    assert session.accepted.is_set()
+    assert buffer.reserve("post").payload()["snapshot_base64"] is None
+
+
+def test_unbuildable_alert_is_logged_not_raised(buffer, clock, caplog):
+    manager = manager_for(buffer, clock)
+    session = manager.confirm(9, RingBuffer([]), [Frame(3, image(), [])])  # no boxes at all
+    assert session.rejected and manager.stats["lost_alerts"] == 1
+    assert "could not build the alert" in caplog.text
+
+
+def test_recording_covers_hits_and_captured_frames_between_them(buffer, clock, mp4):
+    manager = manager_for(buffer, clock)
+    box = [Obj(10, 10, 30, 30, 0, conf=0.8)]
+    session = manager.confirm(4, RingBuffer(range(100)), [Frame(2, image(48, 64), box, ts=1.0),
+                                                          Frame(5, image(48, 64), box, ts=1.3)])
+    manager.extend(session, Frame(8, image(48, 64), box, ts=1.6))
+    manager.finish(session)
+    manager.process_queue()
+
+    job = buffer.reserve("encode")
+    assert [int(p.stem.split("-")[1]) for p in job.frames()] == [2, 3, 4, 5, 6, 7, 8]
+    painted = cv2.imdecode(np.fromfile(str(job.frames()[0]), np.uint8), cv2.IMREAD_COLOR)
+    assert painted[10, 20].tolist() != [0, 0, 0]  # the box is drawn on analysed frames
+    buffer.complete(job, error="test", retry_at=clock() + 1)
+    assert manager.encode_once() is False  # backoff respected
+    clock.advance(1)
+    assert manager.encode_once()
+    state = buffer.state(session.uid)
+    assert state["recording"] == "ready" and state["clip"]["size"] > 0

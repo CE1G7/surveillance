@@ -21,10 +21,9 @@ export default function App() {
 function Console({ user }: { user: User }) {
   const [cameras, setCameras] = useState<Camera[] | null>(null);
   const [camerasError, setCamerasError] = useState<string | null>(null);
-  const { events, stream, setAcknowledged, reload } = useEvents();
+  const { events, opened, open, stream, setAcknowledged, reload } = useEvents();
   const [minConf, setMinConf] = useState(0.4);
   const [showZones, setShowZones] = useState(true);
-  const [openId, setOpenId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
 
   useEffect(() => {
@@ -58,8 +57,6 @@ function Console({ user }: { user: User }) {
   const edge = !areaList.length ? (areasError ? ["EDGE ?", colors.faint] : ["EDGE …", colors.faint])
     : offlineAreas.length ? ["EDGE OFFLINE", "#FF6B6B"] : ["EDGE ONLINE", colors.ok];
   const live = stream === "live" ? ["LIVE", colors.ok] : stream === "connecting" ? ["CONNECTING", colors.faint] : ["RECONNECTING", colors.warn];
-
-  const opened = openId ? events.find((e) => e.id === openId) : undefined;
 
   return (
     <div style={{ height: "100vh", display: "flex", flexDirection: "column", overflow: "hidden",
@@ -96,7 +93,7 @@ function Console({ user }: { user: User }) {
           {cameras?.length === 0 && <p style={{ fontSize: 12, color: colors.muted }}>No cameras in your areas.</p>}
           {cameras?.map((c) => (
             <CameraPane key={c.id} camera={c} latest={latestByCamera.get(c.id)} showZones={showZones}
-                        streaming={streamingOf(c.id, c.area_id)} nowMs={nowMs} onOpen={(e) => setOpenId(e.id)} />
+                        streaming={streamingOf(c.id, c.area_id)} nowMs={nowMs} onOpen={(e) => open(e)} />
           ))}
         </div>
 
@@ -121,7 +118,7 @@ function Console({ user }: { user: User }) {
               {visible.slice(0, 100).map((e) => {
                 const slow = deliverySeconds(e) > QR04_BUDGET_S;
                 return (
-                  <li key={e.id} onClick={() => setOpenId(e.id)}
+                  <li key={e.id} onClick={() => open(e)}
                       style={{ display: "flex", gap: 8, fontSize: 11, padding: 6, borderRadius: 5, cursor: "pointer",
                                background: colors.card, opacity: e.starred ? 0.55 : 1,
                                borderLeft: `3px solid ${e.starred ? "#3B4654" : colors.alert}` }}>
@@ -151,7 +148,7 @@ function Console({ user }: { user: User }) {
       </main>
 
       {opened && (
-        <EventDetail event={opened} cameraName={cameraName(opened.camera_id)} onClose={() => setOpenId(null)}
+        <EventDetail key={opened.id} event={opened} cameraName={cameraName(opened.camera_id)} onClose={() => open(null)}
                      onAcknowledge={setAcknowledged} reload={reload} />
       )}
     </div>

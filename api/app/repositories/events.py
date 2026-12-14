@@ -2,7 +2,7 @@ from collections.abc import Collection, Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.models import Event
@@ -16,6 +16,9 @@ def _filter_areas(stmt, area_ids: Collection[int] | None):
 
 class EventRepository(Repository[Event]):
     model = Event
+
+    def latest_seq(self) -> int:
+        return self.session.scalar(select(func.max(Event.seq))) or 0
 
     def add_if_new(self, values: dict) -> bool:
         stmt = pg_insert(Event).values(**values).on_conflict_do_nothing(index_elements=["id"]).returning(Event.id)

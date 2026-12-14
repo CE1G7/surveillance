@@ -164,3 +164,18 @@ def test_get_clip_with_gaps_includes_filled_frames(recognizer):
 
     assert [f.id for f in frames] == [1, 2, 3, 4]
     assert decode_mp4(clip)[0] == 4
+
+
+# --- jpegs: ring lookup used for frames captured between analysed hits -------
+
+def test_jpegs_returns_frames_still_in_the_ring(recognizer):
+    fb = FrameBuffer(fps=5, queue_len_s=2, recognizer=recognizer)  # maxlen 10
+    fill(fb, 30)  # ids 0..29, only 20..29 still buffered
+
+    frames = fb.jpegs(18, 23)
+
+    assert [i for i, _ in frames] == [20, 21, 22, 23]  # evicted ids are skipped, never invented
+    image = cv2.imdecode(frames[0][1], cv2.IMREAD_COLOR)
+    assert image[0, 0, 0] == pytest.approx(20, abs=2)
+    assert fb.jpegs(29, 40) == [(29, fb.buffer[0])]
+    assert fb.jpegs(5, 4) == []

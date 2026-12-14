@@ -21,9 +21,11 @@ class RTMPServer:
     def start(self):
         self.thread.start()
 
-    def stop(self):
+    def stop(self, timeout=None):
+        # A blocked open/read cannot be interrupted: wait at most `timeout`, the thread is a daemon.
         self._stop.set()
-        self.thread.join()
+        if self.thread.is_alive():
+            self.thread.join(timeout)
 
     def run(self):
         # Re-listen after a publisher disconnects or the open times out (~30s with no publisher).

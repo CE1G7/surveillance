@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { videoSource } from "../lib/eventStore";
+import { useEffect, useRef, useState } from "react";
 import { mediaUrl, type ApiEvent } from "../api";
 import { btn, colors, deliverySeconds, mono, QR04_BUDGET_S, Row } from "./ui";
 
@@ -8,17 +9,20 @@ interface Props {
   onClose: () => void;
   onAcknowledge: (id: string, acknowledged: boolean) => Promise<void>;
   /** Fresh copy from the API: media URLs are only signed for 15 minutes. */
-  reload: (id: string) => Promise<ApiEvent>;
+  reload: () => void;
 }
 
 export function EventDetail({ event, cameraName, onClose, onAcknowledge, reload }: Props) {
-  const [fresh, setFresh] = useState<ApiEvent | null>(null);
+  const [video, setVideo] = useState({ event, src: event.clip_url });
+  const renewals = useRef(0);
+  const renew = () => {
+    if (renewals.current++ < 3) reload();
+  };
+  if (video.event !== event) {
+    setVideo({ event, src: videoSource(video.event, event, video.src) });
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    reload(event.id).then(setFresh).catch(() => setFresh(event));
-  }, [event.id, reload]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -26,8 +30,7 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge, reload 
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  // Status changes (acknowledged by anyone) arrive through the stream as `event`.
-  const e = { ...(fresh ?? event), starred: event.starred, seq: event.seq };
+  const e = event;
   const delay = deliverySeconds(e);
 
   const toggle = async () => {
@@ -51,14 +54,12 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge, reload 
                     border: `1px solid ${colors.border}`, borderRadius: 8, display: "grid",
                     gridTemplateColumns: "1fr 240px" }}>
         <div style={{ background: "#070A0E", display: "grid", placeItems: "center", minHeight: 240 }}>
-          {!fresh ? (
-            <span style={{ fontSize: 11, color: colors.faint }}>loading…</span>
-          ) : e.clip_url ? (
-            <video src={mediaUrl(e.clip_url)} controls autoPlay muted playsInline
+          {e.has_clip && video.src ? (
+            <video onError={renew} src={mediaUrl(video.src)} controls autoPlay muted playsInline
                    poster={e.snapshot_url ? mediaUrl(e.snapshot_url) : undefined}
                    style={{ width: "100%", display: "block" }} />
           ) : e.snapshot_url ? (
-            <img src={mediaUrl(e.snapshot_url)} alt="Event snapshot" style={{ width: "100%", display: "block" }} />
+            <img onError={renew} src={mediaUrl(e.snapshot_url)} alt="Event snapshot" style={{ width: "100%", display: "block" }} />
           ) : (
             <span style={{ fontSize: 11, color: colors.faint }}>no media</span>
           )}

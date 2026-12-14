@@ -29,8 +29,10 @@ import psutil
 os.environ["YOLO_AUTOINSTALL"] = "False"
 os.environ["YOLO_OFFLINE"] = "true"
 EDGE = Path(__file__).resolve().parents[1]
-SRC = EDGE / "src"
-MODEL = SRC / "models/yolo26m.pt"
+# baseline_prod reproduces the frozen c16a24c pipeline (get_clip -> emit). From 1A on,
+# point EDGE_BENCH_SRC at an export of it: git archive c16a24c edge/src | tar -x -C DIR
+SRC = Path(os.environ.get("EDGE_BENCH_SRC") or EDGE / "src")
+MODEL = EDGE / "src" / "models/yolo26m.pt"
 ROOT = Path("/mnt/data/surveillance_yolo")
 DEST = ROOT / "benchmarks"
 CLOCK = time.perf_counter
@@ -468,6 +470,13 @@ class Recorder:
         self.events.append(row)
 
 
+def historical_source():
+    import EventManager
+    if not hasattr(EventManager.EventManager, "send_event"):
+        raise RuntimeError("baseline_prod needs the c16a24c pipeline: set EDGE_BENCH_SRC to an export "
+                           "of c16a24c:edge/src (git archive c16a24c edge/src | tar -x -C DIR)")
+
+
 def closure_probe():
     """Exercise _run with queue.Empty, recording the first real flush boundary."""
     from worker import Worker
@@ -523,6 +532,7 @@ def instance_probe():
         result[key + "_active"] = memory()
         return instance
 
+    historical_source()
     with patch.object(worker, "Recognize", measure):
         w = worker.Worker(None, 0, "")
     if instances != [w.recognizer, w.framebuffer.recognizer]:
@@ -537,6 +547,7 @@ class VideoRun:
         from EventManager import EventManager
         from worker import Worker
 
+        historical_source()
         self.a, self.meta = a, meta
         self.path = ROOT / "videos" / meta["id"]
         digest(self.path, meta["sha256"])
@@ -820,24 +831,29 @@ class TraceSource:
         return [SimpleNamespace(boxes=[SimpleNamespace(cls=[0], conf=[b[4]], xyxy=np.array([b[:4]]))
                                        for b in boxes])]
 
-    def event_detection(self, detections, framebuffer, camera_id):
-        # Called inline at the real Worker.flush boundary or on stop.
-        self.events.append(dict(first=detections[0].id, last=detections[-1].id,
-                                hits=len(detections), close_s=self.now, first_s=detections[0].ts))
+    # EventManager double: the real Worker hands over confirmation, hits and closure.
+    def confirm(self, camera_id, framebuffer, detections):
+        event = dict(first=detections[0].id, last=detections[-1].id, hits=len(detections),
+                     close_s=None, first_s=detections[0].ts)
+        self.events.append(event)
+        return event
+
+    def extend(self, event, frame):
+        event["last"] = frame.id
+        event["hits"] += 1
+
+    def finish(self, event):
+        event["close_s"] = self.now
 
     def play(self):
         from worker import Worker
 
-        self.worker = Worker(self, 1, "", recognizer=self, framebuffer=self)
-        self.worker.rtmp_server = SimpleNamespace(stop=lambda: None)
-
-        def inline(target, args, daemon):
-            return SimpleNamespace(start=lambda: target(*args))
-
-        self.worker.thread = SimpleNamespace(join=lambda: None)
-        with patch("worker.threading", SimpleNamespace(Thread=inline)):
-            self.worker._run()
-            self.worker.stop()
+        # Historical rule: one hit confirms; the episode closes at the original boundaries.
+        self.worker = Worker(self, 1, "", recognizer=self, framebuffer=self, min_frames=1)
+        self.worker.rtmp_server = SimpleNamespace(stop=lambda **kw: None)
+        self.worker.thread = SimpleNamespace(join=lambda *a: None, is_alive=lambda: False)
+        self.worker._run()
+        self.worker.stop()
         if self.index != len(self.frames) or not self.worker._stop.is_set():
             raise RuntimeError("trace replay failed")
         if sum(e["hits"] for e in self.events) != sum(bool(f["boxes"]) for f in self.frames):

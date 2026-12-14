@@ -42,6 +42,12 @@ class FrameBuffer:
     def get_frame(self,timeout):
         return self.current_frame.get(timeout=timeout)
 
+    #Encoded frames first..last (inclusive) still held by the ring, oldest first
+    def jpegs(self, first, last):
+        with self.lock:
+            oldest = self.ite - len(self.buffer) + 1
+            return [(i, self.buffer[self.ite - i]) for i in range(max(first, oldest), min(last, self.ite) + 1)]
+
     #Generate clip from frames 
     def get_clip(self,detections: list[Frame]):
         print("running get_clip...")
