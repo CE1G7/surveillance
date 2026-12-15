@@ -570,6 +570,7 @@ class EventBuffer:
                 raise BufferError("evidence capacity exceeded")
             self._reserved += size
         dest = path / f"frame-{int(frame_id):020d}.jpg"
+        persisted = False
         try:
             linked = False
             if link is not None:
@@ -582,17 +583,19 @@ class EventBuffer:
                     pass
             if not linked:
                 atomic_write(dest, bytes(jpeg), durable_dir=False)
+            persisted = True
             if line:
                 with (path / FRAME_INDEX).open("ab") as index:
                     index.write(line)
         finally:
+            # Transfer the reservation without an admission gap. If the index
+            # write failed, the JPEG still exists and the line may be partial.
             with self._lock:
                 self._reserved -= size
-        with self._lock:
-            state = self._index.get(path)
-            if state:
-                state["bytes"] += size
-                self.stats["linked_frames"] += int(linked)
+                state = self._index.get(path)
+                if persisted and state:
+                    state["bytes"] += size
+                    self.stats["linked_frames"] += int(linked)
         return True
 
     def close(self, uid, error=None, *, dropped=0, note=None):
@@ -822,14 +825,29 @@ class EventBuffer:
 
     def _replace_snapshot(self, path, state, data):
         file = path / SNAPSHOT
+        # A concurrent append/encode owns its reservation until commit. Scanning
+        # the directory here would charge its in-progress files a second time.
+        # A missing or altered snapshot may itself be the reason for retry.
+        # Never credit unverified bytes against other evidence.
+        old_size = 0
+        if state["snapshot"]:
+            try:
+                with file.open("rb") as src:
+                    old = src.read(SNAPSHOT_LIMIT + 1)
+                if hashlib.sha256(old).hexdigest() == state["snapshot"]:
+                    old_size = len(old)
+            except FileNotFoundError:
+                pass
+        delta = len(data or b"") - old_size
+        if delta > 0 and not self._room(delta):
+            raise BufferError("snapshot capacity exceeded")
         if data:
             atomic_write(file, data)
             state["snapshot"] = hashlib.sha256(data).hexdigest()
         else:
             file.unlink(missing_ok=True)
             state["snapshot"] = None
-        state["bytes"] = sum(f.stat().st_size for f in path.iterdir()
-                             if f.is_file() and f.name != MANIFEST)
+        state["bytes"] += delta
 
     def publish(self, job, data, *, partial=False):
         """Store a validated MP4 for a reserved ``encode`` and mark it ready."""

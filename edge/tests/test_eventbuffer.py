@@ -407,3 +407,75 @@ def test_metrics_report_the_backlog(tmp_path, clock):
     metrics = buffer.metrics()
     assert metrics["pending_alerts"] == 1 and metrics["oldest_pending_alert_s"] == 30
     assert metrics["bytes"] >= 2 * SLOT
+
+
+def test_append_never_exposes_reserved_bytes_to_another_alert(tmp_path, clock, monkeypatch):
+    buffer = new_buffer(tmp_path, clock, max_bytes=4 * SLOT)
+    uid = uuid.uuid4()
+    buffer.begin(uid, BODY)
+    lock = buffer._lock
+    observed = []
+
+    class ObserveRelease:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+            # Simulate another producer at the first unlock after the reservation ends.
+            if not buffer._reserved and not observed:
+                observed.append(buffer._used(margins=False))
+                with pytest.raises(BufferError):
+                    buffer.begin(uuid.uuid4(), BODY)
+
+    monkeypatch.setattr(buffer, "_lock", ObserveRelease())
+    assert buffer.append(uid, 0, b"x" * SLOT)
+    assert observed == [3 * SLOT]
+    assert buffer.used_bytes() <= buffer.max_bytes
+
+
+def test_snapshot_retry_during_append_counts_the_frame_once(tmp_path, clock, monkeypatch):
+    import eventbuffer
+
+    buffer = new_buffer(tmp_path, clock, max_bytes=4 * SLOT)
+    uid = uuid.uuid4()
+    buffer.begin(uid, BODY, b"photo")
+    post = buffer.reserve("post")
+    write = eventbuffer.atomic_write
+
+    def write_then_retry(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        if path == buffer.frame_path(uid, 0):
+            assert buffer.complete(post, error="HTTP 413", retry_at=clock(), omit_snapshot=True)
+
+    monkeypatch.setattr(eventbuffer, "atomic_write", write_then_retry)
+    frame = b"x" * (SLOT + 100)
+    assert buffer.append(uid, 0, frame)
+    assert buffer.state(uid)["bytes"] == len(frame)
+    assert buffer.used_bytes() <= buffer.max_bytes
+
+
+def test_index_failure_keeps_persisted_jpeg_in_budget(tmp_path, clock):
+    buffer = new_buffer(tmp_path, clock)
+    uid = uuid.uuid4()
+    buffer.begin(uid, BODY)
+    (tmp_path / str(uid) / "frames.jsonl").mkdir()
+    jpeg = make_jpeg()
+    with pytest.raises(IsADirectoryError):
+        buffer.append(uid, 0, jpeg, {"t": 0.0})
+    assert buffer.frame_path(uid, 0).read_bytes() == jpeg
+    assert buffer._reserved == 0
+    assert buffer.state(uid)["bytes"] >= len(jpeg)
+
+
+def test_tampered_snapshot_cannot_free_another_frames_bytes(tmp_path, clock):
+    buffer = new_buffer(tmp_path, clock)
+    uid = uuid.uuid4()
+    buffer.begin(uid, BODY, b"photo")
+    jpeg = make_jpeg()
+    buffer.append(uid, 0, jpeg)
+    post = buffer.reserve("post")
+    (post.path / "snapshot.jpg").write_bytes(b"x" * SLOT)
+    assert buffer.complete(post, error="invalid snapshot", retry_at=clock(), omit_snapshot=True)
+    assert buffer.state(uid)["bytes"] >= len(jpeg)
+    assert buffer.reserve("post").payload()["snapshot_base64"] is None
