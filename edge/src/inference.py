@@ -39,7 +39,6 @@ Environment: ``EDGE_MODEL_PATH``, ``EDGE_DEVICE``, ``EDGE_IMGSZ``, ``EDGE_CONF_L
 ``EDGE_RECT`` (auto|0) and ``EDGE_REQUIRE_MANIFEST`` (1).
 """
 import contextlib
-import hashlib
 import json
 import logging
 import math
@@ -57,6 +56,7 @@ import numpy as np  # noqa: E402
 
 from data import Frame  # noqa: E402
 from tracking import CONF_LOW, PERSON, Detections  # noqa: E402
+from utils import sha256_file, timing_stats  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -117,14 +117,6 @@ def settings_from_env(environ=None) -> dict:
 def default_device():
     import torch
     return "0" if torch.cuda.is_available() else "cpu"
-
-
-def sha256_file(path, chunk=1 << 20) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while block := f.read(chunk):
-            h.update(block)
-    return h.hexdigest()
 
 
 def manifest_path(engine) -> Path:
@@ -792,15 +784,10 @@ class Detector:
         return d
 
     def metrics(self) -> dict:
-        def pct(v):
-            if not v:
-                return dict(n=0, p50=None, p95=None, max=None)
-            a = np.asarray(v)
-            return dict(n=len(a), p50=float(np.percentile(a, 50)), p95=float(np.percentile(a, 95)), max=float(a.max()))
         with self._lock:
             return dict(self.stats, fallback=bool(self.fallback), layout=self.layout,
                         nms_backend=self.nms_backend,
-                        **{k: pct(list(v)) for k, v in self._times.items()})
+                        **{k: timing_stats(list(v)) for k, v in self._times.items()})
 
 
 Recognize = Detector  # the name main.py, worker.py and the tools have always used

@@ -17,7 +17,6 @@
   back explicitly to ``libx264``, logged and counted; a bad input frame is skipped
   and counted without aborting the clip.
 """
-import hashlib
 import logging
 import os
 import statistics
@@ -31,6 +30,11 @@ from pathlib import Path
 import av
 import cv2
 import numpy as np
+
+if __package__:
+    from .utils import sha256_file
+else:
+    from utils import sha256_file
 
 log = logging.getLogger(__name__)
 
@@ -795,14 +799,6 @@ def mp4_boxes(path):
             boxes.append((kind, offset, size))
             offset += size
     return boxes
-
-
-def sha256_file(path, chunk=1024 * 1024):
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(chunk), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def validate_mp4(path, expect_frames=None) -> dict:

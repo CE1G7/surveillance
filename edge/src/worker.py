@@ -24,7 +24,6 @@ capture became stale *during* inference or tracking (new stream epoch, another
 capture session) is discarded before it can touch the episodes: the capture is
 checked again after the tracker, right before the episodes decide.
 """
-import inspect
 import logging
 import queue
 import threading
@@ -38,6 +37,7 @@ from EventManager import EventManager
 from episodes import EpisodeMachine, Params
 from framebuffer import FrameBuffer
 from tracking import TRACK_HIGH, CameraTracker, Detections
+from utils import supports_keyword
 from zones import ZoneMap
 
 log = logging.getLogger(__name__)
@@ -345,32 +345,27 @@ class Worker:
         if runtime.camera.zones_error:
             log.warning("camera %s: zone configuration rejected (%s)", self.camera_id, runtime.camera.zones_error)
 
-    def process(self, frame: Frame):
-        """One frame. A repeated frame (or a late one of an old epoch) is neither
-        analysed nor counted."""
-        self._apply_pending()
-        self.stats["frames"] += 1
-        meta = getattr(frame, "meta", None)
-        if meta is not None:
-            epoch, frame_id = meta.stream_epoch, meta.frame_id
-        else:
-            epoch, frame_id = 0, frame.id
-        if not self.tracker.accepts(epoch, frame_id):
-            self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
-            return
-        results = self.recognizer.recognize(frame.image)
-        self._apply_detections(frame, results, counted_frame=True)
-
-    def consume_detections(self, frame: Frame, results, *, deadline: float | None = None):
-        """Post-inference path used by InferenceScheduler (runs off the GPU thread)."""
+    def _accept_frame(self, frame: Frame) -> bool:
         self._apply_pending()
         self.stats["frames"] += 1
         meta = getattr(frame, "meta", None)
         epoch, frame_id = (meta.stream_epoch, meta.frame_id) if meta is not None else (0, frame.id)
-        if not self.tracker.accepts(epoch, frame_id):
-            self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
-            return
-        self._apply_detections(frame, results, counted_frame=True, deadline=deadline)
+        if self.tracker.accepts(epoch, frame_id):
+            return True
+        self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
+        return False
+
+    def process(self, frame: Frame):
+        """One frame. A repeated frame (or a late one of an old epoch) is neither
+        analysed nor counted."""
+        if self._accept_frame(frame):
+            results = self.recognizer.recognize(frame.image)
+            self._apply_detections(frame, results, counted_frame=True)
+
+    def consume_detections(self, frame: Frame, results, *, deadline: float | None = None):
+        """Post-inference path used by InferenceScheduler (runs off the GPU thread)."""
+        if self._accept_frame(frame):
+            self._apply_detections(frame, results, counted_frame=True, deadline=deadline)
 
     def _apply_detections(self, frame: Frame, results, *, counted_frame=True, deadline: float | None = None):
         meta = getattr(frame, "meta", None)
@@ -512,14 +507,7 @@ class Worker:
 
     @staticmethod
     def _supports_admit(em) -> bool:
-        fn = getattr(em, "confirm", None)
-        if fn is None:
-            return False
-        try:
-            params = inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            return False
-        return "admit" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return supports_keyword(getattr(em, "confirm", None), "admit")
 
     def _call(self, method, *args, **kwargs):
         try:

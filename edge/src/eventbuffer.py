@@ -56,6 +56,11 @@ from uuid import UUID, uuid4
 
 import av
 
+if __package__:
+    from .utils import sha256_file
+else:
+    from utils import sha256_file
+
 log = logging.getLogger(__name__)
 
 SNAPSHOT_LIMIT = 5 * 1024**2   # API default for a decoded snapshot
@@ -136,11 +141,7 @@ def clip_file_info(path):
                 raise ValueError("unreadable MP4")
     except av.error.FFmpegError as e:
         raise _av_failure(e) from e
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(block)
-    return {"size": size, "sha256": digest.hexdigest()}
+    return {"size": size, "sha256": sha256_file(path)}
 
 
 def clip_info(data):
@@ -222,11 +223,7 @@ class Job:
         info = self.state.get("clip") or {}
         if path.stat().st_size != info.get("size"):
             raise ValueError("clip changed on disk")
-        digest = hashlib.sha256()
-        with path.open("rb") as f:
-            for block in iter(lambda: f.read(1024 * 1024), b""):
-                digest.update(block)
-        if digest.hexdigest() != info.get("sha256"):
+        if sha256_file(path) != info.get("sha256"):
             raise ValueError("clip changed on disk")
         return path
 

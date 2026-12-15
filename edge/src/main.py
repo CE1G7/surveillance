@@ -80,25 +80,23 @@ def main():
         scheduler.start()
 
     def make_worker(runtime, source):
-        fb = FrameBuffer(camera_id=runtime.camera.id)
-        ext = scheduler is not None
+        cid = runtime.camera.id
         if source[0] == DRONE_STREAM:
-            if EDGE_RTMP_LISTEN:
-                capture = StreamCapture(fb, RTMP_URL, camera_id=runtime.camera.id, listen=True)
-            else:
-                capture = StreamCapture(fb, DRONE_STREAM_URL, camera_id=runtime.camera.id, listen=False)
-            return Worker(event_manager, runtime.camera.id, capture=capture, framebuffer=fb,
-                          recognizer=recognizer, runtime=runtime, external_inference=ext)
-        if source[0] == RTSP:
-            rtsp_url = source[2] if len(source) > 2 else runtime.camera.rtsp_url
-            if not rtsp_url:
-                log.warning("camera %s: fixed camera has no rtsp_url", runtime.camera.id)
+            listen = EDGE_RTMP_LISTEN
+            url = RTMP_URL if listen else DRONE_STREAM_URL
+        elif source[0] == RTSP:
+            listen = False
+            url = source[2] if len(source) > 2 else runtime.camera.rtsp_url
+            if not url:
+                log.warning("camera %s: fixed camera has no rtsp_url", cid)
                 return None
-            capture = StreamCapture(fb, rtsp_url, camera_id=runtime.camera.id, listen=False)
-            return Worker(event_manager, runtime.camera.id, capture=capture, framebuffer=fb,
-                          recognizer=recognizer, runtime=runtime, external_inference=ext)
-        log.warning("camera %s: unsupported source %s", runtime.camera.id, source[0])
-        return None
+        else:
+            log.warning("camera %s: unsupported source %s", cid, source[0])
+            return None
+        fb = FrameBuffer(camera_id=cid)
+        capture = StreamCapture(fb, url, camera_id=cid, listen=listen)
+        return Worker(event_manager, cid, capture=capture, framebuffer=fb,
+                      recognizer=recognizer, runtime=runtime, external_inference=scheduler is not None)
 
     supervisor = CameraSupervisor(make_worker, heartbeat, override=override,
                                   serve_fixed=os.environ.get("EDGE_SERVE_FIXED", "1") == "1",

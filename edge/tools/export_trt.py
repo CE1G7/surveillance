@@ -53,6 +53,11 @@ os.environ["YOLO_AUTOINSTALL"] = "False"  # before any Ultralytics import
 EDGE = Path(__file__).resolve().parents[1]
 REPO = EDGE.parent
 SRC = EDGE / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from utils import sha256_file  # noqa: E402
+
 ROOT = Path(os.environ.get("SURVEILLANCE_YOLO_ROOT", "/mnt/data/surveillance_yolo"))
 DEFAULT_OUTPUT = ROOT / "engines" / "published"
 DEFAULT_WORK = ROOT / "work" / "export"
@@ -337,14 +342,6 @@ def validate_calibration_audit(calibration: dict, audit: dict, *, batch_size: in
 # --- environment ----------------------------------------------------------------------------
 
 
-def sha256_file(path, chunk=1 << 20) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while block := f.read(chunk):
-            h.update(block)
-    return h.hexdigest()
-
-
 def check_space(paths=("/", str(ROOT))):
     free = {p: shutil.disk_usage(p).free for p in paths if Path(p).exists()}
     need = {"/": MIN_FREE_ROOT}
@@ -538,7 +535,6 @@ def inspect_engine(path: Path) -> dict:
     """Ultralytics header + TensorRT I/O of a serialised engine (needs TensorRT)."""
     import tensorrt as trt
     from ultralytics.nn.backends.base import BaseBackend
-    sys.path.insert(0, str(SRC))
     from inference import engine_io
     offset, header = BaseBackend.engine_header(path)
     logger = trt.Logger(trt.Logger.ERROR)
@@ -556,7 +552,6 @@ def validate_inspection(insp: dict, *, policy: dict | None = None, imgsz=None, b
                         dynamic_batch_only: bool = False) -> dict:
     """Pure checks of an inspection (CPU-testable): one image input, one detection
     output, classes, shapes vs the request, and the layout vs header and policy."""
-    sys.path.insert(0, str(SRC))
     from inference import classify_output, declared_final, expected_anchors
     header, io = insp.get("header") or {}, insp["io"]
     problems = []
@@ -645,7 +640,6 @@ def validate_inspection(insp: dict, *, policy: dict | None = None, imgsz=None, b
 def smoke_test(engine: Path, images=(), warmup=3) -> dict:
     """Load through the edge engine (no manifest yet, no fallback) and run once."""
     import numpy as np
-    sys.path.insert(0, str(SRC))
     from inference import Detector
     det = Detector(engine, device="0", fallback=None, require_manifest=False, warmup=warmup)
     frames = [np.full((720, 1280, 3), 114, np.uint8)]

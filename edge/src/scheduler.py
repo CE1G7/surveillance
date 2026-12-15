@@ -28,7 +28,6 @@ already-analysed frame (P1-12):
     overflow, camera unregistered), queue wait, per-camera achieved vs target fps,
     and explicit ``overloaded`` / per-camera degradation flags.
 """
-import inspect
 import logging
 import os
 import queue
@@ -38,6 +37,11 @@ from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
+
+if __package__:
+    from .utils import supports_keyword, timing_stats
+else:
+    from utils import supports_keyword, timing_stats
 
 log = logging.getLogger(__name__)
 
@@ -126,14 +130,7 @@ class _CameraSlot:
 
     @staticmethod
     def _supports_deadline(worker) -> bool:
-        fn = getattr(worker, "consume_detections", None)
-        if fn is None:
-            return False
-        try:
-            params = inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            return False
-        return "deadline" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return supports_keyword(getattr(worker, "consume_detections", None), "deadline")
 
     def enqueue_result(self, frame, detections, enqueued_mono: float):
         """Hand a GPU result to this camera's ordered tracking/episode worker."""
@@ -279,13 +276,6 @@ class _CameraSlot:
             return bool(self.stats["dispatched"] >= 5 and achieved < 0.7 * self.target_fps)
 
     def metrics(self, now: float, *, max_errors: int = 5) -> dict:
-        def pct(vals):
-            if not vals:
-                return dict(n=0, p50=None, p95=None, max=None)
-            arr = np.asarray(vals, dtype=float)
-            return dict(n=len(arr), p50=float(np.percentile(arr, 50)),
-                        p95=float(np.percentile(arr, 95)), max=float(arr.max()))
-
         with self._lock:
             achieved = round(self._achieved_fps_locked(now), 2)
             target = round(self.target_fps, 2)
@@ -302,8 +292,8 @@ class _CameraSlot:
                 post_consecutive_errors=self.post_consecutive_errors,
                 last_completed_at=self.last_completed_at,
                 queued_post=len(self._queue),
-                queue_wait_ms=pct(list(self._queue_wait_ms)),
-                e2e_ms=pct(list(self._e2e_ms)),
+                queue_wait_ms=timing_stats(list(self._queue_wait_ms)),
+                e2e_ms=timing_stats(list(self._e2e_ms)),
                 **self.stats,
             )
 

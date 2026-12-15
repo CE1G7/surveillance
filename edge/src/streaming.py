@@ -14,7 +14,6 @@
 * ``streaming`` returns to ``True`` only after a fresh frame is decoded. Capture
   FPS is tracked separately from analysed FPS.
 """
-import inspect
 import logging
 import os
 import random
@@ -28,6 +27,7 @@ from urllib.parse import urlparse, urlunparse
 import av
 
 from framebuffer import FrameBuffer
+from utils import supports_keyword
 
 log = logging.getLogger(__name__)
 
@@ -349,14 +349,7 @@ class StreamCapture:
 
     @staticmethod
     def _supports_expected_epoch(fb) -> bool:
-        fn = getattr(fb, "set_frame", None)
-        if fn is None:
-            return False
-        try:
-            params = inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            return False
-        return "expected_epoch" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return supports_keyword(getattr(fb, "set_frame", None), "expected_epoch")
 
     def _acquire_listen_slot(self):
         if not self.listen:
