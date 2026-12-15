@@ -357,10 +357,14 @@ class InferenceScheduler:
 
     # --- registration -----------------------------------------------------------------
 
-    def _on_frame(self, camera_id: int) -> None:
+    def _on_frame(self, camera_id: int, framebuffer) -> None:
         """FrameBuffer arrival hook: wake the GPU loop immediately if this camera is due-and-empty."""
         with self._wake:
-            self._cam_frame_seq[camera_id] = self._cam_frame_seq.get(camera_id, 0) + 1
+            # set_frame snapshots callbacks before releasing the buffer lock.
+            listener = self._fb_listeners.get(camera_id)
+            if listener is None or listener[0] is not framebuffer:
+                return
+            self._cam_frame_seq[camera_id] += 1
             if camera_id in self._waiting_cams:
                 self._wake.notify_all()
 
@@ -378,12 +382,14 @@ class InferenceScheduler:
         cid = worker.camera_id
         fb = getattr(worker, "framebuffer", None)
         add_fn = getattr(fb, "add_frame_listener", None)
-        cb = (lambda c=cid: self._on_frame(c)) if callable(add_fn) else None
-        if cb is not None:
-            add_fn(cb)
+        cb = (lambda: self._on_frame(cid, fb)) if callable(add_fn) else None
         old_listener = None
         try:
+            if cb is not None:
+                add_fn(cb)
             with self._wake:
+                if self._stop.is_set():
+                    return
                 old = self._slots.pop(cid, None)
                 old_listener = self._fb_listeners.pop(cid, None)
                 if old is not None:
@@ -393,19 +399,19 @@ class InferenceScheduler:
                 slot = _CameraSlot(worker, self.policy, now, start_thread=self.async_post)
                 slot._has_frame_listener = cb is not None
                 self._slots[cid] = slot
-                self._cam_frame_seq.setdefault(cid, 0)
+                self._cam_frame_seq[cid] = 0
                 if cb is not None:
                     self._fb_listeners[cid] = (fb, cb)
+                    cb = None  # ownership transferred to the registered slot
                 if hasattr(worker, "_scheduler"):
                     worker._scheduler = self
                 self._notify_seq += 1
                 self._wake.notify_all()
-        except BaseException:
+        finally:
             if cb is not None:
                 self._detach_listener(fb, cb)
-            raise
-        if old_listener is not None:
-            self._detach_listener(*old_listener)
+            if old_listener is not None:
+                self._detach_listener(*old_listener)
 
     def unregister(self, camera_id: int, timeout: float = 2.0) -> bool:
         with self._wake:
@@ -657,10 +663,11 @@ class InferenceScheduler:
         self.consecutive_gpu_errors = 0
         self.last_gpu_error = None
         self.last_success_at = enq_mono
-        self.stats["batches"] += 1
-        self.stats["frames_scheduled"] += len(chosen)
-        self._batch_sizes.append(len(chosen))
-        self._batch_ms.append(batch_ms)
+        with self._lock:
+            self.stats["batches"] += 1
+            self.stats["frames_scheduled"] += len(chosen)
+            self._batch_sizes.append(len(chosen))
+            self._batch_ms.append(batch_ms)
         self._est_batch_s = float(np.percentile(self._batch_ms, 50)) / 1000.0
 
         for (slot, frame), dets in zip(chosen, dets_list):
@@ -707,7 +714,9 @@ class InferenceScheduler:
                 now = self.monotonic()
                 ran = self.step_once(now)
                 if ran == 0:
-                    delay, waiting_cams = self._next_wait_plan(self.monotonic())
+                    # Only cameras due at the poll were checked for frames. A
+                    # deadline crossed since then needs a new poll, not a callback.
+                    delay, waiting_cams = self._next_wait_plan(now)
                     with self._wake:
                         if self._stop.is_set():
                             break
@@ -715,6 +724,9 @@ class InferenceScheduler:
                             continue
                         if any(self._cam_frame_seq.get(cid, 0) != seq_before.get(cid, 0)
                                for cid in waiting_cams):
+                            continue
+                        delay -= self.monotonic() - now
+                        if delay <= 0:
                             continue
                         self._waiting_cams = waiting_cams
                         try:
@@ -729,12 +741,15 @@ class InferenceScheduler:
     def metrics(self) -> dict:
         now = self.monotonic()
         with self._lock:
-            cams = {cid: s.metrics(now, max_errors=self.max_consecutive_errors) for cid, s in sorted(self._slots.items())}
+            slots = sorted(self._slots.items())
+            sizes, durations = list(self._batch_sizes), list(self._batch_ms)
+            stats = self.stats.copy()
+        cams = {cid: s.metrics(now, max_errors=self.max_consecutive_errors) for cid, s in slots}
         healthy = self.consumer_healthy
         overloaded = (not healthy) or any(c["degraded"] for c in cams.values())
-        avg_batch = round(float(np.mean(self._batch_sizes)), 2) if self._batch_sizes else 0.0
-        p50_ms = round(float(np.percentile(self._batch_ms, 50)), 2) if self._batch_ms else None
-        p95_ms = round(float(np.percentile(self._batch_ms, 95)), 2) if self._batch_ms else None
+        avg_batch = round(float(np.mean(sizes)), 2) if sizes else 0.0
+        p50_ms = round(float(np.percentile(durations, 50)), 2) if durations else None
+        p95_ms = round(float(np.percentile(durations, 95)), 2) if durations else None
         return dict(
             max_batch=self.max_batch,
             avg_batch=avg_batch,
@@ -748,5 +763,5 @@ class InferenceScheduler:
             last_success_at=self.last_success_at,
             fatal=self.fatal,
             cameras=cams,
-            **self.stats,
+            **stats,
         )

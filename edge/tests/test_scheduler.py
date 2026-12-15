@@ -616,3 +616,93 @@ def test_idle_scheduler_avoids_busy_spin_wakes_on_frame_and_detaches_listeners()
     finally:
         assert sched.stop(timeout=2.0)
     assert fb._frame_listeners == []
+
+
+def test_deadline_crossed_during_poll_does_not_park_a_ready_frame(monkeypatch):
+    mono = FakeClock(10.0)
+    det = FakeBatchDetector()
+    fb, worker = make_cam(2, "drone", mono, det, RecordingEM())
+    sched = InferenceScheduler(det, monotonic=mono, async_post=False)
+    sched.register(worker)
+    fb.set_frame(make_image())
+    sched._slots[2].next_due = mono() + 0.01
+    step = sched.step_once
+
+    def poll(now):
+        count = step(now)
+        mono.advance(0.02)  # the frame was already buffered, no new callback will arrive
+        if count:
+            sched._stop.set()
+        return count
+
+    waits = []
+
+    def park(timeout):
+        waits.append(timeout)
+        sched._stop.set()
+
+    monkeypatch.setattr(sched, "step_once", poll)
+    monkeypatch.setattr(sched._wake, "wait", park)
+    sched._run()
+    assert not waits
+    assert det.batches == [1]
+
+
+def test_detached_callback_cannot_recreate_or_wake_another_registration():
+    det = FakeBatchDetector()
+    sched = InferenceScheduler(det, async_post=False)
+    fb, worker = make_cam(2, "drone", time.monotonic, det, RecordingEM())
+    sched.register(worker)
+    late = fb._frame_listeners[0]  # set_frame copied this before unregister
+    assert sched.unregister(2)
+    late()
+    assert not sched._cam_frame_seq
+    other, replacement = make_cam(2, "drone", time.monotonic, det, RecordingEM())
+    sched.register(replacement)
+    late()
+    assert sched._cam_frame_seq == {2: 0}
+    other.set_frame(make_image())
+    assert sched._cam_frame_seq == {2: 1}
+    assert sched.stop()
+
+
+def test_stop_during_listener_attachment_does_not_leave_a_live_slot(monkeypatch):
+    det = FakeBatchDetector()
+    sched = InferenceScheduler(det, async_post=False)
+    fb, worker = make_cam(2, "drone", time.monotonic, det, RecordingEM())
+    attach = fb.add_frame_listener
+
+    def attach_then_stop(callback):
+        attach(callback)
+        assert sched.stop()
+
+    monkeypatch.setattr(fb, "add_frame_listener", attach_then_stop)
+    sched.register(worker)
+    assert sched.camera_ids() == []
+    assert worker._scheduler is None
+    assert fb._frame_listeners == []
+
+
+def test_metrics_during_new_batch_use_one_sample_window(monkeypatch):
+    mono = FakeClock(10.0)
+    det = FakeBatchDetector()
+    sched = InferenceScheduler(det, monotonic=mono, async_post=False)
+    fb, worker = make_cam(2, "drone", mono, det, RecordingEM())
+    sched.register(worker)
+    fb.set_frame(make_image())
+    assert sched.step_once() == 1
+    before = sched.metrics()
+    slot = sched._slots[2]
+    metrics = slot.metrics
+
+    def complete_next_batch(*args, **kwargs):
+        mono.advance(0.1)
+        fb.set_frame(make_image())
+        assert sched.step_once() == 1
+        return metrics(*args, **kwargs)
+
+    monkeypatch.setattr(slot, "metrics", complete_next_batch)
+    during = sched.metrics()
+    assert sched.stats["batches"] == 2
+    for key in ("batches", "frames_scheduled", "avg_batch", "batch_p50_ms", "batch_p95_ms"):
+        assert during[key] == before[key]
