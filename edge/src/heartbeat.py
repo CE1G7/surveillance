@@ -113,8 +113,11 @@ class Heartbeat:
         for cid, fb in dict(self.cameras).items():
             last = getattr(fb, "last_frame_at", None)
             fresh = last is not None and now - last < STREAMING_WITHIN_S
-            healthy = getattr(workers.get(cid), "healthy", True)
-            out.append({"camera_id": cid, "streaming": bool(fresh and healthy)})
+            worker = workers.get(cid)
+            healthy = getattr(worker, "healthy", True)
+            capture = getattr(worker, "capture", None) or getattr(worker, "rtmp_server", None)
+            capture_live = True if capture is None or not hasattr(capture, "streaming") else bool(capture.streaming)
+            out.append({"camera_id": cid, "streaming": bool(fresh and healthy and capture_live)})
         return out
 
     def beat(self):

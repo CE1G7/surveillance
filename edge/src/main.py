@@ -2,8 +2,7 @@ import os
 from pathlib import Path
 
 # Configuration first: every module below may read the environment at import time.
-# A variable already exported wins over the file. Exception: OPENCV_FFMPEG_CAPTURE_OPTIONS
-# is forced by streaming.py for the RTMP listener, whatever .env says.
+# A variable already exported wins over the file.
 from dotenv import load_dotenv
 
 load_dotenv(os.environ.get("EDGE_ENV_FILE") or Path(__file__).resolve().parent.parent / ".env")
@@ -17,15 +16,19 @@ from config import ConfigError, ConfigStore, DEFAULT_CACHE, heartbeat_seconds, p
 from eventbuffer import EventBuffer  # noqa: E402
 from eventemitter import EdgeApi, EventEmitter  # noqa: E402
 from EventManager import EventManager  # noqa: E402
+from framebuffer import FrameBuffer  # noqa: E402
 from heartbeat import Heartbeat  # noqa: E402
-from supervisor import DRONE_STREAM, CameraSupervisor  # noqa: E402
+from streaming import StreamCapture  # noqa: E402
+from supervisor import DRONE_STREAM, RTSP, CameraSupervisor  # noqa: E402
 from utils import require  # noqa: E402
 
 log = logging.getLogger("edge")
 
 # Docker sends SIGKILL 10 s after SIGTERM by default: stay below that in total.
 STOP_TIMEOUT_S = float(os.environ.get("EDGE_STOP_TIMEOUT_S", "8"))
+EDGE_RTMP_LISTEN = os.environ.get("EDGE_RTMP_LISTEN", "0").strip().lower() in ("1", "true", "yes")
 RTMP_URL = os.environ.get("RTMP_URL", "rtmp://0.0.0.0:1935/live/stream")
+DRONE_STREAM_URL = os.environ.get("DRONE_STREAM_URL", "rtsp://mediamtx:8554/live/stream")
 
 
 def main():
@@ -56,14 +59,27 @@ def main():
              "ACTIVE: " + info["fallback"]["reason"] if info["fallback"] else "no")
 
     def make_worker(runtime, source):
+        fb = FrameBuffer(camera_id=runtime.camera.id)
         if source[0] == DRONE_STREAM:
-            return Worker(event_manager, runtime.camera.id, rtmp_url=RTMP_URL, recognizer=recognizer,
-                          runtime=runtime)
-        log.warning("camera %s: RTSP ingestion is not available in this build", runtime.camera.id)
+            if EDGE_RTMP_LISTEN:
+                capture = StreamCapture(fb, RTMP_URL, camera_id=runtime.camera.id, listen=True)
+            else:
+                capture = StreamCapture(fb, DRONE_STREAM_URL, camera_id=runtime.camera.id, listen=False)
+            return Worker(event_manager, runtime.camera.id, capture=capture, framebuffer=fb,
+                          recognizer=recognizer, runtime=runtime)
+        if source[0] == RTSP:
+            rtsp_url = source[2] if len(source) > 2 else runtime.camera.rtsp_url
+            if not rtsp_url:
+                log.warning("camera %s: fixed camera has no rtsp_url", runtime.camera.id)
+                return None
+            capture = StreamCapture(fb, rtsp_url, camera_id=runtime.camera.id, listen=False)
+            return Worker(event_manager, runtime.camera.id, capture=capture, framebuffer=fb,
+                          recognizer=recognizer, runtime=runtime)
+        log.warning("camera %s: unsupported source %s", runtime.camera.id, source[0])
         return None
 
     supervisor = CameraSupervisor(make_worker, heartbeat, override=override,
-                                  serve_fixed=os.environ.get("EDGE_SERVE_FIXED", "0") == "1")
+                                  serve_fixed=os.environ.get("EDGE_SERVE_FIXED", "1") == "1")
     heartbeat.listeners.append(supervisor.apply)
     if not heartbeat.load_offline():
         log.warning("no stored configuration: waiting for the API (degraded, no camera attributed)")

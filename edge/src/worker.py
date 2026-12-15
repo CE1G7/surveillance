@@ -29,6 +29,7 @@ import logging
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 
 from config import CameraConfig, Detection, EdgeConfig
@@ -83,7 +84,7 @@ def default_runtime(camera_id, kind="drone", min_frames=3, confidence_threshold=
 class Worker:
     def __init__(self, eventmanager: EventManager, camera_id: int, rtmp_url: str | None = None,
                  recognizer=None, framebuffer: FrameBuffer | None = None, min_frames: int | None = None, *,
-                 runtime: CameraRuntime | None = None, tracker=None, monotonic=time.monotonic,
+                 capture=None, runtime: CameraRuntime | None = None, tracker=None, monotonic=time.monotonic,
                  poll_s: float = POLL_SECONDS, max_errors: int = MAX_CONSECUTIVE_ERRORS,
                  error_backoff_s: float = ERROR_BACKOFF_S, error_backoff_max_s: float = ERROR_BACKOFF_MAX_S):
         if runtime is None:
@@ -97,10 +98,13 @@ class Worker:
         self.camera_id = camera_id
         self.kind = runtime.zonemap.kind
         self.framebuffer = framebuffer or FrameBuffer(camera_id=camera_id)
-        self.rtmp_server = None
-        if rtmp_url is not None:
+        self.capture = capture
+        if self.capture is None and rtmp_url is not None:
             from streaming import RTMPServer
-            self.rtmp_server = RTMPServer(self.framebuffer, rtmp_url)
+            self.capture = RTMPServer(self.framebuffer, rtmp_url, on_disconnect=self.on_stream_disconnect)
+        elif self.capture is not None and getattr(self.capture, "on_disconnect", None) is None:
+            self.capture.on_disconnect = self.on_stream_disconnect
+        self.rtmp_server = self.capture  # backward-compatible attribute name
         self.eventmanager = eventmanager
         self._confirm_admit = self._supports_admit(eventmanager)
         self.monotonic = monotonic
@@ -126,15 +130,32 @@ class Worker:
         self.consecutive_errors = 0
         self.last_error = None
         self.fatal = None            # why the loop died, if it did
+        self._analysed_times = deque(maxlen=60)
         self.stats = dict(frames=0, analysed=0, repeated=0, stale=0, stale_results=0, alerts=0, refused=0,
-                          config_swaps=0, config_failures=0, fenced=0, errors=0)
+                          config_swaps=0, config_failures=0, fenced=0, errors=0, disconnects=0)
 
     # --- lifecycle --------------------------------------------------------------------
 
     def start(self):
         self.thread.start()
-        if self.rtmp_server is not None:
-            self.rtmp_server.start()
+        cap = self.rtmp_server if self.rtmp_server is not None else self.capture
+        if cap is not None:
+            cap.start()
+
+    def on_stream_disconnect(self, reason: str = "disconnect"):
+        """Called by StreamCapture when a live stream drops or stalls: seal active
+        windows immediately and let tracker reset on the next stream epoch."""
+        with self._lock:
+            self.stats["disconnects"] += 1
+            self._execute(self.machine.close(self.monotonic()))
+
+    @property
+    def analysed_fps(self) -> float:
+        with self._lock:
+            if len(self._analysed_times) < 2:
+                return 0.0
+            span = self._analysed_times[-1] - self._analysed_times[0]
+            return (len(self._analysed_times) - 1) / span if span > 0 else 0.0
 
     @property
     def fenced(self) -> bool:
@@ -148,8 +169,9 @@ class Worker:
         deadline = time.monotonic() + max(0.0, timeout)
         with self._fence_lock:
             self._stop.set()
-        if self.rtmp_server is not None:
-            self.rtmp_server.stop(timeout=timeout)
+        cap = self.rtmp_server if self.rtmp_server is not None else self.capture
+        if cap is not None:
+            cap.stop(timeout=timeout)
         if self.thread.is_alive() or self.thread.ident is not None:
             self.thread.join(max(0.0, deadline - time.monotonic()))
         if self.thread.is_alive():
@@ -313,6 +335,7 @@ class Worker:
             if not self._admissible(meta, epoch, frame_id, "tracking"):
                 return
             self.stats["analysed"] += 1
+            self._analysed_times.append(now)
             self._execute(self.machine.observe(frame, size, result.tracked, now))
         # The result belongs to exactly this capture. Reported after the decision,
         # so a recording never sees a hit before its episode does.
@@ -394,9 +417,11 @@ class Worker:
             return None
 
     def metrics(self) -> dict:
+        cap = self.rtmp_server if self.rtmp_server is not None else self.capture
         return dict(self.stats, healthy=self.healthy, consecutive_errors=self.consecutive_errors,
-                    last_error=self.last_error, fatal=self.fatal, tracker=dict(self.tracker.stats),
-                    episodes=self.machine.metrics())
+                    last_error=self.last_error, fatal=self.fatal, analysed_fps=round(self.analysed_fps, 2),
+                    capture=cap.metrics() if cap is not None and hasattr(cap, "metrics") else None,
+                    tracker=dict(self.tracker.stats), episodes=self.machine.metrics())
 
 
 _REFUSED = object()  # confirmation failed: keep the episode, do not re-alert it
