@@ -37,6 +37,17 @@ test("star does not reload video, equal seq can renew an expired signature", () 
   assert.equal(videoSource(star, signed, clip.clip_url), "movie?fresh");
 });
 
+test("reconciliation renews thumbnails without replacing a playing detail", () => {
+  const live = mergeEvents(initial, [clip]);
+  const fresh = { ...clip, snapshot_url: "photo?renewed", clip_url: "movie?renewed" };
+  const state = mergeEvents(live, [fresh, photo]);
+  assert.equal(state.opened, clip);
+  assert.deepEqual(state.recent.get(clip.id), fresh);
+  const closed = mergeEvents({ ...live, opened: null }, [fresh]);
+  assert.equal(closed.recent.get(clip.id).snapshot_url, fresh.snapshot_url);
+  assert.equal(closed.opened, null);
+});
+
 // --- P1 #17: initial GET failure and reconciliation after an SSE interruption ---------
 import { advanceCursor, backoffMs, streamHeaders, syncEvents } from "../src/lib/eventSync.ts";
 

@@ -1,4 +1,5 @@
-import { mediaUrl, type ApiEvent, type Camera } from "../api";
+import type { ApiEvent, Camera } from "../api";
+import { Snapshot } from "./Snapshot";
 import { ago, colors, mono } from "./ui";
 
 interface Props {
@@ -20,7 +21,7 @@ interface Props {
  * the API's normalised coordinates map straight onto it.
  */
 export function CameraPane({ camera, latest, showZones, streaming, nowMs, onOpen }: Props) {
-  const snapshot = latest?.snapshot_url ? mediaUrl(latest.snapshot_url) : null;
+  const snapshot = latest?.snapshot_url;
   const status = streaming == null ? ["unknown", colors.faint] : streaming ? ["streaming", colors.ok] : ["no signal", colors.warn];
 
   return (
@@ -30,7 +31,7 @@ export function CameraPane({ camera, latest, showZones, streaming, nowMs, onOpen
                     cursor: latest ? "pointer" : "default" }}
            onClick={() => latest && onOpen(latest)}>
         {snapshot ? (
-          <img src={snapshot} alt={`Latest event on ${camera.name}`} style={{ display: "block", width: "100%" }} />
+          <Snapshot event={latest} alt={`Latest event on ${camera.name}`} style={{ display: "block", width: "100%" }} />
         ) : (
           <span style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", fontSize: 11,
                          color: colors.faint, fontFamily: mono }}>

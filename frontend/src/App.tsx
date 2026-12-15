@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { getJson, logout, mediaUrl, restoreSession, useAuth, type ApiEvent, type Camera, type User } from "./api";
+import { getJson, logout, restoreSession, useAuth, type ApiEvent, type Camera, type User } from "./api";
+import { Snapshot } from "./components/Snapshot";
 import { useEvents } from "./lib/useEvents";
 import { useAreaStatus } from "./lib/useAreaStatus";
 import { CameraPane } from "./components/CameraPane";
@@ -123,7 +124,7 @@ function Console({ user }: { user: User }) {
                                background: colors.card, opacity: e.starred ? 0.55 : 1,
                                borderLeft: `3px solid ${e.starred ? "#3B4654" : colors.alert}` }}>
                     {e.snapshot_url ? (
-                      <img src={mediaUrl(e.snapshot_url)} alt="" loading="lazy"
+                      <Snapshot event={e} alt="" loading="lazy"
                            style={{ width: 64, height: 36, objectFit: "cover", borderRadius: 3, flex: "0 0 auto" }} />
                     ) : <span style={{ width: 64, height: 36, borderRadius: 3, background: "#070A0E", flex: "0 0 auto" }} />}
                     <div style={{ minWidth: 0 }}>

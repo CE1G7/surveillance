@@ -14,7 +14,15 @@ export function mergeEvents(store: EventStore, incoming: ApiEvent[], requestedId
     // A detail GET may complete after the operator has moved to another event.
     if (requestedId && (opened?.id !== requestedId || event.id !== requestedId)) continue;
     const old = opened?.id === event.id ? opened : recent.get(event.id);
-    if (old && (old.seq > event.seq || (old.seq === event.seq && !requestedId))) continue;
+    if (old && old.seq > event.seq) continue;
+    if (old?.seq === event.seq && !requestedId) {
+      // Reconciliation re-signs media without changing seq. Renew the list
+      // links without replacing the open detail or restarting its video.
+      if (recent.has(event.id)) {
+        recent.set(event.id, { ...old, snapshot_url: event.snapshot_url, clip_url: event.clip_url });
+      }
+      continue;
+    }
     if (opened?.id === event.id) opened = event;
     recent.set(event.id, event);
   }
