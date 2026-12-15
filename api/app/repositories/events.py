@@ -2,7 +2,7 @@ from collections.abc import Collection, Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.models import Event
@@ -17,10 +17,22 @@ def _filter_areas(stmt, area_ids: Collection[int] | None):
 class EventRepository(Repository[Event]):
     model = Event
 
+    def _order_writes(self) -> None:
+        # SSE resumes with seq > cursor. Hold the lock from before nextval()
+        # until commit/rollback so a later writer cannot become visible first.
+        # Use the app's advisory lock namespace (key 1 is for migrations).
+        if self.session.get_bind().dialect.name == "postgresql":
+            self.session.execute(text("SELECT pg_advisory_xact_lock(1937075308, 2)"))
+
+    def add(self, obj: Event) -> Event:
+        self._order_writes()
+        return super().add(obj)
+
     def latest_seq(self) -> int:
         return self.session.scalar(select(func.max(Event.seq))) or 0
 
     def add_if_new(self, values: dict) -> bool:
+        self._order_writes()
         stmt = pg_insert(Event).values(**values).on_conflict_do_nothing(index_elements=["id"]).returning(Event.id)
         return self.session.execute(stmt).scalar_one_or_none() is not None
 
@@ -55,10 +67,15 @@ class EventRepository(Repository[Event]):
         return self.session.scalars(stmt.order_by(Event.seq).limit(limit)).all()
 
     def set_starred(self, event: Event, starred: bool) -> None:
+        self._order_writes()
         event.starred = starred
         self.session.flush()
+        # A concurrent upload may have committed between the initial GET and
+        # the lock. Return the clip and the new sequence from the same version.
+        self.session.refresh(event)
 
     def set_clip(self, event: Event, clip_path: str, size_bytes: int) -> None:
+        self._order_writes()
         event.clip_path = clip_path
         event.clip_size_bytes = size_bytes
         self.session.flush()
