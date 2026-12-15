@@ -22,6 +22,7 @@ import logging
 import os
 import statistics
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
@@ -39,9 +40,15 @@ MAX_ENCODE_BYTES = int(os.environ.get("MAX_ENCODE_BYTES", str(256 * 1024**2)))
 ENCODE_PRESET = os.environ.get("ENCODE_PRESET", "veryfast")
 ENCODE_CRF = os.environ.get("ENCODE_CRF", "23")
 ENCODE_THREADS = os.environ.get("ENCODE_THREADS", "2")  # leave the cores to capture and inference
+ENCODER_HW_BITRATE = int(os.environ.get("ENCODER_HW_BITRATE", "4000000"))
+ENCODER_HW_IFRAMEINTERVAL = int(os.environ.get("ENCODER_HW_IFRAMEINTERVAL", "30"))
+ENCODER_HW_TIMEOUT_S = float(os.environ.get("ENCODER_HW_TIMEOUT_S", "10.0"))
+ENCODER_GST_MUX = os.environ.get("ENCODER_GST_MUX", "auto").strip().lower()
 BOX_COLOR = (255, 0, 0)  # blue in BGR, as the previous clips
 BOX_THICKNESS = 2
 SOFTWARE = "libx264"
+HARDWARE = "nvv4l2h264enc"
+MIN_HW_DIM = 48  # NVENC hardware encoder minimum safe frame dimension
 
 
 class EncodeError(Exception):
@@ -79,6 +86,7 @@ class ClipResult:
     corrupt: int = 0
     resized: int = 0
     pts_adjusted: int = 0
+    encode_ms: float = 0.0
 
     def info(self) -> dict:
         return {"size": self.size, "sha256": self.sha256}
@@ -167,7 +175,352 @@ class PyAVBackend:
         return _PyAVWriter(path, self.codec, width, height, rate, self.options)
 
 
-BACKENDS = {SOFTWARE: PyAVBackend}
+_GST_LOCK = threading.Lock()
+_GST_MOD = None
+
+
+def _load_gst():
+    """Import and initialise PyGObject GStreamer lazily (never at module import time)."""
+    global _GST_MOD
+    if _GST_MOD is not None:
+        return _GST_MOD
+    with _GST_LOCK:
+        if _GST_MOD is not None:
+            return _GST_MOD
+        try:
+            import gi
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+        except Exception as e:
+            raise BackendError(f"GStreamer unavailable: {type(e).__name__}: {e}") from None
+        _GST_MOD = Gst
+        return _GST_MOD
+
+
+def _gst_make(Gst, factory_name, name=None):
+    elem = Gst.ElementFactory.make(factory_name, name)
+    if elem is None:
+        raise BackendError(f"GStreamer plugin {factory_name!r} is not installed")
+    return elem
+
+
+def _gst_set_if_supported(elem, prop, value):
+    if elem.find_property(prop) is not None:
+        elem.set_property(prop, value)
+
+
+def _gst_check_bus(Gst, bus, context):
+    msg = bus.pop_filtered(Gst.MessageType.ERROR)
+    if msg is not None:
+        err, dbg = msg.parse_error()
+        raise BackendError(f"GStreamer {context}: {err} ({dbg})")
+
+
+def _ticks_to_ns(ticks: int) -> int:
+    return int(round(int(ticks) * 1_000_000_000 / 90000))
+
+
+def _remux_annexb_to_mp4(h264_path: Path, out_path: Path, timeline_ticks: list[tuple[int, int]]):
+    """Stream-copy Annex-B H.264 encoded by NVENC into a progressive MP4 (+faststart)
+    with exact 1/90000 PTS and durations — zero software re-encoding."""
+    if not h264_path.exists() or h264_path.stat().st_size == 0:
+        raise BackendError("NVENC produced no H.264 bitstream")
+    try:
+        with av.open(str(h264_path), mode="r", format="h264") as inp:
+            if not inp.streams.video:
+                raise BackendError("NVENC H.264 bitstream has no video stream")
+            in_stream = inp.streams.video[0]
+            with av.open(str(out_path), mode="w", format="mp4", options={"movflags": "+faststart"}) as out:
+                out_stream = out.add_stream_from_template(in_stream)
+                out_stream.time_base = TIME_BASE
+                muxed = 0
+                for packet in inp.demux(in_stream):
+                    if packet.size <= 0:
+                        continue
+                    if muxed >= len(timeline_ticks):
+                        raise BackendError(f"NVENC produced more packets than frames ({len(timeline_ticks)})")
+                    pts, duration = timeline_ticks[muxed]
+                    packet.stream = out_stream
+                    packet.pts = pts
+                    packet.dts = pts
+                    packet.duration = duration
+                    packet.time_base = TIME_BASE
+                    out.mux(packet)
+                    muxed += 1
+        if muxed != len(timeline_ticks):
+            raise BackendError(f"NVENC produced {muxed} packets for {len(timeline_ticks)} frames")
+    except BackendError:
+        raise
+    except (av.error.FFmpegError, OSError, ValueError) as e:
+        raise BackendError(f"NVENC remux failed: {type(e).__name__}: {e}") from None
+
+
+class _GstNVENCWriter:
+    """Hardware H.264 writer backed by Jetson ``nvvidconv`` + ``nvv4l2h264enc``.
+
+    Supports two validated muxing routes:
+    * ``direct``: ``appsrc → nvvidconv → NV12(NVMM) → nvv4l2h264enc → h264parse → qtmux(faststart) → filesink``
+    * ``remux``: ``appsrc → nvvidconv → NV12(NVMM) → nvv4l2h264enc → appsink`` streamed to a
+      temporary ``.h264`` file (bounded RAM) and stream-copied into ``+faststart`` MP4 via PyAV.
+    """
+
+    def __init__(self, Gst, path, width, height, *, mode, bitrate, iframeinterval, timeout_s):
+        self.Gst = Gst
+        self.path = Path(path)
+        self.width = int(width)
+        self.height = int(height)
+        self.mode = mode
+        self.timeout_s = float(timeout_s)
+        self._h264_tmp = self.path.with_suffix(self.path.suffix + ".h264.tmp") if mode == "remux" else None
+        self._faststart_tmp = self.path.with_suffix(self.path.suffix + ".qtmux.tmp") if mode == "direct" else None
+        self._h264_fh = None
+        self._timeline: list[tuple[int, int]] = []
+        self._pipe = None
+        self._src = None
+        self._sink = None
+        self._bus = None
+        self._closed = False
+        try:
+            self._build(bitrate, iframeinterval)
+        except BaseException:
+            self.abort()
+            raise
+
+    def _build(self, bitrate, iframeinterval):
+        Gst = self.Gst
+        if self.width < MIN_HW_DIM or self.height < MIN_HW_DIM:
+            raise BackendError(f"frame {self.width}x{self.height} below NVENC minimum {MIN_HW_DIM}px")
+        pipe = Gst.Pipeline.new(None)
+        src = _gst_make(Gst, "appsrc", "src")
+        conv = _gst_make(Gst, "nvvidconv", "conv")
+        nvmm_caps = _gst_make(Gst, "capsfilter", "nvmm_caps")
+        enc = _gst_make(Gst, "nvv4l2h264enc", "enc")
+        h264_caps = _gst_make(Gst, "capsfilter", "h264_caps")
+
+        src.set_property("is-live", False)
+        src.set_property("format", Gst.Format.TIME)
+        src.set_property("block", True)
+        src.set_property("caps", Gst.Caps.from_string(
+            f"video/x-raw,format=BGRx,width={self.width},height={self.height},framerate=0/1"
+        ))
+        nvmm_caps.set_property("caps", Gst.Caps.from_string(
+            f"video/x-raw(memory:NVMM),format=NV12,width={self.width},height={self.height}"
+        ))
+        _gst_set_if_supported(enc, "bitrate", int(bitrate))
+        _gst_set_if_supported(enc, "insert-sps-pps", True)
+        _gst_set_if_supported(enc, "copy-timestamp", True)
+        _gst_set_if_supported(enc, "num-B-Frames", 0)
+        _gst_set_if_supported(enc, "iframeinterval", int(iframeinterval))
+        _gst_set_if_supported(enc, "maxperf-enable", True)
+        h264_caps.set_property("caps", Gst.Caps.from_string(
+            "video/x-h264,stream-format=byte-stream,alignment=au"
+        ))
+
+        if self.mode == "direct":
+            parser = _gst_make(Gst, "h264parse", "parse")
+            avc_caps = _gst_make(Gst, "capsfilter", "avc_caps")
+            avc_caps.set_property("caps", Gst.Caps.from_string(
+                "video/x-h264,stream-format=avc,alignment=au"
+            ))
+            mux = Gst.ElementFactory.make("qtmux", "mux") or Gst.ElementFactory.make("mp4mux", "mux")
+            if mux is None:
+                raise BackendError("neither qtmux nor mp4mux is available")
+            _gst_set_if_supported(mux, "faststart", True)
+            if self._faststart_tmp is not None:
+                _gst_set_if_supported(mux, "faststart-file", str(self._faststart_tmp))
+            filesink = _gst_make(Gst, "filesink", "filesink")
+            filesink.set_property("location", str(self.path))
+            elems = [src, conv, nvmm_caps, enc, h264_caps, parser, avc_caps, mux, filesink]
+            sink = None
+        else:
+            sink = _gst_make(Gst, "appsink", "sink")
+            sink.set_property("sync", False)
+            sink.set_property("max-buffers", 32)
+            sink.set_property("drop", False)
+            elems = [src, conv, nvmm_caps, enc, h264_caps, sink]
+            self._h264_fh = open(self._h264_tmp, "wb")
+
+        for elem in elems:
+            pipe.add(elem)
+        for a, b in zip(elems, elems[1:]):
+            if not a.link(b):
+                raise BackendError(f"GStreamer link failed: {a.get_name()} -> {b.get_name()}")
+
+        bus = pipe.get_bus()
+        ret = pipe.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            _gst_check_bus(Gst, bus, "start")
+            raise BackendError("GStreamer NVENC pipeline failed to enter PLAYING state")
+        self._pipe, self._src, self._sink, self._bus = pipe, src, sink, bus
+
+    def _drain_appsink(self, timeout_ns=0) -> bool:
+        pulled = False
+        while True:
+            sample = self._sink.emit("try-pull-sample", timeout_ns)
+            if sample is None:
+                break
+            pulled = True
+            buf = sample.get_buffer()
+            ok, info = buf.map(self.Gst.MapFlags.READ)
+            if not ok:
+                raise BackendError("failed to map NVENC output buffer")
+            try:
+                self._h264_fh.write(info.data)
+            finally:
+                buf.unmap(info)
+            if timeout_ns:
+                break
+        return pulled
+
+    def write(self, bgr, pts, duration):
+        Gst = self.Gst
+        try:
+            bgrx = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
+            raw = bgrx.tobytes()
+            buf = Gst.Buffer.new_allocate(None, len(raw), None)
+            buf.fill(0, raw)
+            buf.pts = _ticks_to_ns(pts)
+            buf.duration = max(1, _ticks_to_ns(duration))
+            ret = self._src.emit("push-buffer", buf)
+            if ret != Gst.FlowReturn.OK:
+                _gst_check_bus(Gst, self._bus, "push-buffer")
+                raise BackendError(f"appsrc push-buffer failed ({ret})")
+            self._timeline.append((int(pts), int(duration)))
+            if self._sink is not None:
+                self._drain_appsink(0)
+            _gst_check_bus(Gst, self._bus, "write")
+        except BackendError:
+            raise
+        except Exception as e:
+            raise BackendError(f"NVENC write failed: {type(e).__name__}: {e}") from None
+
+    def close(self):
+        Gst = self.Gst
+        try:
+            ret = self._src.emit("end-of-stream")
+            if ret != Gst.FlowReturn.OK:
+                raise BackendError(f"appsrc end-of-stream failed ({ret})")
+            deadline = time.monotonic() + self.timeout_s
+            if self._sink is not None:
+                while True:
+                    if self._drain_appsink(50_000_000):  # 50 ms
+                        continue
+                    _gst_check_bus(Gst, self._bus, "eos")
+                    if self._sink.get_property("eos"):
+                        break
+                    msg = self._bus.pop_filtered(Gst.MessageType.EOS)
+                    if msg is not None:
+                        self._drain_appsink(0)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise BackendError(f"NVENC EOS timed out after {self.timeout_s:.1f}s")
+            else:
+                wait_ns = max(1, int(self.timeout_s * 1_000_000_000))
+                msg = self._bus.timed_pop_filtered(wait_ns, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+                if msg is None:
+                    raise BackendError(f"NVENC direct mux EOS timed out after {self.timeout_s:.1f}s")
+                if msg.type == Gst.MessageType.ERROR:
+                    err, dbg = msg.parse_error()
+                    raise BackendError(f"GStreamer direct mux error: {err} ({dbg})")
+        finally:
+            self._teardown_pipe()
+            if self._h264_fh is not None:
+                try:
+                    self._h264_fh.flush()
+                    self._h264_fh.close()
+                finally:
+                    self._h264_fh = None
+            if self._faststart_tmp is not None:
+                self._faststart_tmp.unlink(missing_ok=True)
+        if self.mode == "remux":
+            try:
+                _remux_annexb_to_mp4(self._h264_tmp, self.path, self._timeline)
+            finally:
+                if self._h264_tmp is not None:
+                    self._h264_tmp.unlink(missing_ok=True)
+        self._closed = True
+
+    def _teardown_pipe(self):
+        if self._pipe is not None:
+            try:
+                self._pipe.set_state(self.Gst.State.NULL)
+            except Exception:
+                pass
+            self._pipe = None
+
+    def abort(self):
+        self._teardown_pipe()
+        if self._h264_fh is not None:
+            try:
+                self._h264_fh.close()
+            except Exception:
+                pass
+            self._h264_fh = None
+        if self._h264_tmp is not None:
+            self._h264_tmp.unlink(missing_ok=True)
+        if self._faststart_tmp is not None:
+            self._faststart_tmp.unlink(missing_ok=True)
+
+
+class GStreamerNVENCBackend:
+    """Jetson hardware H.264 encoder via GStreamer ``nvvidconv`` + ``nvv4l2h264enc`` (3A).
+
+    Selects ``direct`` muxing (``h264parse -> qtmux``) when ``h264parse`` is installed
+    (e.g. inside ``Dockerfile.jetson``) and ``remux`` (``appsink`` -> PyAV stream-copy
+    ``+faststart``, zero software re-encode) when ``h264parse`` is absent on the host.
+    Any unavailability or runtime error raises :class:`BackendError`, triggering explicit
+    fallback to ``libx264``.
+    """
+
+    def __init__(self, name=HARDWARE, *, mode=None, bitrate=ENCODER_HW_BITRATE,
+                 iframeinterval=ENCODER_HW_IFRAMEINTERVAL, timeout_s=ENCODER_HW_TIMEOUT_S,
+                 gst_loader=_load_gst, writer_factory=_GstNVENCWriter):
+        self.name = name
+        self.mode = (mode or ENCODER_GST_MUX or "auto").strip().lower()
+        self.bitrate = int(bitrate)
+        self.iframeinterval = int(iframeinterval)
+        self.timeout_s = float(timeout_s)
+        self._gst_loader = gst_loader
+        self._writer_factory = writer_factory
+        self.last_route = None
+
+    def resolve_mode(self, Gst) -> str:
+        if self.mode not in ("auto", "direct", "remux"):
+            raise BackendError(f"invalid ENCODER_GST_MUX={self.mode!r} (use auto|direct|remux)")
+        for req in ("appsrc", "nvvidconv", "nvv4l2h264enc"):
+            if Gst.ElementFactory.find(req) is None:
+                raise BackendError(f"GStreamer hardware plugin {req!r} missing")
+        has_direct = (Gst.ElementFactory.find("h264parse") is not None
+                      and (Gst.ElementFactory.find("qtmux") is not None
+                           or Gst.ElementFactory.find("mp4mux") is not None))
+        has_remux = Gst.ElementFactory.find("appsink") is not None
+        if self.mode == "direct":
+            if not has_direct:
+                raise BackendError("direct GStreamer mux requested but h264parse/qtmux missing")
+            return "direct"
+        if self.mode == "remux":
+            if not has_remux:
+                raise BackendError("remux GStreamer mode requested but appsink missing")
+            return "remux"
+        if has_direct:
+            return "direct"
+        if has_remux:
+            return "remux"
+        raise BackendError("neither h264parse+qtmux nor appsink available")
+
+    def open(self, path, width, height, rate):
+        Gst = self._gst_loader()
+        route = self.resolve_mode(Gst)
+        self.last_route = route
+        return self._writer_factory(
+            Gst, path, width, height,
+            mode=route, bitrate=self.bitrate, iframeinterval=self.iframeinterval,
+            timeout_s=self.timeout_s,
+        )
+
+
+BACKENDS = {SOFTWARE: PyAVBackend, HARDWARE: GStreamerNVENCBackend}
 
 
 def register_backend(name, factory):
@@ -177,8 +530,12 @@ def register_backend(name, factory):
 
 
 def default_backends():
-    """``ENCODER_BACKENDS`` in order of preference; ``libx264`` is always the last resort."""
-    names = [n.strip() for n in os.environ.get("ENCODER_BACKENDS", SOFTWARE).split(",") if n.strip()]
+    """``ENCODER_BACKENDS`` in order of preference; ``libx264`` is always the last resort.
+    ``auto`` tries ``nvv4l2h264enc`` first and falls back to ``libx264``."""
+    raw = os.environ.get("ENCODER_BACKENDS", SOFTWARE)
+    names = [HARDWARE, SOFTWARE] if raw.strip().lower() == "auto" else [
+        n.strip() for n in raw.split(",") if n.strip()
+    ]
     chain = []
     for name in names:
         if name in BACKENDS:
@@ -227,34 +584,47 @@ def encode_clip(frames, out_path, *, fps=24.0, quality=0, limit_t=None, backends
                 max_bytes=None, stats=None) -> ClipResult:
     """Encode ``frames`` (list of :class:`ClipFrame`) into ``out_path`` and validate it.
 
-    Tries each backend in order; a :class:`BackendError` falls back to the next one.
-    Raises :class:`EncodeError` if no valid clip can be produced."""
+    Tries each backend in order; a :class:`BackendError` (or invalid MP4 from a non-final
+    backend) falls back to the next one. Raises :class:`EncodeError` if no valid clip
+    can be produced."""
     out_path = Path(out_path)
     frames = list(frames)
     chain = list(backends) if backends is not None else default_backends()
     failed = []
-    for backend in chain:
+    for idx, backend in enumerate(chain):
+        has_fallback = idx < len(chain) - 1
+        t0 = time.monotonic()
         try:
-            result = _encode_with(backend, frames, out_path, fps, quality, limit_t, max_bytes)
+            result = _encode_with(backend, frames, out_path, fps, quality, limit_t, max_bytes,
+                                  validate_as_backend_error=has_fallback)
         except BackendError as e:
             out_path.unlink(missing_ok=True)
             failed.append(backend.name)
             if stats is not None:
                 stats["fallbacks"] = stats.get("fallbacks", 0) + 1
-            log.error("encoder backend %s failed (%s)%s", backend.name, str(e)[:200],
-                      "" if backend is chain[-1] else ", falling back")
+                reasons = stats.setdefault("fallback_reasons", {})
+                reasons[backend.name] = reasons.get(backend.name, 0) + 1
+            log.error("encoder backend %s failed after %.1fms (%s)%s", backend.name,
+                      (time.monotonic() - t0) * 1000, str(e)[:200],
+                      "" if not has_fallback else ", falling back")
             continue
         except BaseException:
             out_path.unlink(missing_ok=True)
             raise
+        result.encode_ms = (time.monotonic() - t0) * 1000
         result.fallback_from = tuple(failed)
+        if stats is not None:
+            used = stats.setdefault("backends", {})
+            used[result.backend] = used.get(result.backend, 0) + 1
         if failed:
-            log.warning("clip encoded with %s after %s failed", result.backend, ", ".join(failed))
+            log.warning("clip encoded with %s in %.1fms after %s failed", result.backend,
+                        result.encode_ms, ", ".join(failed))
         return result
     raise EncodeError(f"every encoder backend failed: {', '.join(failed) or 'none configured'}")
 
 
-def _encode_with(backend, frames, out_path, fps, quality, limit_t, max_bytes):
+def _encode_with(backend, frames, out_path, fps, quality, limit_t, max_bytes, *,
+                 validate_as_backend_error=False):
     pts, last_duration, adjusted = timeline(frames, fps, limit_t)
     rate = Fraction(float(fps) if fps and fps > 0 else 24.0).limit_denominator(1001)
     writer = None
@@ -299,8 +669,13 @@ def _encode_with(backend, frames, out_path, fps, quality, limit_t, max_bytes):
         if writer is not None:
             writer.abort()
         raise
-    fsync(out_path)
-    info = validate_mp4(out_path, expect_frames=written)
+    try:
+        fsync(out_path)
+        info = validate_mp4(out_path, expect_frames=written)
+    except (EncodeError, OSError) as e:
+        if validate_as_backend_error:
+            raise BackendError(f"invalid output from {getattr(backend, 'name', '?')}: {e}") from None
+        raise
     if max_bytes and info["size"] > max_bytes:
         raise EncodeError("clip over its size budget")
     return ClipResult(out_path, info["size"], info["sha256"], written, info["width"], info["height"],
