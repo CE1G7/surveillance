@@ -304,37 +304,52 @@ class _AuditedDataLoader:
             self._audit["sample_consumed"] = consumed[:5]
 
 
-def ultralytics_export(weights: Path, *, _calib_audit: dict | None = None, **kwargs) -> Path:
+def ultralytics_export(weights: Path, *, _calib_audit: dict | None = None,
+                       _dynamic_batch_only: bool = False, **kwargs) -> Path:
     from ultralytics import YOLO
-    if _calib_audit is None or kwargs.get("quantize") != 8:
-        return Path(YOLO(str(weights)).export(format="engine", **kwargs))
     from ultralytics.engine.exporter import Exporter
-    orig = Exporter.get_int8_calibration_dataloader
+    from ultralytics.utils.export import engine as export_eng
 
-    def audited_loader(self, prefix=""):
-        loader = orig(self, prefix=prefix)
-        ds = getattr(loader, "dataset", None)
-        im_files = [str(Path(p).resolve()) for p in getattr(ds, "im_files", [])]
-        h = hashlib.sha256()
-        for p in sorted(set(im_files)):
-            h.update(f"{p}\n".encode())
-        _calib_audit.update(
-            data=str(getattr(self.args, "data", "")),
-            split=str(getattr(self.args, "split", "") or "val"),
-            fraction=getattr(self.args, "fraction", 1.0),
-            imgsz=list(self.imgsz) if hasattr(self, "imgsz") else None,
-            batch_size=getattr(loader, "batch_size", None),
-            dataset_images=len(im_files),
-            dataset_paths_sha256=h.hexdigest(),
-            sample_dataset_paths=im_files[:5],
-        )
-        return _AuditedDataLoader(loader, _calib_audit)
+    orig_loader = Exporter.get_int8_calibration_dataloader
+    orig_t2o = export_eng.torch2onnx
 
-    Exporter.get_int8_calibration_dataloader = audited_loader
+    if _dynamic_batch_only and kwargs.get("dynamic"):
+        def batch_only_torch2onnx(model, im, output_file, opset=14, input_names=None,
+                                  output_names=None, dynamic=None):
+            if isinstance(dynamic, dict):
+                dynamic = {k: {0: "batch"} for k in dynamic}
+            return orig_t2o(model, im, output_file, opset=opset, input_names=input_names,
+                            output_names=output_names, dynamic=dynamic)
+
+        export_eng.torch2onnx = batch_only_torch2onnx
+
+    if _calib_audit is not None and kwargs.get("quantize") == 8:
+        def audited_loader(self, prefix=""):
+            loader = orig_loader(self, prefix=prefix)
+            ds = getattr(loader, "dataset", None)
+            im_files = [str(Path(p).resolve()) for p in getattr(ds, "im_files", [])]
+            h = hashlib.sha256()
+            for p in sorted(set(im_files)):
+                h.update(f"{p}\n".encode())
+            _calib_audit.update(
+                data=str(getattr(self.args, "data", "")),
+                split=str(getattr(self.args, "split", "") or "val"),
+                fraction=getattr(self.args, "fraction", 1.0),
+                imgsz=list(self.imgsz) if hasattr(self, "imgsz") else None,
+                batch_size=getattr(loader, "batch_size", None),
+                dataset_images=len(im_files),
+                dataset_paths_sha256=h.hexdigest(),
+                sample_dataset_paths=im_files[:5],
+            )
+            return _AuditedDataLoader(loader, _calib_audit)
+
+        Exporter.get_int8_calibration_dataloader = audited_loader
+
     try:
         return Path(YOLO(str(weights)).export(format="engine", **kwargs))
     finally:
-        Exporter.get_int8_calibration_dataloader = orig
+        Exporter.get_int8_calibration_dataloader = orig_loader
+        export_eng.torch2onnx = orig_t2o
 
 
 @contextlib.contextmanager
@@ -348,7 +363,7 @@ def cwd(path):
 
 
 def build(weights: Path, job: Path, export_args: dict, export_fn=ultralytics_export,
-          calib_audit: dict | None = None) -> dict:
+          calib_audit: dict | None = None, dynamic_batch_only: bool = False) -> dict:
     """Export inside ``job`` and capture Ultralytics' log lines."""
     records = []
 
@@ -362,8 +377,9 @@ def build(weights: Path, job: Path, export_args: dict, export_fn=ultralytics_exp
     start = time.monotonic()
     try:
         with cwd(job):
-            if calib_audit is not None and export_fn is ultralytics_export:
-                produced = Path(export_fn(weights, _calib_audit=calib_audit, **export_args))
+            if export_fn is ultralytics_export and (calib_audit is not None or dynamic_batch_only):
+                produced = Path(export_fn(weights, _calib_audit=calib_audit,
+                                          _dynamic_batch_only=dynamic_batch_only, **export_args))
             else:
                 produced = Path(export_fn(weights, **export_args))
     finally:
@@ -707,6 +723,8 @@ def cli(argv=None):
     p.add_argument("--nms", type=parse_nms, default=UNSET, help="none (default) | false | true")
     p.add_argument("--data", type=Path, help="calibration-only dataset YAML (quantize=8); never the validation YAML")
     p.add_argument("--dynamic", action="store_true")
+    p.add_argument("--dynamic-batch-only", action="store_true",
+                   help="with --dynamic, lock spatial HxW to imgsz and vary batch 1..--batch only (§1D/3C)")
     p.add_argument("--simplify", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--opset", type=int)
     p.add_argument("--device", default="0")
@@ -827,7 +845,8 @@ def run(a, *, export_fn=ultralytics_export, inspect_fn=inspect_engine, smoke_fn=
     if sha256_file(copy) != weights_sha:
         raise RuntimeError("weights copy differs from the source")
     calib_audit = {} if a.quantize == 8 else None
-    result = build(copy, job, export_args, export_fn=export_fn, calib_audit=calib_audit)
+    result = build(copy, job, export_args, export_fn=export_fn, calib_audit=calib_audit,
+                   dynamic_batch_only=bool(getattr(a, "dynamic_batch_only", False)))
     if calib_audit:
         if calibration and calib_audit.get("dataset_paths_sha256") != calibration.get("paths_sha256"):
             raise RuntimeError(f"INT8 calibrator loaded unexpected images: {calib_audit}")

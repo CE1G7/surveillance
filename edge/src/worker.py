@@ -84,7 +84,8 @@ def default_runtime(camera_id, kind="drone", min_frames=3, confidence_threshold=
 class Worker:
     def __init__(self, eventmanager: EventManager, camera_id: int, rtmp_url: str | None = None,
                  recognizer=None, framebuffer: FrameBuffer | None = None, min_frames: int | None = None, *,
-                 capture=None, runtime: CameraRuntime | None = None, tracker=None, monotonic=time.monotonic,
+                 capture=None, external_inference: bool = False, runtime: CameraRuntime | None = None,
+                 tracker=None, monotonic=time.monotonic,
                  poll_s: float = POLL_SECONDS, max_errors: int = MAX_CONSECUTIVE_ERRORS,
                  error_backoff_s: float = ERROR_BACKOFF_S, error_backoff_max_s: float = ERROR_BACKOFF_MAX_S):
         if runtime is None:
@@ -97,6 +98,7 @@ class Worker:
         self.recognizer = recognizer
         self.camera_id = camera_id
         self.kind = runtime.zonemap.kind
+        self.external_inference = bool(external_inference)
         self.framebuffer = framebuffer or FrameBuffer(camera_id=camera_id)
         self.capture = capture
         if self.capture is None and rtmp_url is not None:
@@ -137,10 +139,17 @@ class Worker:
     # --- lifecycle --------------------------------------------------------------------
 
     def start(self):
-        self.thread.start()
+        if not self.external_inference:
+            self.thread.start()
         cap = self.rtmp_server if self.rtmp_server is not None else self.capture
         if cap is not None:
             cap.start()
+
+    @property
+    def has_active_candidate(self) -> bool:
+        """True while this camera holds at least one unconfirmed N-of-M candidate (QR-02 burst)."""
+        with self._lock:
+            return bool(self.machine.candidates)
 
     def on_stream_disconnect(self, reason: str = "disconnect"):
         """Called by StreamCapture when a live stream drops or stalls: seal active
@@ -311,15 +320,34 @@ class Worker:
         self.stats["frames"] += 1
         meta = getattr(frame, "meta", None)
         if meta is not None:
+            epoch, frame_id = meta.stream_epoch, meta.frame_id
+        else:
+            epoch, frame_id = 0, frame.id
+        if not self.tracker.accepts(epoch, frame_id):
+            self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
+            return
+        results = self.recognizer.recognize(frame.image)
+        self._apply_detections(frame, results, counted_frame=True)
+
+    def consume_detections(self, frame: Frame, results):
+        """Post-inference path used by InferenceScheduler (runs off the GPU thread)."""
+        self._apply_pending()
+        self.stats["frames"] += 1
+        meta = getattr(frame, "meta", None)
+        epoch, frame_id = (meta.stream_epoch, meta.frame_id) if meta is not None else (0, frame.id)
+        if not self.tracker.accepts(epoch, frame_id):
+            self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
+            return
+        self._apply_detections(frame, results, counted_frame=True)
+
+    def _apply_detections(self, frame: Frame, results, *, counted_frame=True):
+        meta = getattr(frame, "meta", None)
+        if meta is not None:
             epoch, frame_id, now, size = meta.stream_epoch, meta.frame_id, meta.captured_mono, meta.size
         else:
             epoch, frame_id, now = 0, frame.id, self.monotonic()
             h, w = frame.image.shape[:2]
             size = (w, h)
-        if not self.tracker.accepts(epoch, frame_id):
-            self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
-            return
-        results = self.recognizer.recognize(frame.image)
         detections = results if isinstance(results, Detections) else Detections.from_results(results)
         with self._lock:
             # Inference takes time: the stream may have reconnected (new epoch) or the

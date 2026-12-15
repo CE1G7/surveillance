@@ -34,13 +34,14 @@ RTSP = "rtsp"
 
 class CameraSupervisor:
     def __init__(self, factory, heartbeat=None, *, override: int | None = None, serve_fixed: bool = False,
-                 stop_timeout: float = 2.0, apply_timeout: float = 5.0):
+                 scheduler=None, stop_timeout: float = 2.0, apply_timeout: float = 5.0):
         """``factory(runtime, source)`` returns an unstarted worker, or None when the
         source cannot be served by this edge."""
         self.factory = factory
         self.heartbeat = heartbeat
         self.override = override
         self.serve_fixed = serve_fixed
+        self.scheduler = scheduler
         self.stop_timeout = stop_timeout
         self.apply_timeout = apply_timeout
         self.workers = {}   # camera id -> worker
@@ -122,6 +123,8 @@ class CameraSupervisor:
                         log.exception("camera %s: stopping the failed worker failed", cid)
                     continue
                 self.workers[cid], self.sources[cid] = worker, source
+                if self.scheduler is not None:
+                    self.scheduler.register(worker)
                 log.info("camera %s: worker started (%s, configuration v%s)", cid, source[0], config.version)
             self._publish()
             if failed:
@@ -133,6 +136,11 @@ class CameraSupervisor:
     def _stop(self, cid, why):
         worker = self.workers.pop(cid)
         self.sources.pop(cid, None)
+        if self.scheduler is not None:
+            try:
+                self.scheduler.unregister(cid, timeout=self.stop_timeout)
+            except Exception:
+                log.exception("camera %s: unregistering from scheduler failed", cid)
         log.info("camera %s: stopping worker (%s)", cid, why)
         self.draining[cid] = worker
         self._drain(cid)
@@ -167,6 +175,13 @@ class CameraSupervisor:
             self.draining.clear()
             self._publish()
         ok = True
+        if self.scheduler is not None:
+            for cid, _ in workers:
+                try:
+                    ok &= bool(self.scheduler.unregister(cid, timeout=min(1.0, timeout)))
+                except Exception:
+                    log.exception("camera %s: unregistering from scheduler failed", cid)
+                    ok = False
         share = timeout / max(1, len(workers))
         for cid, worker in workers:
             try:

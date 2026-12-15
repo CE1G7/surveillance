@@ -178,6 +178,17 @@ def test_dynamic_profile_is_recorded():
     assert v["profile"] == dict(kind="dynamic", min=prof[0], opt=prof[1], max=prof[2]) and v["layout"] == "raw"
 
 
+def test_dynamic_batch_only_profile_locks_spatial_dims():
+    import inference
+    prof = [[1, 3, 1280, 1280], [4, 3, 1280, 1280], [4, 3, 1280, 1280]]
+    insp = inspection((-1, 5, 33600), names={0: "person"}, in_shape=(-1, 3, 1280, 1280), dynamic=True, profile=prof)
+    v = ex.validate_inspection(insp, policy=ex.resolve_policy(16, None), batch=4, dynamic=True)
+    assert v["profile"] == dict(kind="dynamic", min=prof[0], opt=prof[1], max=prof[2]) and v["layout"] == "raw"
+    p = inference.Profile.dynamic(1, 4, 4, (1280, 1280), (1280, 1280))
+    assert p.static_hw == (1280, 1280) and p.admits((1280, 1280)) and not p.admits((736, 1280))
+    assert p.chunks(1) == [(0, 1, 0)] and p.chunks(3) == [(0, 3, 0)] and p.chunks(5) == [(0, 4, 0), (4, 1, 0)]
+
+
 # --- isolated builds and publication (P1-10) ------------------------------------------------
 
 

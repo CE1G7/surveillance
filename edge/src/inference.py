@@ -290,8 +290,10 @@ class Profile:
 
     @classmethod
     def dynamic(cls, batch_min=1, batch_opt=1, batch_max=4, hw_min=None, hw_max=None):
-        return cls(batch_min, batch_opt, batch_max, False, None,
-                   None if hw_min is None else tuple(hw_min), None if hw_max is None else tuple(hw_max))
+        lo = None if hw_min is None else tuple(hw_min)
+        hi = None if hw_max is None else tuple(hw_max)
+        fixed_hw = lo if (lo is not None and lo == hi) else None
+        return cls(batch_min, batch_opt, batch_max, False, fixed_hw, lo, hi)
 
     def chunks(self, n: int):
         """``(start, count, pad)`` per execution for ``n`` inputs. Fixed batch: every
