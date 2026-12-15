@@ -273,6 +273,9 @@ def test_jetson_packaging_files_and_dockerignore_hygiene():
     assert "gstreamer1.0-plugins-bad" in df  # provides h264parse for 3A direct HW mux
     assert "YOLO_AUTOINSTALL=False" in df
     assert "ENCODER_BACKENDS=nvv4l2h264enc,libx264" in df
+    assert "pypi.jetson-ai-lab.io/jp6/cu126" in df
+    assert "libopenblas0" in df
+    assert "libcudss-linux-aarch64" in df and "ADD --checksum=sha256:" in df
     assert "STOPSIGNAL SIGTERM" in df
     assert "HEALTHCHECK" in df
 

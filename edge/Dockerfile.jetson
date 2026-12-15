@@ -1,11 +1,16 @@
 # Jetson AGX Orin production runtime image (L4T R36.5.2 / JetPack 6 / CUDA 12.6 / TensorRT 10.3).
 # Keeps training, ONNX/TensorRT export and test dependencies out of the runtime container (§3D, P1-14).
 # Pre-built TensorRT engines live outside Git and are mounted read-only at /engines.
+# Jetson PyTorch needs the CUDA 12 aarch64 build of cuDSS (not the SBSA build).
+FROM scratch AS cudss
+ADD --checksum=sha256:e6f5d5122d735f9dbfd42c9eaba067a557a5613ee4a6001806935de11aff4b09 \
+    https://developer.download.nvidia.com/compute/cudss/redist/libcudss/linux-aarch64/libcudss-linux-aarch64-0.6.0.5_cuda12-archive.tar.xz /cudss.tar.xz
+
 FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0
 
-ARG JETSON_TORCH_INDEX=https://pypi.jetson-ai-lab.dev/jp6/cu126
+ARG JETSON_TORCH_INDEX=https://pypi.jetson-ai-lab.io/jp6/cu126
 ARG TORCH_SPEC=torch==2.11.0
-ARG TORCHVISION_SPEC=torchvision
+ARG TORCHVISION_SPEC=torchvision==0.26.0
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -29,9 +34,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good \
     gstreamer1.0-plugins-bad \
+    libopenblas0 \
+    xz-utils \
     libgl1 \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=bind,from=cudss,source=/cudss.tar.xz,target=/tmp/cudss.tar.xz \
+    mkdir -p /opt/cudss \
+    && tar -xJf /tmp/cudss.tar.xz -C /opt/cudss --strip-components=1 --wildcards '*/lib/libcudss*.so*' '*/LICENSE' \
+    && echo /opt/cudss/lib > /etc/ld.so.conf.d/cudss.conf \
+    && ldconfig
 
 WORKDIR /usr/src/app
 
