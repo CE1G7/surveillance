@@ -271,7 +271,8 @@ class _GstNVENCWriter:
         self.width = int(width)
         self.height = int(height)
         self.mode = mode
-        self.timeout_s = float(timeout_s)
+        self.timeout_s = max(0.01, float(timeout_s))
+        self._deadline = time.monotonic() + self.timeout_s
         self._h264_tmp = self.path.with_suffix(self.path.suffix + ".h264.tmp") if mode == "remux" else None
         self._faststart_tmp = self.path.with_suffix(self.path.suffix + ".qtmux.tmp") if mode == "direct" else None
         self._h264_fh = None
@@ -283,6 +284,12 @@ class _GstNVENCWriter:
         self._closed = False
         try:
             self._build(bitrate, iframeinterval)
+        except BackendError:
+            self.abort()
+            raise
+        except Exception as e:
+            self.abort()
+            raise BackendError(f"GStreamer NVENC init failed: {type(e).__name__}: {e}") from None
         except BaseException:
             self.abort()
             raise
@@ -292,6 +299,10 @@ class _GstNVENCWriter:
         if self.width < MIN_HW_DIM or self.height < MIN_HW_DIM:
             raise BackendError(f"frame {self.width}x{self.height} below NVENC minimum {MIN_HW_DIM}px")
         pipe = Gst.Pipeline.new(None)
+        if pipe is None:
+            raise BackendError("GStreamer Pipeline.new returned None")
+        # P2-A01: register pipeline immediately so abort() always transitions it to NULL on any error.
+        self._pipe = pipe
         src = _gst_make(Gst, "appsrc", "src")
         conv = _gst_make(Gst, "nvvidconv", "conv")
         nvmm_caps = _gst_make(Gst, "capsfilter", "nvmm_caps")
@@ -301,6 +312,7 @@ class _GstNVENCWriter:
         src.set_property("is-live", False)
         src.set_property("format", Gst.Format.TIME)
         src.set_property("block", True)
+        _gst_set_if_supported(src, "max-bytes", 16 * 1024 * 1024)
         src.set_property("caps", Gst.Caps.from_string(
             f"video/x-raw,format=BGRx,width={self.width},height={self.height},framerate=0/1"
         ))
@@ -348,11 +360,39 @@ class _GstNVENCWriter:
                 raise BackendError(f"GStreamer link failed: {a.get_name()} -> {b.get_name()}")
 
         bus = pipe.get_bus()
+        self._src, self._sink, self._bus = src, sink, bus
         ret = pipe.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
             _gst_check_bus(Gst, bus, "start")
             raise BackendError("GStreamer NVENC pipeline failed to enter PLAYING state")
-        self._pipe, self._src, self._sink, self._bus = pipe, src, sink, bus
+
+    def _emit_bounded(self, signal: str, *args):
+        """Invoke appsrc.emit(...) bounded by ``self._deadline``; on timeout, immediately
+        tear down the pipeline (unblocking GStreamer) and raise BackendError (P1-A09)."""
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            self._teardown_pipe()
+            raise BackendError(f"NVENC {signal} timed out after {self.timeout_s:.2f}s")
+        box = []
+        err = []
+        done = threading.Event()
+
+        def _do():
+            try:
+                box.append(self._src.emit(signal, *args))
+            except BaseException as e:
+                err.append(e)
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_do, name="nvenc-emit", daemon=True)
+        th.start()
+        if not done.wait(timeout=rem):
+            self._teardown_pipe()
+            raise BackendError(f"NVENC {signal} timed out after {self.timeout_s:.2f}s")
+        if err:
+            raise err[0]
+        return box[0]
 
     def _drain_appsink(self, timeout_ns=0) -> bool:
         pulled = False
@@ -382,7 +422,7 @@ class _GstNVENCWriter:
             buf.fill(0, raw)
             buf.pts = _ticks_to_ns(pts)
             buf.duration = max(1, _ticks_to_ns(duration))
-            ret = self._src.emit("push-buffer", buf)
+            ret = self._emit_bounded("push-buffer", buf)
             if ret != Gst.FlowReturn.OK:
                 _gst_check_bus(Gst, self._bus, "push-buffer")
                 raise BackendError(f"appsrc push-buffer failed ({ret})")
@@ -398,10 +438,10 @@ class _GstNVENCWriter:
     def close(self):
         Gst = self.Gst
         try:
-            ret = self._src.emit("end-of-stream")
+            ret = self._emit_bounded("end-of-stream")
             if ret != Gst.FlowReturn.OK:
                 raise BackendError(f"appsrc end-of-stream failed ({ret})")
-            deadline = time.monotonic() + self.timeout_s
+            deadline = self._deadline
             if self._sink is not None:
                 while True:
                     if self._drain_appsink(50_000_000):  # 50 ms
@@ -416,7 +456,8 @@ class _GstNVENCWriter:
                     if time.monotonic() >= deadline:
                         raise BackendError(f"NVENC EOS timed out after {self.timeout_s:.1f}s")
             else:
-                wait_ns = max(1, int(self.timeout_s * 1_000_000_000))
+                rem = max(0.0, deadline - time.monotonic())
+                wait_ns = max(1, int(rem * 1_000_000_000))
                 msg = self._bus.timed_pop_filtered(wait_ns, Gst.MessageType.EOS | Gst.MessageType.ERROR)
                 if msg is None:
                     raise BackendError(f"NVENC direct mux EOS timed out after {self.timeout_s:.1f}s")
@@ -510,14 +551,19 @@ class GStreamerNVENCBackend:
         raise BackendError("neither h264parse+qtmux nor appsink available")
 
     def open(self, path, width, height, rate):
-        Gst = self._gst_loader()
-        route = self.resolve_mode(Gst)
-        self.last_route = route
-        return self._writer_factory(
-            Gst, path, width, height,
-            mode=route, bitrate=self.bitrate, iframeinterval=self.iframeinterval,
-            timeout_s=self.timeout_s,
-        )
+        try:
+            Gst = self._gst_loader()
+            route = self.resolve_mode(Gst)
+            self.last_route = route
+            return self._writer_factory(
+                Gst, path, width, height,
+                mode=route, bitrate=self.bitrate, iframeinterval=self.iframeinterval,
+                timeout_s=self.timeout_s,
+            )
+        except BackendError:
+            raise
+        except Exception as e:
+            raise BackendError(f"GStreamer NVENC open failed: {type(e).__name__}: {e}") from None
 
 
 BACKENDS = {SOFTWARE: PyAVBackend, HARDWARE: GStreamerNVENCBackend}
@@ -694,21 +740,29 @@ def fsync(path):
 # --- validation ------------------------------------------------------------------------------
 
 def mp4_boxes(path):
-    """Top-level MP4 boxes as (type, offset, size), read from their headers only."""
+    """Top-level MP4 boxes as (type, offset, size), verifying strict box boundaries (P2-A02)."""
     boxes = []
     size_total = os.path.getsize(path)
     with open(path, "rb") as f:
         offset = 0
-        while offset + 8 <= size_total:
+        while offset < size_total:
+            if offset + 8 > size_total:
+                raise EncodeError("truncated MP4 box header")
             f.seek(offset)
             head = f.read(16)
             size, kind = int.from_bytes(head[:4], "big"), head[4:8].decode("latin-1")
             if size == 1:
+                if len(head) < 16:
+                    raise EncodeError("truncated 64-bit MP4 box header")
                 size = int.from_bytes(head[8:16], "big")
+                if size < 16:
+                    raise EncodeError("malformed 64-bit MP4 box")
             elif size == 0:
                 size = size_total - offset
             if size < 8:
                 raise EncodeError("malformed MP4 box")
+            if offset + size > size_total:
+                raise EncodeError(f"truncated MP4 box {kind!r} (extends past EOF)")
             boxes.append((kind, offset, size))
             offset += size
     return boxes
@@ -724,7 +778,7 @@ def sha256_file(path, chunk=1024 * 1024):
 
 def validate_mp4(path, expect_frames=None) -> dict:
     """A clip that may be published: H.264 4:2:0, even size, metadata before media,
-    and a first frame that decodes. Raises EncodeError otherwise."""
+    valid box boundaries, full decode of every frame, monotonic PTS and positive duration."""
     path = Path(path)
     size = path.stat().st_size if path.exists() else 0
     if size <= 0:
@@ -741,17 +795,31 @@ def validate_mp4(path, expect_frames=None) -> dict:
             stream = container.streams.video[0]
             ctx = stream.codec_context
             codec, pix_fmt, width, height = ctx.name, ctx.pix_fmt, ctx.width, ctx.height
-            frames = stream.frames
+            header_frames = stream.frames
             duration = float(stream.duration * stream.time_base) if stream.duration else 0.0
-            if next(container.decode(video=0), None) is None:
+            decoded = 0
+            prev_pts = None
+            for frame in container.decode(video=0):
+                if frame.pts is not None:
+                    if prev_pts is not None and frame.pts <= prev_pts:
+                        raise EncodeError(f"non-monotonic MP4 PTS ({frame.pts} <= {prev_pts})")
+                    prev_pts = frame.pts
+                decoded += 1
+            if decoded == 0:
                 raise EncodeError("no decodable frame")
+    except EncodeError:
+        raise
     except av.error.FFmpegError as e:
         raise EncodeError(f"unreadable MP4: {type(e).__name__}") from None
     if codec != "h264" or pix_fmt != "yuv420p" or width % 2 or height % 2:
         raise EncodeError(f"unexpected format {codec}/{pix_fmt} {width}x{height}")
-    if expect_frames is not None and frames and frames != expect_frames:
-        raise EncodeError(f"{frames} frames in the MP4, {expect_frames} written")
-    return dict(size=size, sha256=sha256_file(path), frames=frames, width=width, height=height,
+    if duration <= 0.0:
+        raise EncodeError(f"invalid MP4 duration {duration}")
+    if header_frames and decoded != header_frames:
+        raise EncodeError(f"truncated MP4: decoded {decoded} of {header_frames} declared frames")
+    if expect_frames is not None and decoded != expect_frames:
+        raise EncodeError(f"{decoded} frames decoded in the MP4, {expect_frames} written")
+    return dict(size=size, sha256=sha256_file(path), frames=decoded, width=width, height=height,
                 duration=duration, pix_fmt=pix_fmt, codec=codec)
 
 

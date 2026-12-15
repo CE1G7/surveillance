@@ -124,6 +124,8 @@ class Worker:
         self.config_error = None     # why the last reconfiguration failed, if it did
         self._lock = threading.RLock()   # state machine: inference thread vs. stop()
         self._fence_lock = threading.Lock()  # leaf lock: orders _stop.set() with EventManager admission
+        self._has_candidate = threading.Event()  # lock-free burst indicator for InferenceScheduler (P0-A02)
+        self._scheduler = None       # attached InferenceScheduler, if any (P1-A06)
         self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}", daemon=True)
         self._stop = threading.Event()
         self.max_errors = max(1, int(max_errors))
@@ -145,11 +147,23 @@ class Worker:
         if cap is not None:
             cap.start()
 
+    def _sync_candidate_flag(self):
+        """Publish active-candidate state without requiring callers to acquire ``_lock``."""
+        active = bool(self.machine.candidates)
+        was = self._has_candidate.is_set()
+        if active:
+            self._has_candidate.set()
+            if not was and self._scheduler is not None:
+                notify = getattr(self._scheduler, "notify", None)
+                if notify is not None:
+                    notify()
+        else:
+            self._has_candidate.clear()
+
     @property
     def has_active_candidate(self) -> bool:
         """True while this camera holds at least one unconfirmed N-of-M candidate (QR-02 burst)."""
-        with self._lock:
-            return bool(self.machine.candidates)
+        return self._has_candidate.is_set()
 
     def on_stream_disconnect(self, reason: str = "disconnect"):
         """Called by StreamCapture when a live stream drops or stalls: seal active
@@ -157,6 +171,7 @@ class Worker:
         with self._lock:
             self.stats["disconnects"] += 1
             self._execute(self.machine.close(self.monotonic()))
+            self._sync_candidate_flag()
 
     @property
     def analysed_fps(self) -> float:
@@ -180,11 +195,16 @@ class Worker:
         """Stop within ``timeout``: confirmed episodes are sealed (their alerts are
         already on disk), candidates are never promoted. The worker is fenced at once:
         a frame still being analysed raises no alert, even when this returns False."""
-        deadline = time.monotonic() + max(0.0, timeout)
+        deadline = time.monotonic() + max(0.0, float(timeout))
         self.fence()
+        cap_ok = True
         cap = self.rtmp_server if self.rtmp_server is not None else self.capture
         if cap is not None:
-            cap.stop(timeout=timeout)
+            rem = max(0.0, deadline - time.monotonic())
+            res = cap.stop(timeout=rem)
+            if res is False:
+                cap_ok = False
+                log.warning("camera %s: capture did not stop within %.2fs (draining)", self.camera_id, rem)
         if self.thread.is_alive() or self.thread.ident is not None:
             self.thread.join(max(0.0, deadline - time.monotonic()))
         if self.thread.is_alive():
@@ -194,8 +214,10 @@ class Worker:
                 self._lock.release()
             log.warning("camera %s: inference still busy at shutdown (fenced, draining)", self.camera_id)
             return False
-        self._close()
-        return True
+        closed_ok = self._close(deadline=deadline)
+        if not closed_ok:
+            log.warning("camera %s: state machine busy at shutdown (fenced, deferred close)", self.camera_id)
+        return bool(cap_ok and closed_ok)
 
     def apply_config(self, runtime: CameraRuntime, wait: float | None = None):
         """Called from the configuration thread; takes effect before the next frame.
@@ -228,6 +250,9 @@ class Worker:
     def healthy(self) -> bool:
         """False once the loop died or keeps failing: never reported as streaming."""
         if self.fatal is not None or self.consecutive_errors >= self.max_errors:
+            return False
+        sched = self._scheduler
+        if sched is not None and not sched.camera_healthy(self.camera_id):
             return False
         started = self.thread.ident is not None
         return not started or self.thread.is_alive() or self._stop.is_set()
@@ -276,6 +301,7 @@ class Worker:
         """Timers without a new frame: stable exits expire even if the stream stops."""
         with self._lock:
             self._execute(self.machine.tick(self.monotonic() if now is None else now))
+            self._sync_candidate_flag()
 
     def _apply_pending(self):
         with self._config_lock:
@@ -302,6 +328,7 @@ class Worker:
                         self.config_error = None
                         self.stats["config_swaps"] += 1
                         self._execute(decisions)
+                        self._sync_candidate_flag()
                 if ok:
                     self._warn(runtime)
                     log.info("camera %s: configuration v%s applied", self.camera_id, runtime.version)
@@ -333,7 +360,7 @@ class Worker:
         results = self.recognizer.recognize(frame.image)
         self._apply_detections(frame, results, counted_frame=True)
 
-    def consume_detections(self, frame: Frame, results):
+    def consume_detections(self, frame: Frame, results, *, deadline: float | None = None):
         """Post-inference path used by InferenceScheduler (runs off the GPU thread)."""
         self._apply_pending()
         self.stats["frames"] += 1
@@ -342,9 +369,9 @@ class Worker:
         if not self.tracker.accepts(epoch, frame_id):
             self.stats["repeated" if epoch == self.tracker.epoch else "stale"] += 1
             return
-        self._apply_detections(frame, results, counted_frame=True)
+        self._apply_detections(frame, results, counted_frame=True, deadline=deadline)
 
-    def _apply_detections(self, frame: Frame, results, *, counted_frame=True):
+    def _apply_detections(self, frame: Frame, results, *, counted_frame=True, deadline: float | None = None):
         meta = getattr(frame, "meta", None)
         if meta is not None:
             epoch, frame_id, now, size = meta.stream_epoch, meta.frame_id, meta.captured_mono, meta.size
@@ -356,19 +383,19 @@ class Worker:
         with self._lock:
             # Inference takes time: the stream may have reconnected (new epoch) or the
             # capture been replaced meanwhile. Checked again just before any mutation.
-            if not self._admissible(meta, epoch, frame_id, "inference"):
+            if not self._admissible(meta, epoch, frame_id, "inference", deadline=deadline):
                 return
             result = self.tracker.update(self.camera_id, epoch, frame_id, now, detections, frame.image, size)
             if result is None:
                 return
             # ...and once more after the tracker, right before the episodes decide: a
-            # reconnection while tracking must not confirm an alert of the old epoch.
-            # The tracker restarts by itself with the first frame of the new epoch.
-            if not self._admissible(meta, epoch, frame_id, "tracking"):
+            # reconnection or deadline expiry while tracking must not confirm a stale alert.
+            if not self._admissible(meta, epoch, frame_id, "tracking", deadline=deadline):
                 return
             self.stats["analysed"] += 1
             self._analysed_times.append(now)
             self._execute(self.machine.observe(frame, size, result.tracked, now))
+            self._sync_candidate_flag()
         # The result belongs to exactly this capture. Reported after the decision,
         # so a recording never sees a hit before its episode does.
         annotate = getattr(self.framebuffer, "annotate", None)
@@ -376,12 +403,17 @@ class Worker:
             objs = [o for o in result.objs if (o.conf or 0) >= ANNOTATE_CONF]
             self._call(annotate, meta, objs)
 
-    def _admissible(self, meta, epoch, frame_id, during) -> bool:
-        """The result may still change the episodes: same capture session and stream
-        epoch. Counts and logs a discarded result."""
+    def _admissible(self, meta, epoch, frame_id, during, *, deadline: float | None = None) -> bool:
+        """The result may still change the episodes: same capture session, stream
+        epoch and still within its freshness deadline. Counts and logs discards."""
         if not self._current(meta, epoch):
             self.stats["stale_results"] += 1
             log.info("camera %s: result of frame %s (epoch %s) discarded: capture changed during %s",
+                     self.camera_id, frame_id, epoch, during)
+            return False
+        if deadline is not None and self.monotonic() > deadline:
+            self.stats["stale_results"] += 1
+            log.info("camera %s: result of frame %s (epoch %s) discarded: deadline expired during %s",
                      self.camera_id, frame_id, epoch, during)
             return False
         return True
@@ -426,9 +458,21 @@ class Worker:
                     session, ep.session = ep.session, None
                     self._call(em.finish, session)
 
-    def _close(self):
-        with self._lock:
+    def _close(self, deadline: float | None = None) -> bool:
+        if deadline is None:
+            with self._lock:
+                self._execute(self.machine.close(self.monotonic()))
+                self._sync_candidate_flag()
+                return True
+        rem = max(0.0, deadline - time.monotonic())
+        if not self._lock.acquire(timeout=rem):
+            return False
+        try:
             self._execute(self.machine.close(self.monotonic()))
+            self._sync_candidate_flag()
+            return True
+        finally:
+            self._lock.release()
 
     @staticmethod
     def _supports_admit(em) -> bool:

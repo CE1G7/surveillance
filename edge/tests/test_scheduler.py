@@ -249,3 +249,206 @@ def test_supervisor_registers_and_unregisters_workers_with_scheduler():
     assert sched.camera_ids() == [1, 7]
     assert sup.stop_all(timeout=2.0)
     assert sched.camera_ids() == []
+
+
+def test_p0_a01_fixed_camera_never_starves_on_first_turn_and_zero_dispatch_marks_degraded():
+    """P0-A01: With batch_max=1, drone target 12 fps and 10 execs/s capacity over 5 s,
+    a fixed camera that has NEVER been dispatched yet must still get >= 1 fps floor."""
+    mono = FakeClock(10.0)
+    em = RecordingEM()
+    det = FakeBatchDetector(batch_max=1)
+    sched = InferenceScheduler(
+        det,
+        policy=Policy(drone_fps=12.0, fixed_base_fps=2.0, fixed_min_fps=1.0, fixed_burst_fps=6.0),
+        max_batch=1,
+        monotonic=mono,
+        async_post=False,
+    )
+    fb_d, drone = make_cam(1, "drone", mono, det, em)
+    fb_f, fixed = make_cam(2, "fixed", mono, det, em)
+    sched.register(drone)
+    sched.register(fixed)
+
+    # Simulate 5 seconds at 10 execs/s (1 step every 0.1 s), both cams have fresh frames every tick
+    for i in range(50):
+        fb_d.set_frame(make_image(30 + (i % 50)))
+        fb_f.set_frame(make_image(60 + (i % 50)))
+        sched.step_once(mono())
+        mono.advance(0.1)
+
+    m = sched.metrics()
+    assert m["cameras"][2]["dispatched"] >= 5, f"fixed camera starved: {m['cameras'][2]}"
+    assert m["cameras"][1]["dispatched"] >= 35
+
+    # Verify zero-dispatch degradation detection: if an active fixed camera gets 0 dispatches for > 1 s,
+    # both degraded and overloaded must flip True immediately.
+    mono2 = FakeClock(100.0)
+    sched2 = InferenceScheduler(det, policy=Policy(fixed_min_fps=1.0), monotonic=mono2, async_post=False)
+    fb_f2, fixed2 = make_cam(3, "fixed", mono2, det, em)
+    sched2.register(fixed2)
+    fb_f2.set_frame(make_image(40))
+    sched2._update_targets(list(sched2._slots.values()), mono2())
+    mono2.advance(1.5)
+    m2 = sched2.metrics()
+    assert m2["cameras"][3]["dispatched"] == 0
+    assert m2["cameras"][3]["degraded"] is True
+    assert m2["overloaded"] is True
+
+
+def test_p0_a02_slow_tracker_holding_worker_lock_never_blocks_scheduler_or_other_cameras():
+    """P0-A02: Blocking a camera's REAL tracker.update() (which holds worker._lock) must NOT
+    stall InferenceScheduler.step_once() or prevent other cameras from being scheduled."""
+    entered = threading.Event()
+    release = threading.Event()
+    em = RecordingEM()
+    det = FakeBatchDetector(batch_max=2)
+
+    class BlockingTracker:
+        epoch = 0
+        stats = {}
+        def accepts(self, e, fid): return True
+        def update(self, *a, **k):
+            entered.set()
+            release.wait(timeout=5.0)
+            return None
+
+    fb1 = FrameBuffer(camera_id=1)
+    fb2 = FrameBuffer(camera_id=2)
+    w1 = Worker(em, 1, framebuffer=fb1, recognizer=det, tracker=BlockingTracker(),
+                runtime=default_runtime(1, kind="drone", min_frames=1), external_inference=True)
+    w2 = Worker(em, 2, framebuffer=fb2, recognizer=det,
+                runtime=default_runtime(2, kind="fixed", min_frames=1, zones=FULL_ZONE), external_inference=True)
+    sched = InferenceScheduler(det, async_post=True)
+    sched.register(w1)
+    sched.register(w2)
+    try:
+        fb1.set_frame(make_image(40))
+        assert sched.step_once() == 1
+        assert entered.wait(timeout=2.0)  # w1's post thread now holds w1._lock inside tracker.update()!
+
+        # Present a fresh frame on camera 2 and run step_once() while w1._lock is STILL held
+        fb2.set_frame(make_image(80))
+        t0 = time.monotonic()
+        ran = sched.step_once()
+        dt = time.monotonic() - t0
+        assert ran == 1
+        assert dt < 0.15  # zero blocking on w1._lock!
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and w2.stats["analysed"] < 1:
+            time.sleep(0.01)
+        assert w2.stats["analysed"] >= 1
+    finally:
+        release.set()
+        sched.stop(timeout=2.0)
+
+
+def test_p0_06_burst_pulls_fixed_deadline_forward_immediately():
+    """P0-06: On first candidate hit at 1 fps basal, fixed camera deadline immediately pulls forward
+    to fixed_burst_fps (6 fps) so 3-of-5 confirms well under 0.6 s instead of 1.17 s."""
+    mono = FakeClock(50.0)
+    em = RecordingEM()
+    det = FakeBatchDetector(batch_max=2)
+    sched = InferenceScheduler(
+        det,
+        policy=Policy(drone_fps=12.0, fixed_base_fps=1.0, fixed_min_fps=1.0, fixed_burst_fps=6.0),
+        monotonic=mono,
+        async_post=False,
+    )
+    fb_d, drone = make_cam(7, "drone", mono, det, em)
+    fb_f, fixed = make_cam(1, "fixed", mono, det, em, min_frames=3)
+    sched.register(drone)
+    sched.register(fixed)
+
+    # First hit at t=50.0 (pixel >= 100 triggers detection in FakeBatchDetector)
+    t_first = mono()
+    fb_d.set_frame(make_image(10))
+    fb_f.set_frame(make_image(150))
+    sched.step_once(mono())
+    assert fixed.has_active_candidate is True
+
+    confirmed_at = None
+    for _ in range(30):
+        mono.advance(0.05)
+        fb_d.set_frame(make_image(10))
+        fb_f.set_frame(make_image(150))
+        sched.step_once(mono())
+        if em.events and confirmed_at is None:
+            confirmed_at = mono()
+            break
+    assert confirmed_at is not None
+    assert (confirmed_at - t_first) < 0.6
+
+
+def test_p1_a06_consecutive_gpu_errors_propagate_to_worker_heartbeat_and_recover():
+    """P1-A06: Consecutive predict_batch errors mark scheduler & worker unhealthy, turn
+    heartbeat streaming=False and degraded=True, and reset cleanly upon recovery."""
+    from heartbeat import Heartbeat
+
+    mono = FakeClock(10.0)
+    em = RecordingEM()
+    fail_mode = {"fail": True}
+
+    class FlakyDet(FakeBatchDetector):
+        def predict_batch(self, imgs):
+            if fail_mode["fail"]:
+                raise RuntimeError("CUDA error")
+            return super().predict_batch(imgs)
+
+    det = FlakyDet(batch_max=2)
+    sched = InferenceScheduler(det, monotonic=mono, async_post=False, max_consecutive_errors=5)
+    fb, w = make_cam(1, "fixed", mono, det, em)
+    sched.register(w)
+    hb = Heartbeat(None, {1: fb}, scheduler=sched, monotonic=mono)
+    hb.workers = {1: w}
+
+    for i in range(6):
+        fb.set_frame(make_image(20 + i))
+        sched.step_once(mono())
+        mono.advance(0.6)
+
+    assert sched.consumer_healthy is False
+    assert w.healthy is False
+    assert hb.degraded is True
+    assert hb.camera_status() == [{"camera_id": 1, "streaming": False}]
+    details = hb.health_details()
+    assert details["consumer_healthy"] is False and details["consecutive_gpu_errors"] >= 5
+
+    # Recover -> counters reset and streaming returns True
+    fail_mode["fail"] = False
+    fb.set_frame(make_image(99))
+    sched.step_once(mono())
+    assert sched.consecutive_gpu_errors == 0
+    assert sched.consumer_healthy is True
+    assert w.healthy is True
+    assert hb.camera_status() == [{"camera_id": 1, "streaming": True}]
+
+
+def test_p1_a07_result_expiring_during_tracking_is_discarded_before_alert():
+    """P1-A07: If tracking takes longer than fixed_max_age_s, consume_detections discards the
+    stale result right before episode admission (zero alerts confirmed)."""
+    from data import Obj
+    from tracking import Tracked, TrackResult
+
+    mono = FakeClock(100.0)
+    em = RecordingEM()
+    det = FakeBatchDetector(batch_max=1)
+
+    class SlowClockTracker:
+        epoch = 0
+        stats = {}
+        def accepts(self, e, fid): return True
+        def update(self, cid, epoch, fid, now, dets, img, size):
+            mono.advance(5.0)  # exceeds fixed_max_age_s=2.5 during tracking!
+            tr = Tracked((0, 1), 0, Obj(10, 10, 40, 40, 0, 0.9), True)
+            return TrackResult(cid, epoch, fid, 0, [tr])
+
+    fb = FrameBuffer(camera_id=1, monotonic=mono)
+    w = Worker(em, 1, framebuffer=fb, recognizer=det, tracker=SlowClockTracker(),
+               runtime=default_runtime(1, kind="fixed", min_frames=1, zones=FULL_ZONE),
+               monotonic=mono, external_inference=True)
+    sched = InferenceScheduler(det, policy=Policy(fixed_max_age_s=2.5), monotonic=mono, async_post=False)
+    sched.register(w)
+    fb.set_frame(make_image(150))
+    sched.step_once(mono())
+    assert em.events == []
+    assert w.stats["stale_results"] == 1

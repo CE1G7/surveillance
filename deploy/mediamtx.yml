@@ -19,8 +19,18 @@ api: no
 metrics: no
 pprof: no
 
+# Restrict publish/read explicitly to live/stream from loopback and RFC1918 private LAN/Compose subnets.
+# Remove all_others wildcard; add user/pass credentials here if exposing beyond a trusted private VLAN.
+authInternalUsers:
+  - user: any
+    pass:
+    ips: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '::1/128']
+    permissions:
+      - action: publish
+        path: live/stream
+      - action: read
+        path: live/stream
+
 paths:
   live/stream:
-    source: publisher
-  all_others:
     source: publisher

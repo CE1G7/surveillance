@@ -108,6 +108,8 @@ def settings_from_env(environ=None) -> dict:
         batch_max=max(1, _env_int(env, "EDGE_BATCH_MAX", 4)),
         rect=rect not in ("0", "false", "no", "off"),
         require_manifest=env.get("EDGE_REQUIRE_MANIFEST", "1").strip().lower() not in ("0", "false", "no"),
+        require_publish_lock=env.get("EDGE_REQUIRE_PUBLISH_LOCK", "0").strip().lower() in ("1", "true", "yes"),
+        publish_lock_timeout_s=max(0.05, _env_float(env, "EDGE_PUBLISH_LOCK_TIMEOUT_S", 5.0)),
     )
 
 
@@ -176,15 +178,41 @@ def declared_final(metadata: dict) -> bool | None:
     return bool(metadata.get("end2end")) or args.get("nms") is True
 
 
+def _torchnms(boxes, scores, iou):
+    """Pure PyTorch NMS fallback (never re-enters torchvision.ops.nms, P1-A05)."""
+    from ultralytics.utils.nms import TorchNMS
+    return TorchNMS.nms(boxes, scores, iou)
+
+
 def _nms_boxes(boxes, scores, iou):
     try:
         import torchvision
         if boxes.device.type != "xpu":
             return torchvision.ops.nms(boxes, scores, iou)
-    except ImportError:
+    except (ImportError, NotImplementedError, RuntimeError):
         pass
-    from ultralytics.utils.nms import nms_boxes
-    return nms_boxes(boxes, scores, iou)
+    return _torchnms(boxes, scores, iou)
+
+
+def resolve_nms_backend(device, iou: float = 0.5) -> tuple[str, object]:
+    """Probe torchvision.ops.nms on ``device`` with real boxes; degrade explicitly to
+    TorchNMS.nms if unavailable or incompatible (P1-A05)."""
+    import torch
+    b = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 11.0, 11.0]], dtype=torch.float32, device=device)
+    s = torch.tensor([0.9, 0.8], dtype=torch.float32, device=device)
+    try:
+        import torchvision
+        if b.device.type != "xpu":
+            kept = torchvision.ops.nms(b, s, iou)
+            if len(kept) >= 1:
+                return "torchvision", torchvision.ops.nms
+    except (ImportError, NotImplementedError, RuntimeError) as e:
+        log.warning("inference: torchvision.ops.nms unavailable on %s (%s: %s); falling back to TorchNMS.nms",
+                    device, type(e).__name__, e)
+    kept = _torchnms(b, s, iou)
+    if len(kept) < 1:
+        raise IncompatibleModel("TorchNMS.nms probe returned empty indices on valid boxes")
+    return "torchnms", _torchnms
 
 
 def decode(out, layout: str, *, conf: float, iou: float, classes, max_det: int, nc: int, nms=None) -> list:
@@ -284,6 +312,22 @@ class Profile:
     static_hw: tuple | None = None
     hw_min: tuple | None = None
     hw_max: tuple | None = None
+
+    def __post_init__(self):
+        if self.batch_min < 1 or self.batch_opt < self.batch_min or self.batch_max < self.batch_opt:
+            raise ValueError(
+                f"invalid batch profile min={self.batch_min} opt={self.batch_opt} max={self.batch_max}"
+            )
+        if self.static_batch and not (self.batch_min == self.batch_opt == self.batch_max):
+            raise ValueError(
+                f"static batch profile requires min==opt==max, got {(self.batch_min, self.batch_opt, self.batch_max)}"
+            )
+        for label, hw in (("static_hw", self.static_hw), ("hw_min", self.hw_min), ("hw_max", self.hw_max)):
+            if hw is not None and (len(hw) != 2 or int(hw[0]) < 1 or int(hw[1]) < 1):
+                raise ValueError(f"invalid {label}={hw}")
+        if self.hw_min is not None and self.hw_max is not None:
+            if self.hw_min[0] > self.hw_max[0] or self.hw_min[1] > self.hw_max[1]:
+                raise ValueError(f"invalid spatial range hw_min={self.hw_min} > hw_max={self.hw_max}")
 
     @classmethod
     def static(cls, batch, hw):
@@ -416,25 +460,43 @@ def load_backend(path, device, half=False, batch_max=4):
 
 
 @contextlib.contextmanager
-def _publish_read_lock(engine_path: Path):
-    """Acquire a shared flock on ``<published_root>/.publish.lock`` when present so
-    engine verification/load cannot race with an atomic publication (P2-06)."""
+def _publish_read_lock(engine_path: Path, *, require_lock: bool = False, timeout_s: float = 5.0):
+    """Acquire a bounded shared flock on ``<published_root>/.publish.lock`` so engine
+    verification/load cannot race with an atomic publication (P2-06 / P2-A06).
+    Never silently skips locking when the lock file exists or is required."""
     lock_file = engine_path.resolve().parent.parent / ".publish.lock"
-    if not lock_file.exists():
+    try:
+        exists = os.path.lexists(lock_file)
+    except OSError as e:
+        raise IncompatibleModel(f"cannot inspect publish lock {lock_file}: {e}") from None
+    if not exists:
+        if require_lock:
+            raise IncompatibleModel(f"required publish lock {lock_file} is missing")
         yield
         return
     try:
         import fcntl
         fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        yield
-        return
+    except OSError as e:
+        raise IncompatibleModel(f"cannot open publish lock {lock_file}: {e}") from None
+    deadline = time.monotonic() + max(0.05, float(timeout_s))
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise IncompatibleModel(f"publish lock {lock_file} busy after {timeout_s:.1f}s") from None
+                time.sleep(0.02)
+            except OSError as e:
+                raise IncompatibleModel(f"cannot acquire publish lock {lock_file}: {e}") from None
         yield
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         finally:
             os.close(fd)
 
@@ -487,6 +549,8 @@ class Detector:
             batch_max=int(batch_max if batch_max is not None else env["batch_max"]),
             rect=bool(rect if rect is not None else env["rect"]),
             require_manifest=bool(require_manifest if require_manifest is not None else env["require_manifest"]),
+            require_publish_lock=bool(env["require_publish_lock"]),
+            publish_lock_timeout_s=float(env["publish_lock_timeout_s"]),
         )
         self.classes = None if classes is None else [int(c) for c in classes]
         self.verbose = verbose
@@ -497,6 +561,8 @@ class Detector:
         self._times = {k: deque(maxlen=SAMPLES) for k in ("pre_ms", "infer_ms", "post_ms", "call_ms")}
         self.fallback = None
         self.backend = None
+        self.nms_backend = None
+        self._nms_fn = _nms_boxes
         self._load()
 
     # --- loading ---------------------------------------------------------------------------
@@ -523,7 +589,14 @@ class Detector:
         if not path.exists():
             raise IncompatibleModel(f"{path} does not exist")
         manifest = None
-        lock_ctx = _publish_read_lock(path) if path.suffix == ".engine" else contextlib.nullcontext()
+        lock_ctx = (
+            _publish_read_lock(
+                path,
+                require_lock=self.settings["require_publish_lock"],
+                timeout_s=self.settings["publish_lock_timeout_s"],
+            )
+            if path.suffix == ".engine" else contextlib.nullcontext()
+        )
         with lock_ctx:
             if path.suffix == ".engine":
                 manifest = verify_manifest(path, require=self.settings["require_manifest"])
@@ -573,13 +646,11 @@ class Detector:
                 if self.manifest is not None and self.manifest.get("output", {}).get("layout") not in (None, self.layout):
                     raise IncompatibleModel(f"manifest declares a {self.manifest['output']['layout']} output, "
                                             f"the engine produces {self.layout}")
-                if self.layout == RAW and hasattr(out, "device"):
-                    try:
-                        import torch
-                        _nms_boxes(torch.tensor([[0.0, 0.0, 10.0, 10.0]], device=out.device),
-                                   torch.tensor([0.9], device=out.device), float(self.settings["iou"]))
-                    except Exception:
-                        pass
+                if self.layout == RAW:
+                    nms_dev = out.device if hasattr(out, "device") else "cpu"
+                    self.nms_backend, self._nms_fn = resolve_nms_backend(nms_dev, float(self.settings["iou"]))
+                else:
+                    self.nms_backend, self._nms_fn = "none", None
         backend.synchronize()
         log.info("inference: %s loaded (%s, %s output, input %s, profile %s, conf %.2f, classes %s)%s",
                  path, getattr(backend, "format", "?"), self.layout, list(self.imgsz), profile.to_dict(),
@@ -674,7 +745,16 @@ class Detector:
 
     def _counting_nms(self, boxes, scores, iou):
         self.stats["nms_calls"] += 1
-        return _nms_boxes(boxes, scores, iou)
+        fn = self._nms_fn or _nms_boxes
+        try:
+            return fn(boxes, scores, iou)
+        except (ImportError, NotImplementedError, RuntimeError) as e:
+            if fn is _torchnms:
+                raise
+            log.warning("inference: NMS backend %r failed at runtime (%s: %s); switching to TorchNMS.nms",
+                        self.nms_backend, type(e).__name__, e)
+            self.nms_backend, self._nms_fn = "torchnms", _torchnms
+            return _torchnms(boxes, scores, iou)
 
     # --- compatible single-image interface -----------------------------------------------------
 
@@ -695,8 +775,8 @@ class Detector:
     # --- reporting -------------------------------------------------------------------------------
 
     def info(self) -> dict:
-        d = dict(model=str(self.path), layout=self.layout, imgsz=list(self.imgsz), nc=self.nc,
-                 classes=self.classes, conf=self.settings["conf"], iou=self.settings["iou"],
+        d = dict(model=str(self.path), layout=self.layout, nms_backend=self.nms_backend, imgsz=list(self.imgsz),
+                 nc=self.nc, classes=self.classes, conf=self.settings["conf"], iou=self.settings["iou"],
                  max_det=self.settings["max_det"], rect=self.settings["rect"] and self.profile.static_hw is None,
                  profile=self.profile.to_dict(), fallback=self.fallback,
                  manifest=None if self.manifest is None else self.manifest.get("name"))
@@ -713,6 +793,7 @@ class Detector:
             return dict(n=len(a), p50=float(np.percentile(a, 50)), p95=float(np.percentile(a, 95)), max=float(a.max()))
         with self._lock:
             return dict(self.stats, fallback=bool(self.fallback), layout=self.layout,
+                        nms_backend=self.nms_backend,
                         **{k: pct(list(v)) for k, v in self._times.items()})
 
 

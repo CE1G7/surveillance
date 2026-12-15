@@ -619,3 +619,165 @@ def test_p1_18_concurrent_identical_publications_publish_once_and_reuse(tmp_path
     dest = out / m["name"]
     assert results == [dest] * 4 and len(copies) == 1 and holds(dest, ma)   # one publication, three reuses
     assert not list(out.glob(".staging-*"))
+
+
+def test_p1_a08_calibration_rejects_copies_hardlinks_symlinks_sequences_and_bad_audit(tmp_path):
+    """P1-A08: Detect byte-identical copies, hardlinks, symlinked val.txt, VisDrone sequence
+    overlap and incomplete/foreign calibration audits (while supporting drop_last)."""
+    import os
+
+    # 1) Byte-identical copy of a validation image -> rejected
+    d1 = tmp_path / "copy_case"
+    (d1 / "images" / "val").mkdir(parents=True)
+    (d1 / "images" / "calibration").mkdir(parents=True)
+    (d1 / "images" / "val" / "a.jpg").write_bytes(b"identical-image-payload-123")
+    (d1 / "images" / "calibration" / "renamed.jpg").write_bytes(b"identical-image-payload-123")
+    (d1 / "calibration.yaml").write_text(f"path: {d1}\ntrain: images/calibration\nval: images/calibration\n")
+    with pytest.raises(ex.PolicyError, match="byte-identical"):
+        ex.calibration_hash(d1 / "calibration.yaml", forbidden=())
+
+    # 2) Hardlink of a validation image -> rejected
+    d2 = tmp_path / "hardlink_case"
+    (d2 / "images" / "val").mkdir(parents=True)
+    (d2 / "images" / "calibration").mkdir(parents=True)
+    v2 = d2 / "images" / "val" / "v.jpg"
+    v2.write_bytes(b"hardlink-payload")
+    os.link(v2, d2 / "images" / "calibration" / "c.jpg")
+    (d2 / "calibration.yaml").write_text(f"path: {d2}\ntrain: images/calibration\nval: images/calibration\n")
+    with pytest.raises(ex.PolicyError, match="hardlink"):
+        ex.calibration_hash(d2 / "calibration.yaml", forbidden=())
+
+    # 3) Symlink val.txt -> calibration.txt -> rejected
+    d3 = tmp_path / "symlink_case"
+    (d3 / "images" / "calibration").mkdir(parents=True)
+    c3 = d3 / "images" / "calibration" / "c.jpg"
+    c3.write_bytes(b"unique-bytes")
+    cal_txt = d3 / "calibration.txt"
+    cal_txt.write_text(f"{c3}\n")
+    (d3 / "val.txt").symlink_to(cal_txt)
+    (d3 / "calibration.yaml").write_text(f"path: {d3}\ntrain: calibration.txt\nval: calibration.txt\n")
+    with pytest.raises(ex.PolicyError, match="matches validation/test"):
+        ex.calibration_hash(d3 / "calibration.yaml", forbidden=())
+
+    # 4) VisDrone sequence overlap -> rejected
+    d4 = tmp_path / "seq_case"
+    (d4 / "images" / "val").mkdir(parents=True)
+    (d4 / "images" / "calibration").mkdir(parents=True)
+    (d4 / "images" / "val" / "0000001_00001_d_0000001.jpg").write_bytes(b"frame-1")
+    (d4 / "images" / "calibration" / "0000001_00002_d_0000002.jpg").write_bytes(b"frame-2")
+    (d4 / "calibration.yaml").write_text(f"path: {d4}\ntrain: images/calibration\nval: images/calibration\n")
+    with pytest.raises(ex.PolicyError, match="sequence"):
+        ex.calibration_hash(d4 / "calibration.yaml", forbidden=())
+
+    # 5) validate_calibration_audit: accepts drop_last when batch_size=4, rejects foreign or 0 consumed
+    d5 = tmp_path / "ok_case"
+    (d5 / "images" / "calibration").mkdir(parents=True)
+    imgs = []
+    for i in range(5):
+        p = d5 / "images" / "calibration" / f"img_{i}.jpg"
+        p.write_bytes(f"unique-{i}".encode())
+        imgs.append(str(p.resolve()))
+    (d5 / "calibration.yaml").write_text(f"path: {d5}\ntrain: images/calibration\nval: images/calibration\n")
+    cal = ex.calibration_hash(d5 / "calibration.yaml", forbidden=())
+    # batch_size=4 with 5 images -> drop_last consumes 4 images (valid!)
+    ex.validate_calibration_audit(cal, {
+        "dataset_paths_sha256": cal["paths_sha256"],
+        "batch_size": 4,
+        "fraction": 1.0,
+        "unique_images_consumed": 4,
+        "consumed_paths": imgs[:4],
+    }, batch_size=4)
+    # Foreign image consumed -> rejected
+    with pytest.raises(RuntimeError, match="unexpected image"):
+        ex.validate_calibration_audit(cal, {
+            "dataset_paths_sha256": cal["paths_sha256"],
+            "batch_size": 1,
+            "fraction": 1.0,
+            "unique_images_consumed": 5,
+            "consumed_paths": imgs[:4] + ["/tmp/foreign.jpg"],
+            "consumed_paths_sha256": cal["paths_sha256"],
+        }, batch_size=1)
+    # 0 images consumed -> rejected
+    with pytest.raises(RuntimeError, match="0 images"):
+        ex.validate_calibration_audit(cal, {
+            "dataset_paths_sha256": cal["paths_sha256"],
+            "unique_images_consumed": 0,
+        })
+
+
+def test_p2_a04_concurrent_failing_exports_restore_global_symbols(tmp_path, monkeypatch):
+    """P2-A04: Concurrent ultralytics_export() calls failing with exceptions must not leave
+    Exporter.get_int8_calibration_dataloader or torch2onnx monkey-patched."""
+    import sys
+    import types
+
+    class FakeExporter:
+        @staticmethod
+        def get_int8_calibration_dataloader(self, prefix=""):
+            return "ORIG_LOADER"
+
+    def orig_t2o(*a, **k):
+        return "ORIG_T2O"
+
+    class FakeYOLO:
+        def __init__(self, path):
+            self.path = path
+        def export(self, **kw):
+            import time
+            time.sleep(0.05)
+            raise RuntimeError("boom export")
+
+    fake_ultra = types.ModuleType("ultralytics")
+    fake_ultra.YOLO = FakeYOLO
+    fake_eng = types.ModuleType("ultralytics.engine")
+    fake_exporter_mod = types.ModuleType("ultralytics.engine.exporter")
+    fake_exporter_mod.Exporter = FakeExporter
+    fake_utils = types.ModuleType("ultralytics.utils")
+    fake_utils_exp = types.ModuleType("ultralytics.utils.export")
+    fake_export_eng = types.ModuleType("ultralytics.utils.export.engine")
+    fake_export_eng.torch2onnx = orig_t2o
+
+    for name, mod in [
+        ("ultralytics", fake_ultra),
+        ("ultralytics.engine", fake_eng),
+        ("ultralytics.engine.exporter", fake_exporter_mod),
+        ("ultralytics.utils", fake_utils),
+        ("ultralytics.utils.export", fake_utils_exp),
+        ("ultralytics.utils.export.engine", fake_export_eng),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    w = tmp_path / "w.pt"
+    w.write_bytes(b"pt")
+    errs = []
+
+    def worker():
+        try:
+            ex.ultralytics_export(w, _calib_audit={}, _dynamic_batch_only=True, quantize=8, dynamic=True)
+        except RuntimeError as e:
+            errs.append(str(e))
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start(); t2.start()
+    t1.join(5); t2.join(5)
+    assert len(errs) == 2
+    assert FakeExporter.get_int8_calibration_dataloader is FakeExporter.get_int8_calibration_dataloader
+    assert FakeExporter.get_int8_calibration_dataloader(None) == "ORIG_LOADER"
+    assert fake_export_eng.torch2onnx is orig_t2o
+
+
+def test_p2_a05_cli_and_inspection_reject_invalid_batch_and_dynamic_batch_only(tmp_path):
+    """P2-A05: --batch 0 is rejected, --dynamic-batch-only requires --dynamic, and
+    validate_inspection rejects variable spatial dims when dynamic_batch_only=True."""
+    w = source_weights(tmp_path)
+    with pytest.raises(SystemExit):
+        ex.cli(["--weights", str(w), "--batch", "0"])
+    with pytest.raises(SystemExit):
+        ex.cli(["--weights", str(w), "--dynamic-batch-only"])
+
+    prof_var = [[1, 3, 640, 640], [2, 3, 1280, 1280], [4, 3, 1280, 1280]]
+    insp_var = inspection((-1, 84, -1), in_shape=(-1, 3, -1, -1), dynamic=True, profile=prof_var)
+    with pytest.raises(ValueError, match="locked spatial"):
+        ex.validate_inspection(insp_var, policy=ex.resolve_policy(16, None), imgsz=1280,
+                               batch=4, dynamic=True, dynamic_batch_only=True)

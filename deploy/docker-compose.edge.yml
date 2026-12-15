@@ -9,8 +9,9 @@ services:
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
     ports:
-      # Only expose drone RTMP ingest to the LAN; RTSP (:8554) stays internal to the Compose network.
-      - "1935:1935"
+      # Bind RTMP ingest explicitly to loopback by default; set MEDIAMTX_BIND_ADDR=<jetson-lan-ip>
+      # to accept drone RTMP on the LAN. RTSP (:8554) stays internal to the Compose network.
+      - "${MEDIAMTX_BIND_ADDR:-127.0.0.1}:1935:1935"
     restart: unless-stopped
 
   edge:
@@ -32,6 +33,7 @@ services:
       ENCODER_GST_MUX: "auto"
       EDGE_MODEL_PATH: "${EDGE_MODEL_PATH:-/engines/best_fp16_1280_b4_dyn_nmsext_01317160b402/model.engine}"
       EDGE_REQUIRE_MANIFEST: "1"
+      EDGE_REQUIRE_PUBLISH_LOCK: "1"
       EVENT_BUFFER_DIR: "/state/event_buffer"
       EDGE_CONFIG_CACHE: "/state/config/config.json"
       EDGE_STOP_TIMEOUT_S: "8"

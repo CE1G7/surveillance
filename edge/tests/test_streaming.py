@@ -203,3 +203,165 @@ def test_fixed_camera_disconnect_does_not_block_sibling_camera():
     finally:
         assert bad_cap.stop(timeout=2)
         assert good_cap.stop(timeout=2)
+
+
+def test_p1_a02_stop_prevents_publishing_frame_after_unblocked_read():
+    """P1-A02: Unblocking read() after stop() must never publish another frame to FrameBuffer."""
+    in_read = threading.Event()
+    release_read = threading.Event()
+
+    class BlockingSource:
+        fps = 10.0
+        def read(self):
+            in_read.set()
+            release_read.wait(timeout=3.0)
+            return make_image(70), 0.1
+        def close(self):
+            pass
+
+    fb = FrameBuffer(camera_id=1)
+    cap = StreamCapture(fb, "rtsp://cam/1", opener=lambda u, o, t: BlockingSource())
+    cap.start()
+    assert in_read.wait(timeout=2.0)
+    assert cap.stop(timeout=0.05) is False  # thread still blocked in read()
+    release_read.set()
+    cap.thread.join(timeout=2.0)
+    assert fb.stats["frames"] == 0  # never published after stop()!
+
+
+def test_p1_a04_stale_watchdog_invalidates_epoch_and_fires_on_disconnect_once():
+    """P1-A04: When a connected source stops producing frames past stale_timeout_s while
+    blocked inside read(), the watchdog transitions state to 'stale', bumps epoch, and
+    calls on_disconnect('stale') exactly once without closing the container cross-thread."""
+    release_block = threading.Event()
+    closed_threads = []
+    run_threads = []
+
+    class HangingAfterOneFrame:
+        fps = 10.0
+        def __init__(self):
+            self.n = 0
+        def read(self):
+            run_threads.append(threading.current_thread().ident)
+            self.n += 1
+            if self.n == 1:
+                return make_image(50), 0.0
+            release_block.wait(timeout=3.0)
+            return None
+        def close(self):
+            closed_threads.append(threading.current_thread().ident)
+
+    fb = FrameBuffer(camera_id=2)
+    reasons = []
+    cap = StreamCapture(
+        fb, "rtsp://cam/2",
+        stale_timeout_s=0.2,
+        backoff_initial_s=0.5,
+        on_disconnect=reasons.append,
+        opener=lambda u, o, t: HangingAfterOneFrame(),
+    )
+    cap.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not cap.streaming:
+            time.sleep(0.01)
+        assert cap.streaming is True
+        epoch_connected = fb.epoch
+
+        # Wait past stale_timeout_s (0.2 s) while read() is STILL blocked
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and cap.state != "stale":
+            time.sleep(0.02)
+        assert cap.state == "stale"
+        assert cap.streaming is False
+        assert fb.epoch > epoch_connected
+        assert cap.stats["disconnects"] == 1
+        assert reasons == ["stale"]
+
+        # Release blocked read(): owner thread closes container, NO duplicate on_disconnect!
+        release_block.set()
+        time.sleep(0.1)
+        assert reasons == ["stale"]
+        assert cap.stats["disconnects"] == 1
+    finally:
+        release_block.set()
+        assert cap.stop(timeout=2.0)
+    assert closed_threads and all(tid == run_threads[0] for tid in closed_threads)
+
+
+def test_p1_a10_credentials_and_tokens_redacted_from_logs_and_metrics(caplog):
+    """P1-A10: RTSP credentials and query tokens must never appear in metrics or logs."""
+    from streaming import redact_url
+
+    secret_url = "rtsp://admin:SuperSecret99@10.0.0.5:554/live/ch1?token=TokSecretXYZ#frag"
+    assert redact_url(secret_url) == "rtsp://10.0.0.5:554/live/ch1"
+
+    fb = FrameBuffer(camera_id=3)
+    calls = {"n": 0}
+
+    def fail_opener(u, o, t):
+        calls["n"] += 1
+        raise RuntimeError(f"failed opening {u}")
+
+    cap = StreamCapture(fb, secret_url, backoff_initial_s=0.5, opener=fail_opener)
+    with caplog.at_level("INFO"):
+        cap.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and calls["n"] < 1:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        cap.stop(timeout=2.0)
+
+    m = cap.metrics()
+    blob = str(m) + "\n" + "\n".join(r.getMessage() for r in caplog.records)
+    assert "SuperSecret99" not in blob
+    assert "TokSecretXYZ" not in blob
+    assert "admin:" not in blob
+    assert m["url"] == "rtsp://10.0.0.5:554/live/ch1"
+
+
+def test_p2_a03_default_rtsp_port_invalid_port_and_wildcard_listen_conflict(monkeypatch):
+    """P2-A03: Default RTSP port is 554 (not 8554), invalid port returns invalid_url without
+    raising ValueError, and 0.0.0.0:1935 conflicts with 127.0.0.1:1935."""
+    import socket
+    from streaming import ListenConflictError, probe_server
+
+    probed = []
+
+    class _DummySock:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    def fake_connect(addr, timeout=None):
+        probed.append(addr)
+        return _DummySock()
+
+    monkeypatch.setattr(socket, "create_connection", fake_connect)
+    assert probe_server("rtsp://cam.local/stream") == (True, None)
+    assert probed == [("cam.local", 554)]
+
+    # Invalid port returns (False, "invalid_url") cleanly
+    assert probe_server("rtsp://cam.local:99999/stream") == (False, "invalid_url")
+    assert probe_server("rtsp://cam.local:notaport/stream") == (False, "invalid_url")
+
+    # Wildcard 0.0.0.0:1935 conflicts with 127.0.0.1:1935
+    fb1, fb2 = FrameBuffer(camera_id=10), FrameBuffer(camera_id=11)
+    gate = threading.Event()
+
+    class WaitSource:
+        fps = 10.0
+        def read(self):
+            gate.wait(timeout=2.0)
+            return None
+        def close(self):
+            pass
+
+    c1 = StreamCapture(fb1, "rtmp://0.0.0.0:1935/live/stream", listen=True, opener=lambda u, o, t: WaitSource())
+    c2 = StreamCapture(fb2, "rtmp://127.0.0.1:1935/live/stream", listen=True, opener=lambda u, o, t: WaitSource())
+    c1.start()
+    try:
+        with pytest.raises(ListenConflictError):
+            c2.start()
+    finally:
+        gate.set()
+        assert c1.stop(timeout=2.0)

@@ -80,7 +80,8 @@ def test_p2_04_shutdown_bounded_under_blocked_rtsp_encoder_and_http_then_reconci
             enc_release.wait(timeout=5.0)
             raise RuntimeError("encoder interrupted")
 
-    em = EventManager(eb, hb, backends=[_SlowEncoder()], post_empty_s=0.05, result_wait_s=0.05)
+    em = EventManager(eb, hb, backends=[_SlowEncoder()], post_empty_s=0.05, result_wait_s=0.05,
+                      encode_backoff_s=0.05)
     em.start()
     emitter = EventEmitter(api, eb, idle_s=0.05)
     emitter.start()
@@ -133,17 +134,24 @@ def test_p2_04_shutdown_bounded_under_blocked_rtsp_encoder_and_http_then_reconci
 
     # Run bounded shutdown (budget = 1.2s total, well below blocked captures/encoder/HTTP!)
     t0 = time.monotonic()
-    shutdown(sup, em, emitter, timeout=1.2, heartbeat=hb, scheduler=sched, api=api)
+    clean = shutdown(sup, em, emitter, timeout=1.2, heartbeat=hb, scheduler=sched, api=api)
     elapsed = time.monotonic() - t0
-    enc_release.set()
-    unblock_rtsp.set()
-    unblock_http.set()
 
     # Parallel stop_all + single deadline keeps total elapsed strictly bounded near budget!
+    assert clean is False
     assert elapsed < 2.2
     assert all(c.stop_called.is_set() for c in caps)
     assert w1.fenced and w2.fenced
     assert sched.camera_ids() == []
+
+    # Release blocked stubs AND wait for the old process's threads to fully exit before
+    # simulating the next process startup on the same EventBuffer directory (P2-A07).
+    enc_release.set()
+    unblock_rtsp.set()
+    unblock_http.set()
+    assert em.stop(timeout=3.0)
+    assert emitter.stop(timeout=3.0)
+    assert w1.stop(timeout=2.0) and w2.stop(timeout=2.0)
 
     # Next startup while API is STILL offline: EventBuffer reconciles the persisted entry
     eb2 = EventBuffer(buf_dir)
@@ -151,18 +159,25 @@ def test_p2_04_shutdown_bounded_under_blocked_rtsp_encoder_and_http_then_reconci
     st = eb2.state(uid)
     assert st["alert"] == "pending"  # never lost, ready to retry once API returns
     # Seal/reconcile locally with real libx264 encoder even while API stays offline
-    em2 = EventManager(eb2, hb)
+    em2 = EventManager(eb2, hb, post_empty_s=0.05, result_wait_s=0.05, encode_backoff_s=0.05)
     em2.start()
     try:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             cur = eb2.state(uid)
-            if cur.get("clip") in ("ready", "none") or cur.get("recording") == "done":
+            if cur.get("recording") in ("ready", "partial"):
                 break
             time.sleep(0.05)
-        assert eb2.state(uid)["alert"] == "pending"
+        final_state = eb2.state(uid)
+        assert final_state["alert"] == "pending"
+        assert final_state["recording"] in ("ready", "partial")
+        assert final_state["upload"] == "waiting"  # awaits alert confirmation once API returns
+        clip_path = buf_dir / str(uid) / "clip.mp4"
+        assert clip_path.exists() and clip_path.stat().st_size > 0
+        from encoder import validate_mp4
+        assert validate_mp4(clip_path)["frames"] >= 1
     finally:
-        em2.stop(timeout=3.0)
+        assert em2.stop(timeout=3.0)
 
 
 def test_p2_04_edge_api_cancel_interrupts_retry_sleep_immediately():
@@ -264,6 +279,279 @@ def test_jetson_packaging_files_and_dockerignore_hygiene():
     ignore = (REPO / "edge" / ".dockerignore").read_text().splitlines()
     for must_ignore in (".env", "tests/", "tools/", "/models/", "engines/", "event_buffer/", "*.engine", "*.onnx"):
         assert must_ignore in ignore
+
+    # P2-A08: compose binds RTMP to loopback by default & requires publish lock; MediaMTX has no all_others wildcard
+    import yaml
+    compose = (REPO / "deploy" / "docker-compose.edge.yml").read_text()
+    assert "${MEDIAMTX_BIND_ADDR:-127.0.0.1}:1935:1935" in compose
+    assert 'EDGE_REQUIRE_PUBLISH_LOCK: "1"' in compose
+    mtx_cfg = yaml.safe_load((REPO / "deploy" / "mediamtx.yml").read_text())
+    assert list(mtx_cfg["paths"].keys()) == ["live/stream"]
+    assert "all_others" not in mtx_cfg["paths"]
+    assert mtx_cfg.get("authInternalUsers")
+
+
+def test_p1_a01_single_stuck_tracker_shutdown_respects_budget_and_busy_supervisor_lock():
+    """P1-A01: Even with a single external_inference camera whose tracker holds _lock for 5s,
+    shutdown() and supervisor.stop_all() must exit strictly within budget (and not block on _lock)."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _EM:
+        def confirm(self, *a, **k): return object()
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+        def stop(self, timeout=1.0): return True
+
+    class _Tracker:
+        epoch = 0
+        stats = {}
+        def accepts(self, e, fid): return True
+        def update(self, *a, **k):
+            entered.set()
+            release.wait(timeout=5.0)
+            return None
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+        def predict_batch(self, imgs):
+            return [Detections([[10, 10, 40, 40]], [0.9], [0]) for _ in imgs]
+
+    fb = FrameBuffer(camera_id=1)
+    fb.set_frame(make_image(40))
+    em = _EM()
+    w = Worker(em, 1, framebuffer=fb, recognizer=_Det(), tracker=_Tracker(),
+               runtime=default_runtime(1, min_frames=1), external_inference=True)
+    sched = InferenceScheduler(_Det(), async_post=True)
+    sched.register(w)
+    sched.step_once()
+    assert entered.wait(timeout=2.0)
+
+    sup = CameraSupervisor(lambda rt, src: None, None, scheduler=sched)
+    sup.workers = {1: w}
+    sup.sources = {1: ("rtsp", "fixed", "rtsp://1")}
+
+    t0 = time.monotonic()
+    clean = shutdown(sup, em, _EM(), timeout=0.6, scheduler=sched)
+    elapsed = time.monotonic() - t0
+    release.set()
+    sched.stop(timeout=2.0)
+    assert clean is False
+    assert elapsed < 1.3
+    assert w.fenced
+
+    # Also verify supervisor.stop_all() does not hang indefinitely when supervisor._lock is held
+    sup2 = CameraSupervisor(lambda rt, src: None, None)
+    sup2.workers = {1: w}
+    sup2._lock.acquire()
+    try:
+        t1 = time.monotonic()
+        ok = sup2.stop_all(timeout=0.2)
+        dt = time.monotonic() - t1
+    finally:
+        sup2._lock.release()
+    assert ok is False and dt < 0.6
+
+
+def test_p1_a02_worker_stop_propagates_capture_false_and_keeps_supervisor_draining():
+    """P1-A02: If capture.stop() returns False, Worker.stop() returns False and
+    CameraSupervisor keeps the worker in draining without starting a replacement."""
+    from config import parse_config
+
+    unblock = threading.Event()
+    fb = FrameBuffer(camera_id=1)
+    cap = BlockedCapture(unblock)
+
+    class _EM:
+        def confirm(self, *a, **k): return object()
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+
+    created = []
+
+    def factory(rt, src):
+        w = Worker(_EM(), rt.camera.id, capture=cap, framebuffer=fb, recognizer=_Det(),
+                   runtime=rt, external_inference=True)
+        created.append((rt.camera.id, src))
+        return w
+
+    sup = CameraSupervisor(factory, None, serve_fixed=True, stop_timeout=0.1)
+    cfg1 = parse_config({
+        "version": 1,
+        "cameras": [{"id": 1, "name": "C1", "kind": "fixed", "area_id": 1, "enabled": True,
+                     "rtsp_url": "rtsp://host/a", "stream_path": "camera-1", "zones": []}],
+        "detection": {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1},
+        "retention_days": 90,
+    })
+    assert sup.apply(cfg1) is True
+    assert len(created) == 1
+
+    # Change source URL while capture.stop() is stuck -> old worker stays draining, NO replacement started
+    cfg2 = parse_config({
+        "version": 2,
+        "cameras": [{"id": 1, "name": "C1", "kind": "fixed", "area_id": 1, "enabled": True,
+                     "rtsp_url": "rtsp://host/b", "stream_path": "camera-1", "zones": []}],
+        "detection": {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1},
+        "retention_days": 90,
+    })
+    assert sup.apply(cfg2) is False
+    assert 1 in sup.draining
+    assert len(created) == 1  # never started a replacement prematurely
+
+    # Unblock capture -> retry apply completes drain and starts replacement cleanly
+    unblock.set()
+    assert sup.apply(cfg2) is True
+    assert 1 not in sup.draining and len(created) == 2
+    assert sup.stop_all(timeout=1.0)
+
+
+def test_p1_a03_removal_fences_before_unregister_preventing_late_alert():
+    """P1-A03: Removing a camera fences the worker BEFORE waiting on scheduler.unregister(),
+    so unblocking tracking cannot confirm an alert after removal begins."""
+    from config import parse_config
+    from tracking import Tracked, TrackResult
+
+    in_tracker = threading.Event()
+    release_tracker = threading.Event()
+    alerts = []
+
+    class _EM:
+        def confirm(self, cid, fb, frames, *, admit=None, admit_lock=None, **kw):
+            if admit is not None and not admit():
+                return None
+            alerts.append(cid)
+            return object()
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+
+    class _SlowTracker:
+        epoch = 0
+        stats = {}
+        def accepts(self, e, fid): return True
+        def update(self, cid, epoch, fid, now, dets, img, size):
+            in_tracker.set()
+            release_tracker.wait(timeout=5.0)
+            tr = Tracked((0, 1), 0, Obj(10, 10, 40, 40, 0, 0.9), True)
+            return TrackResult(cid, epoch, fid, 0, [tr])
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+        def predict_batch(self, imgs):
+            return [Detections([[10, 10, 40, 40]], [0.9], [0]) for _ in imgs]
+
+    fb = FrameBuffer(camera_id=1)
+    sched = InferenceScheduler(_Det(), async_post=True)
+
+    def factory(rt, src):
+        return Worker(_EM(), rt.camera.id, framebuffer=fb, recognizer=_Det(), tracker=_SlowTracker(),
+                      runtime=rt, external_inference=True)
+
+    sup = CameraSupervisor(factory, None, serve_fixed=True, scheduler=sched, stop_timeout=1.0)
+    cfg1 = parse_config({
+        "version": 1,
+        "cameras": [{"id": 1, "name": "C1", "kind": "fixed", "area_id": 1, "enabled": True,
+                     "rtsp_url": "rtsp://host/a", "stream_path": "camera-1",
+                     "zones": [{"id": "z1", "name": "Z", "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]]}]}],
+        "detection": {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1},
+        "retention_days": 90,
+    })
+    assert sup.apply(cfg1) is True
+    fb.set_frame(make_image(50))
+    sched.step_once()
+    assert in_tracker.wait(timeout=2.0)
+
+    # Start removing cam 1 on another thread; wait briefly until worker is fenced, then release tracker
+    w = sup.workers[1]
+    cfg2 = parse_config({
+        "version": 2,
+        "cameras": [],
+        "detection": {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1},
+        "retention_days": 90,
+    })
+    removed = threading.Event()
+    threading.Thread(target=lambda: (sup.apply(cfg2), removed.set()), daemon=True).start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not w.fenced:
+        time.sleep(0.01)
+    assert w.fenced  # fenced BEFORE unregister finishes waiting on tracker!
+    release_tracker.set()
+    assert removed.wait(timeout=3.0)
+    assert alerts == []  # zero alerts confirmed after removal started
+    sched.stop(timeout=2.0)
+
+
+def test_p2_a06_publish_lock_permission_missing_and_timeout_trigger_fallback(tmp_path, monkeypatch):
+    """P2-A06: Inaccessible/missing (when required) or timed-out .publish.lock never skips
+    locking silently; Detector activates explicit fallback cleanly."""
+    import inference
+
+    pub = tmp_path / "published"
+    eng_dir = pub / "demo_engine"
+    eng_dir.mkdir(parents=True)
+    engine = eng_dir / "model.engine"
+    engine.write_bytes(b"valid-engine")
+    (eng_dir / "model.engine.json").write_text(json.dumps({
+        "name": "demo_engine",
+        "engine": {"sha256": inference.sha256_file(engine)},
+        "validation": {"passed": True},
+        "output": {"layout": "raw"},
+        "model": {"nc": 1},
+        "policy": {"quantize": 16, "nms": None},
+        "input": {"shape": [1, 3, 128, 128]},
+    }))
+    fallback = tmp_path / "yolo26m.pt"
+    fallback.write_bytes(b"pt-fallback")
+
+    class FakeBackend:
+        format = "pt"
+        names = {0: "person"}
+        task = "detect"
+        stride = 32
+        profile = Profile.dynamic(1, 1, 1)
+        declared_final = False
+        def prepare(self, x): return x
+        def __call__(self, x):
+            import numpy as np
+            return np.zeros((x.shape[0], 5, 8400), dtype=np.float32)
+        def synchronize(self): pass
+
+    # 1) Missing lock when EDGE_REQUIRE_PUBLISH_LOCK=1 -> explicit fallback
+    det1 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
+                    loader=lambda *a: FakeBackend(),
+                    environ={"EDGE_REQUIRE_PUBLISH_LOCK": "1"})
+    assert det1.fallback is not None and "publish lock" in det1.fallback["reason"]
+
+    # 2) Existing lock with PermissionError -> explicit fallback (even with require_lock=0)
+    lock_path = pub / ".publish.lock"
+    lock_path.write_bytes(b"")
+    real_open = os.open
+
+    def deny_lock(p, *a, **k):
+        if Path(p) == lock_path:
+            raise PermissionError("permission denied")
+        return real_open(p, *a, **k)
+
+    monkeypatch.setattr(os, "open", deny_lock)
+    det2 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
+                    loader=lambda *a: FakeBackend(),
+                    environ={"EDGE_REQUIRE_PUBLISH_LOCK": "0"})
+    assert det2.fallback is not None and "publish lock" in det2.fallback["reason"]
+    monkeypatch.undo()
+
+    # 3) Held exclusive lock exceeding timeout -> explicit fallback
+    fd = os.open(lock_path, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        det3 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
+                        loader=lambda *a: FakeBackend(),
+                        environ={"EDGE_PUBLISH_LOCK_TIMEOUT_S": "0.1"})
+        assert det3.fallback is not None and "busy" in det3.fallback["reason"]
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
     compose = (REPO / "deploy" / "docker-compose.edge.yml").read_text()
     assert "bluenviron/mediamtx:1@sha256:" in compose

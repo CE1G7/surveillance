@@ -28,6 +28,7 @@ already-analysed frame (P1-12):
     overflow, camera unregistered), queue wait, per-camera achieved vs target fps,
     and explicit ``overloaded`` / per-camera degradation flags.
 """
+import inspect
 import logging
 import os
 import queue
@@ -84,7 +85,10 @@ class _CameraSlot:
         self.kind = getattr(worker, "kind", "fixed")
         self.policy = policy
         self.next_due = now
+        self.registered_at = now
+        self.first_available_at = None
         self.last_dispatched_at = None
+        self.last_completed_at = None
         self.last_dispatched_key = None  # (epoch, frame_id)
         self.last_processed_key = None   # (epoch, frame_id)
         self.target_fps = policy.drone_fps if self.kind == "drone" else policy.fixed_base_fps
@@ -94,6 +98,9 @@ class _CameraSlot:
         self._cv = threading.Condition(self._lock)
         self._queue: deque = deque()
         self._closed = False
+        self.post_consecutive_errors = 0
+        self.post_fatal = None
+        self._accepts_deadline = self._supports_deadline(worker)
         self._samples_analysed: deque = deque(maxlen=120)
         self._queue_wait_ms: deque = deque(maxlen=512)
         self._e2e_ms: deque = deque(maxlen=512)
@@ -114,6 +121,17 @@ class _CameraSlot:
                 target=self._post_loop, name=f"post-{self.camera_id}", daemon=True
             )
             self._thread.start()
+
+    @staticmethod
+    def _supports_deadline(worker) -> bool:
+        fn = getattr(worker, "consume_detections", None)
+        if fn is None:
+            return False
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "deadline" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     def enqueue_result(self, frame, detections, enqueued_mono: float):
         """Hand a GPU result to this camera's ordered tracking/episode worker."""
@@ -144,6 +162,8 @@ class _CameraSlot:
         mono_fn = getattr(self.worker, "monotonic", time.monotonic)
         t_now = mono_fn() if now is None else now
         meta = getattr(frame, "meta", None)
+        max_age = self.policy.drone_max_age_s if self.kind == "drone" else self.policy.fixed_max_age_s
+        deadline = None
         if meta is not None:
             key = (meta.stream_epoch, meta.frame_id)
             fb = self.worker.framebuffer
@@ -151,7 +171,7 @@ class _CameraSlot:
                 with self._lock:
                     self.stats["discarded_stale_epoch"] += 1
                 return
-            max_age = self.policy.drone_max_age_s if self.kind == "drone" else self.policy.fixed_max_age_s
+            deadline = meta.captured_mono + max_age
             if (t_now - meta.captured_mono) > max_age:
                 with self._lock:
                     self.stats["discarded_stale_age"] += 1
@@ -166,14 +186,20 @@ class _CameraSlot:
                     return
                 self.last_processed_key = key
         try:
-            self.worker.consume_detections(frame, detections)
+            if self._accepts_deadline:
+                self.worker.consume_detections(frame, detections, deadline=deadline)
+            else:
+                self.worker.consume_detections(frame, detections)
         except Exception:
             with self._lock:
                 self.stats["post_errors"] += 1
+                self.post_consecutive_errors += 1
             log.exception("camera %s: post-inference delivery failed", self.camera_id)
             return
         done_mono = mono_fn() if now is None else now
         with self._lock:
+            self.post_consecutive_errors = 0
+            self.last_completed_at = done_mono
             self.stats["completed"] += 1
             self._samples_analysed.append(done_mono)
             self._queue_wait_ms.append(max(0.0, (t_now - enqueued_mono) * 1000.0))
@@ -181,15 +207,21 @@ class _CameraSlot:
                 self._e2e_ms.append(max(0.0, (done_mono - meta.captured_mono) * 1000.0))
 
     def _post_loop(self):
-        while True:
-            if not self.drain_one(block=True, timeout=TICK_INTERVAL_S):
-                with self._cv:
-                    if self._closed and not self._queue:
-                        break
-                try:
-                    self.worker.tick()
-                except Exception:
-                    log.exception("camera %s: timer tick failed", self.camera_id)
+        try:
+            while True:
+                if not self.drain_one(block=True, timeout=TICK_INTERVAL_S):
+                    with self._cv:
+                        if self._closed and not self._queue:
+                            break
+                    try:
+                        self.worker.tick()
+                    except Exception:
+                        log.exception("camera %s: timer tick failed", self.camera_id)
+        except BaseException as e:
+            with self._lock:
+                self.post_fatal = f"{type(e).__name__}: {e}"[:200]
+            log.critical("camera %s: post-inference loop died (%s)", self.camera_id, self.post_fatal)
+            raise
 
     def close(self, timeout: float = 2.0) -> bool:
         with self._cv:
@@ -212,7 +244,39 @@ class _CameraSlot:
         with self._lock:
             return self._achieved_fps_locked(now, window_s)
 
-    def metrics(self, now: float) -> dict:
+    def post_healthy(self, max_errors: int = 5) -> bool:
+        with self._lock:
+            if self.post_fatal is not None or self.post_consecutive_errors >= max_errors:
+                return False
+            if self._thread is not None and self._thread.ident is not None:
+                return self._thread.is_alive() or self._closed
+            return True
+
+    def is_degraded(self, now: float, max_errors: int = 5) -> bool:
+        with self._lock:
+            if not self.post_healthy(max_errors):
+                return True
+            if not self.active or self.target_fps <= 0:
+                return False
+            achieved = self._achieved_fps_locked(now)
+            # Detect starvation even at zero dispatches (P0-A01).
+            ref = self.last_dispatched_at if self.last_dispatched_at is not None else self.first_available_at
+            if ref is not None:
+                waited = now - ref
+                if self.kind != "drone":
+                    floor_period = 1.0 / self.policy.fixed_min_fps
+                    if self.stats["dispatched"] == 0 and waited >= floor_period:
+                        return True
+                    if waited > max(floor_period * 1.25, 2.0 / max(0.1, self.target_fps)):
+                        return True
+                else:
+                    if self.stats["dispatched"] == 0 and waited >= max(0.5, 2.0 / max(0.1, self.target_fps)):
+                        return True
+                    if waited > max(0.5, 3.0 / max(0.1, self.target_fps)):
+                        return True
+            return bool(self.stats["dispatched"] >= 5 and achieved < 0.7 * self.target_fps)
+
+    def metrics(self, now: float, *, max_errors: int = 5) -> dict:
         def pct(vals):
             if not vals:
                 return dict(n=0, p50=None, p95=None, max=None)
@@ -223,7 +287,7 @@ class _CameraSlot:
         with self._lock:
             achieved = round(self._achieved_fps_locked(now), 2)
             target = round(self.target_fps, 2)
-            degraded = bool(self.active and target > 0 and self.stats["dispatched"] >= 5 and achieved < 0.7 * target)
+            degraded = self.is_degraded(now, max_errors=max_errors)
             return dict(
                 camera_id=self.camera_id,
                 kind=self.kind,
@@ -232,6 +296,9 @@ class _CameraSlot:
                 target_fps=target,
                 achieved_fps=achieved,
                 degraded=degraded,
+                healthy=self.post_healthy(max_errors),
+                post_consecutive_errors=self.post_consecutive_errors,
+                last_completed_at=self.last_completed_at,
                 queued_post=len(self._queue),
                 queue_wait_ms=pct(list(self._queue_wait_ms)),
                 e2e_ms=pct(list(self._e2e_ms)),
@@ -250,6 +317,7 @@ class InferenceScheduler:
         max_batch: int | None = None,
         monotonic=time.monotonic,
         async_post: bool = True,
+        max_consecutive_errors: int = 5,
     ):
         self.detector = detector
         self.policy = policy or Policy()
@@ -258,13 +326,19 @@ class InferenceScheduler:
         self.max_batch = max(1, int(det_max if max_batch is None else min(max_batch, det_max)))
         self.monotonic = monotonic
         self.async_post = bool(async_post)
+        self.max_consecutive_errors = max(1, int(max_consecutive_errors))
         self._lock = threading.RLock()
         self._wake = threading.Condition(self._lock)
         self._slots: dict[int, _CameraSlot] = {}
+        self._draining_slots: dict[int, _CameraSlot] = {}
         self._stop = threading.Event()
         self._thread = None
         self._batch_sizes: deque = deque(maxlen=1024)
         self._batch_ms: deque = deque(maxlen=1024)
+        self.consecutive_gpu_errors = 0
+        self.last_gpu_error = None
+        self.last_success_at = None
+        self.fatal = None
         self.stats = dict(
             batches=0,
             frames_scheduled=0,
@@ -281,17 +355,71 @@ class InferenceScheduler:
             cid = worker.camera_id
             old = self._slots.pop(cid, None)
             if old is not None:
+                if getattr(old.worker, "_scheduler", None) is self:
+                    old.worker._scheduler = None
                 old.close(timeout=1.0)
             self._slots[cid] = _CameraSlot(worker, self.policy, now, start_thread=self.async_post)
+            if hasattr(worker, "_scheduler"):
+                worker._scheduler = self
             self._wake.notify_all()
 
     def unregister(self, camera_id: int, timeout: float = 2.0) -> bool:
         with self._wake:
-            slot = self._slots.pop(camera_id, None)
+            slot = self._slots.pop(camera_id, None) or self._draining_slots.get(camera_id)
+            if slot is not None:
+                self._draining_slots[camera_id] = slot
             self._wake.notify_all()
         if slot is not None:
-            return slot.close(timeout=timeout)
+            if getattr(slot.worker, "_scheduler", None) is self:
+                slot.worker._scheduler = None
+            closed = slot.close(timeout=max(0.0, float(timeout)))
+            if closed:
+                with self._lock:
+                    if self._draining_slots.get(camera_id) is slot:
+                        self._draining_slots.pop(camera_id, None)
+            return closed
         return True
+
+    def notify(self) -> None:
+        """Wake the GPU scheduling loop immediately (e.g. when a candidate starts bursting)."""
+        with self._wake:
+            self._wake.notify_all()
+
+    @property
+    def consumer_healthy(self) -> bool:
+        if self.fatal is not None or self.consecutive_gpu_errors >= self.max_consecutive_errors:
+            return False
+        if self._thread is not None and self._thread.ident is not None:
+            return self._thread.is_alive() or self._stop.is_set()
+        return True
+
+    def camera_healthy(self, camera_id: int) -> bool:
+        if not self.consumer_healthy:
+            return False
+        with self._lock:
+            slot = self._slots.get(camera_id)
+        if slot is None:
+            return True
+        return slot.post_healthy(self.max_consecutive_errors)
+
+    def camera_degraded(self, camera_id: int) -> bool:
+        if not self.consumer_healthy:
+            return True
+        now = self.monotonic()
+        with self._lock:
+            slot = self._slots.get(camera_id)
+        if slot is None:
+            return False
+        return slot.is_degraded(now, self.max_consecutive_errors)
+
+    @property
+    def degraded(self) -> bool:
+        if not self.consumer_healthy:
+            return True
+        now = self.monotonic()
+        with self._lock:
+            slots = list(self._slots.values())
+        return any(s.is_degraded(now, self.max_consecutive_errors) for s in slots)
 
     def camera_ids(self) -> list[int]:
         with self._lock:
@@ -314,11 +442,14 @@ class InferenceScheduler:
             self._thread.join(max(0.0, deadline - time.monotonic()))
             ok &= not self._thread.is_alive()
         with self._lock:
-            slots = list(self._slots.values())
+            slots = list(self._slots.values()) + list(self._draining_slots.values())
             self._slots.clear()
-        share = max(0.05, (deadline - time.monotonic()) / max(1, len(slots))) if slots else 0.0
+            self._draining_slots.clear()
         for slot in slots:
-            ok &= slot.close(timeout=share)
+            if getattr(slot.worker, "_scheduler", None) is self:
+                slot.worker._scheduler = None
+            rem = max(0.0, deadline - time.monotonic())
+            ok &= slot.close(timeout=rem)
         return ok
 
     # --- D5 policy & scheduling -------------------------------------------------------
@@ -339,6 +470,11 @@ class InferenceScheduler:
         n_fixed = max(1, len(active_fixed))
         for s in slots:
             s.active = self._is_camera_active(s, now)
+            if s.active and s.first_available_at is None:
+                s.first_available_at = now
+            elif not s.active and s.last_dispatched_at is None:
+                s.first_available_at = None
+            prev_target = s.target_fps
             bursting = bool(getattr(s.worker, "has_active_candidate", False))
             s.bursting = bursting
             if s.kind == "drone":
@@ -351,15 +487,28 @@ class InferenceScheduler:
                 if n_fixed > 1:
                     per_cam = max(self.policy.fixed_base_fps, min(per_cam, 15.0 / n_fixed if self.max_batch == 1 else per_cam))
                 s.target_fps = max(self.policy.fixed_burst_fps if bursting else self.policy.fixed_base_fps, per_cam)
+            # P0-06: when a fixed camera ramps up (e.g. enters burst on first hit), pull its
+            # deadline forward immediately instead of waiting for the previous basal turn.
+            if s.target_fps > prev_target:
+                new_period = 1.0 / max(0.1, s.target_fps)
+                base_t = s.last_dispatched_at if s.last_dispatched_at is not None else now
+                s.next_due = min(s.next_due, base_t + new_period)
         return drone_active, slots
 
     def _priority_key(self, slot: _CameraSlot, now: float, drone_active: bool):
-        """Lower tuple = scheduled first. Guarantees >= fixed_min_fps starvation floor,
-        then drone freshness & bursting fixed cameras, then earliest deadline."""
+        """Lower tuple = scheduled first. Guarantees >= fixed_min_fps starvation floor
+        (including before the first dispatch, P0-A01), then drone freshness & bursting
+        fixed cameras, then earliest deadline."""
+        min_period = 1.0 / self.policy.fixed_min_fps
+        est_s = (float(np.percentile(self._batch_ms, 50)) / 1000.0) if self._batch_ms else 0.0
+        reserve_margin = min(0.15 * min_period, max(est_s, 0.1 * min_period))
+        ref = slot.last_dispatched_at
+        if ref is None:
+            ref = slot.first_available_at if slot.first_available_at is not None else slot.registered_at
         starving_fixed = (
             slot.kind != "drone"
-            and slot.last_dispatched_at is not None
-            and (now - slot.last_dispatched_at) >= (1.0 / self.policy.fixed_min_fps)
+            and ref is not None
+            and (now - ref) >= max(0.0, min_period - reserve_margin - 1e-6)
         )
         tier = 0 if starving_fixed else (
             1 if (slot.kind == "drone" and drone_active) else (
@@ -434,12 +583,22 @@ class InferenceScheduler:
         t_gpu = time.perf_counter()
         try:
             dets_list = self.detector.predict_batch([f.image for _, f in chosen])
-        except Exception:
+        except Exception as e:
             self.stats["gpu_errors"] += 1
-            log.exception("scheduler: detector.predict_batch failed for batch of %d", len(chosen))
+            self.consecutive_gpu_errors += 1
+            self.last_gpu_error = f"{type(e).__name__}: {e}"[:200]
+            level = logging.CRITICAL if self.consecutive_gpu_errors >= self.max_consecutive_errors else logging.ERROR
+            log.log(level, "scheduler: detector.predict_batch failed (%d in a row) for batch of %d: %s",
+                    self.consecutive_gpu_errors, len(chosen), self.last_gpu_error,
+                    exc_info=self.consecutive_gpu_errors == 1)
             return 0
         batch_ms = (time.perf_counter() - t_gpu) * 1000.0
         enq_mono = self.monotonic() if now is None else now
+        if self.consecutive_gpu_errors:
+            log.info("scheduler: GPU inference recovered after %d consecutive errors", self.consecutive_gpu_errors)
+        self.consecutive_gpu_errors = 0
+        self.last_gpu_error = None
+        self.last_success_at = enq_mono
         self.stats["batches"] += 1
         self.stats["frames_scheduled"] += len(chosen)
         self._batch_sizes.append(len(chosen))
@@ -470,20 +629,26 @@ class InferenceScheduler:
         return min(0.05, wait)
 
     def _run(self):
-        while not self._stop.is_set():
-            now = self.monotonic()
-            ran = self.step_once(now)
-            if ran == 0:
-                delay = self._next_wait(self.monotonic())
-                with self._wake:
-                    if not self._stop.is_set():
-                        self._wake.wait(timeout=max(0.002, delay))
+        try:
+            while not self._stop.is_set():
+                now = self.monotonic()
+                ran = self.step_once(now)
+                if ran == 0:
+                    delay = self._next_wait(self.monotonic())
+                    with self._wake:
+                        if not self._stop.is_set():
+                            self._wake.wait(timeout=max(0.002, delay))
+        except BaseException as e:
+            self.fatal = f"{type(e).__name__}: {e}"[:200]
+            log.critical("scheduler: GPU consumer loop died (%s)", self.fatal)
+            raise
 
     def metrics(self) -> dict:
         now = self.monotonic()
         with self._lock:
-            cams = {cid: s.metrics(now) for cid, s in sorted(self._slots.items())}
-        overloaded = any(c["degraded"] for c in cams.values())
+            cams = {cid: s.metrics(now, max_errors=self.max_consecutive_errors) for cid, s in sorted(self._slots.items())}
+        healthy = self.consumer_healthy
+        overloaded = (not healthy) or any(c["degraded"] for c in cams.values())
         avg_batch = round(float(np.mean(self._batch_sizes)), 2) if self._batch_sizes else 0.0
         p50_ms = round(float(np.percentile(self._batch_ms, 50)), 2) if self._batch_ms else None
         p95_ms = round(float(np.percentile(self._batch_ms, 95)), 2) if self._batch_ms else None
@@ -492,7 +657,13 @@ class InferenceScheduler:
             avg_batch=avg_batch,
             batch_p50_ms=p50_ms,
             batch_p95_ms=p95_ms,
+            healthy=healthy,
+            degraded=overloaded,
             overloaded=overloaded,
+            consecutive_gpu_errors=self.consecutive_gpu_errors,
+            last_gpu_error=self.last_gpu_error,
+            last_success_at=self.last_success_at,
+            fatal=self.fatal,
             cameras=cams,
             **self.stats,
         )

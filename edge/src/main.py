@@ -75,6 +75,7 @@ def main():
              "ACTIVE: " + info["fallback"]["reason"] if info["fallback"] else "no")
 
     scheduler = InferenceScheduler(recognizer) if EDGE_SCHEDULER_ENABLED else None
+    heartbeat.scheduler = scheduler
     if scheduler is not None:
         scheduler.start()
 
@@ -112,14 +113,21 @@ def main():
         signal.signal(sig, lambda *_: stopping.set())
 
     def _health_payload():
+        details = heartbeat.health_details()
         return {
             "pid": os.getpid(),
             "ts": time.time(),
             "model": info["model"],
             "fallback": bool(info["fallback"]),
-            "degraded": heartbeat.degraded,
+            "healthy": details["healthy"],
+            "degraded": details["degraded"],
+            "overloaded": details["overloaded"],
+            "consumer_healthy": details["consumer_healthy"],
+            "consecutive_gpu_errors": details["consecutive_gpu_errors"],
+            "last_success_at": details["last_success_at"],
             "applied_config_version": heartbeat.applied_config_version,
             "cameras": len(supervisor.workers),
+            "camera_health": details["cameras"],
         }
 
     while not stopping.is_set():
@@ -141,10 +149,19 @@ def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None,
     deadline = time.monotonic() + max(0.1, float(timeout))
     log.info("stopping (budget %.1fs)", timeout)
     ok = True
+    # P1-A03: close global admission FIRST before stopping heartbeat or scheduler.
+    fence_all = getattr(supervisor, "fence_all", None)
+    if fence_all is not None:
+        try:
+            fence_all()
+        except Exception:
+            ok = False
+            log.exception("shutdown: fencing supervisor failed")
     if api is not None and hasattr(api, "cancel"):
         api.cancel()
     if heartbeat is not None:
-        ok &= bool(heartbeat.stop(timeout=min(1.0, max(0.05, deadline - time.monotonic()))))
+        hb_rem = min(1.0, max(0.0, deadline - time.monotonic()))
+        ok &= bool(heartbeat.stop(timeout=hb_rem))
     stages = []
     if scheduler is not None:
         stages.append(("scheduler", scheduler.stop))

@@ -52,6 +52,7 @@ class CameraSupervisor:
         self.problems = []  # why something is not served (degraded state)
         self.applied_version = None
         self.closed = False
+        self._closing = threading.Event()
         self._lock = threading.Lock()
 
     def desired(self, config: EdgeConfig) -> dict:
@@ -80,7 +81,7 @@ class CameraSupervisor:
         """Reconcile the workers with ``config``. True only if every required worker
         runs under it; on False the caller keeps the previous applied version."""
         with self._lock:
-            if self.closed:
+            if self.closed or self._closing.is_set():
                 return True  # shutting down: a late configuration starts nothing
             want = self.desired(config)
             failed = []
@@ -94,6 +95,8 @@ class CameraSupervisor:
                 failed.append(cid)
                 self.problems.append(f"camera {cid}: previous worker still stopping")
             for cid, source in want.items():
+                if self._closing.is_set() or self.closed:
+                    break
                 if cid in self.draining:
                     continue  # never two workers of one camera: started once the old one stopped
                 try:
@@ -134,27 +137,57 @@ class CameraSupervisor:
             self.applied_version = config.version
             return True
 
+    def fence_all(self):
+        """Immediately close admission across all active and draining workers without
+        blocking on ``_lock`` (called first on shutdown, P1-A03)."""
+        self._closing.set()
+        self.closed = True
+        for cid, worker in list(dict(self.workers).items()) + list(dict(self.draining).items()):
+            fence = getattr(worker, "fence", None)
+            if fence is not None:
+                try:
+                    fence()
+                except Exception:
+                    log.exception("camera %s: fencing worker failed", cid)
+
     def _stop(self, cid, why):
         worker = self.workers.pop(cid)
         self.sources.pop(cid, None)
-        if self.scheduler is not None:
+        # P1-A03: fence immediately BEFORE unregistering or waiting on any thread.
+        fence = getattr(worker, "fence", None)
+        if fence is not None:
             try:
-                self.scheduler.unregister(cid, timeout=self.stop_timeout)
+                fence()
             except Exception:
-                log.exception("camera %s: unregistering from scheduler failed", cid)
+                log.exception("camera %s: fencing worker failed", cid)
         log.info("camera %s: stopping worker (%s)", cid, why)
         self.draining[cid] = worker
         self._drain(cid)
 
     def _drain(self, cid) -> bool:
-        """Stop a fenced worker. True once it is really stopped; otherwise it stays
-        in ``draining`` and the application is not confirmed."""
+        """Stop a fenced worker. True once both scheduler post-loop and worker capture
+        really stopped; otherwise it stays in ``draining`` and config is not confirmed."""
         worker = self.draining[cid]
+        fence = getattr(worker, "fence", None)
+        if fence is not None:
+            try:
+                fence()
+            except Exception:
+                log.exception("camera %s: fencing worker failed", cid)
+        deadline = time.monotonic() + max(0.0, float(self.stop_timeout))
+        unreg_ok = True
+        if self.scheduler is not None:
+            try:
+                unreg_ok = self.scheduler.unregister(cid, timeout=max(0.0, deadline - time.monotonic())) is not False
+            except Exception:
+                log.exception("camera %s: unregistering from scheduler failed", cid)
+                unreg_ok = False
         try:
-            stopped = worker.stop(timeout=self.stop_timeout) is not False
+            worker_ok = worker.stop(timeout=max(0.0, deadline - time.monotonic())) is not False
         except Exception:
             log.exception("camera %s: stopping the worker failed", cid)
-            stopped = False
+            worker_ok = False
+        stopped = bool(unreg_ok and worker_ok)
         if stopped:
             del self.draining[cid]
             log.info("camera %s: worker stopped", cid)
@@ -169,14 +202,26 @@ class CameraSupervisor:
 
     def stop_all(self, timeout: float) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
-        with self._lock:
-            self.closed = True
-            workers = list(self.workers.items()) + list(self.draining.items())
-            self.workers.clear()
-            self.sources.clear()
-            self.draining.clear()
-            self._publish()
-        # 1) Fence every worker synchronously so zero new alerts can confirm.
+        # 1) Fence every worker immediately without waiting on _lock (P1-A01 / P1-A03).
+        self.fence_all()
+        ok = True
+        rem = max(0.0, deadline - time.monotonic())
+        acquired = self._lock.acquire(timeout=rem)
+        if acquired:
+            try:
+                self.closed = True
+                workers = list(self.workers.items()) + list(self.draining.items())
+                self.workers.clear()
+                self.sources.clear()
+                self.draining.clear()
+                self._publish()
+            finally:
+                self._lock.release()
+        else:
+            ok = False
+            log.warning("supervisor: config lock busy at shutdown (deadline exceeded); fencing snapshot")
+            workers = list(dict(self.workers).items()) + list(dict(self.draining).items())
+        # Fence any worker added right before the lock snapshot.
         for cid, worker in workers:
             fence = getattr(worker, "fence", None)
             if fence is not None:
@@ -184,35 +229,29 @@ class CameraSupervisor:
                     fence()
                 except Exception:
                     log.exception("camera %s: fencing worker failed", cid)
-        ok = True
-        if self.scheduler is not None:
-            for cid, _ in workers:
-                try:
-                    rem = max(0.05, min(0.5, deadline - time.monotonic()))
-                    ok &= bool(self.scheduler.unregister(cid, timeout=rem))
-                except Exception:
-                    log.exception("camera %s: unregistering from scheduler failed", cid)
-                    ok = False
         if not workers:
             return ok
-        # 2) Stop all workers in parallel against one shared deadline (P2-04).
-        if len(workers) == 1:
-            cid, worker = workers[0]
-            try:
-                ok &= bool(worker.stop(timeout=max(0.0, deadline - time.monotonic())))
-            except Exception:
-                log.exception("camera %s: stopping the worker failed", cid)
-                ok = False
-            return ok
+        # 2) Unregister and stop ALL workers (even a single one) in parallel against one
+        #    shared monotonic deadline so a stuck tracker/capture cannot exceed stop_grace_period.
         results = {}
         threads = []
 
         def _stop_one(c, w):
+            cam_ok = True
+            if self.scheduler is not None:
+                try:
+                    rem_u = max(0.0, deadline - time.monotonic())
+                    cam_ok &= (self.scheduler.unregister(c, timeout=rem_u) is not False)
+                except Exception:
+                    log.exception("camera %s: unregistering from scheduler failed", c)
+                    cam_ok = False
             try:
-                results[c] = bool(w.stop(timeout=max(0.0, deadline - time.monotonic())))
+                rem_w = max(0.0, deadline - time.monotonic())
+                cam_ok &= (w.stop(timeout=rem_w) is not False)
             except Exception:
                 log.exception("camera %s: stopping the worker failed", c)
-                results[c] = False
+                cam_ok = False
+            results[c] = cam_ok
 
         for cid, worker in workers:
             t = threading.Thread(target=_stop_one, args=(cid, worker), name=f"stop-cam-{cid}", daemon=True)

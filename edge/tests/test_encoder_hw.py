@@ -36,7 +36,7 @@ from encoder import (
 def _jpeg_frames(tmp_path, count=4, w=160, h=120):
     out = []
     for i in range(count):
-        im = make_image(i * 30, h=h, w=w)
+        im = make_image((i * 25) % 256, h=h, w=w)
         p = tmp_path / f"f{i:03d}.jpg"
         ok, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 90])
         assert ok
@@ -358,3 +358,79 @@ def test_remux_annexb_preserves_exact_vfr_pts_and_faststart(tmp_path):
         got_pts = [int(round(float(f.pts * f.time_base) * 90000)) for f in c.decode(video=0)]
     assert got_pts == [t[0] for t in ticks]
     assert info["duration"] == pytest.approx(58500 / 90000, abs=2 / 90000)
+
+
+def test_p1_a09_blocked_push_buffer_times_out_within_deadline_and_falls_back(tmp_path):
+    """P1-A09: A hung appsrc push-buffer must time out within timeout_s, tear down the
+    pipeline to NULL, and fall back cleanly to libx264."""
+    import time
+    frames = _jpeg_frames(tmp_path, count=2, w=160, h=120)
+    gst = make_fake_gst({"appsrc", "nvvidconv", "nvv4l2h264enc", "appsink", "capsfilter"})
+    orig_make = gst.ElementFactory.make
+
+    def slow_make(factory, name=None):
+        elem = orig_make(factory, name)
+        if factory == "appsrc" and elem is not None:
+            orig_emit = elem.emit
+
+            def slow_emit(sig, *args):
+                if sig == "push-buffer":
+                    time.sleep(0.35)
+                return orig_emit(sig, *args)
+
+            elem.emit = slow_emit
+        return elem
+
+    gst.ElementFactory.make = slow_make
+    hw = GStreamerNVENCBackend(mode="remux", timeout_s=0.05, gst_loader=lambda: gst)
+    t0 = time.monotonic()
+    out = tmp_path / "push_hang.mp4"
+    res = encode_clip(frames, out, fps=10, backends=[hw, PyAVBackend()])
+    elapsed = time.monotonic() - t0
+    assert res.backend == SOFTWARE and res.fallback_from == (HARDWARE,)
+    assert elapsed < 0.30  # timed out promptly well before 0.35s sleep!
+    assert gst._created[0].states[-1] == FakeGst.State.NULL
+    assert validate_mp4(out, expect_frames=2)["frames"] == 2
+
+
+def test_p2_a01_failed_playing_transitions_to_null_and_init_runtime_error_falls_back(tmp_path):
+    """P2-A01: Pipeline failing set_state(PLAYING) still transitions to NULL on abort, and
+    unexpected GStreamer init RuntimeError wraps into BackendError triggering libx264 fallback."""
+    frames = _jpeg_frames(tmp_path, count=2, w=160, h=120)
+    for mode, plugins in (
+        ("remux", {"appsrc", "nvvidconv", "nvv4l2h264enc", "appsink", "capsfilter"}),
+        ("direct", {"appsrc", "nvvidconv", "nvv4l2h264enc", "h264parse", "qtmux", "filesink", "capsfilter"}),
+    ):
+        gst = make_fake_gst(plugins, fail_start=True)
+        hw = GStreamerNVENCBackend(mode=mode, gst_loader=lambda g=gst: g)
+        out = tmp_path / f"fail_start_{mode}.mp4"
+        res = encode_clip(frames, out, fps=10, backends=[hw, PyAVBackend()])
+        assert res.backend == SOFTWARE and res.fallback_from == (HARDWARE,)
+        assert gst._created[0].states == [FakeGst.State.PLAYING, FakeGst.State.NULL]
+
+    # Unexpected RuntimeError during GStreamer initialization still falls back to libx264
+    def boom_gst():
+        raise RuntimeError("gi init exploded")
+
+    hw_boom = GStreamerNVENCBackend(mode="remux", gst_loader=boom_gst)
+    out2 = tmp_path / "boom.mp4"
+    res2 = encode_clip(frames, out2, fps=10, backends=[hw_boom, PyAVBackend()])
+    assert res2.backend == SOFTWARE and res2.fallback_from == (HARDWARE,)
+
+
+def test_p2_a02_validate_mp4_rejects_truncated_tail(tmp_path):
+    """P2-A02: Truncating the final bytes/packet of an MP4 must be rejected by validate_mp4."""
+    from encoder import EncodeError
+
+    frames = _jpeg_frames(tmp_path, count=10, w=160, h=120)
+    out = tmp_path / "good10.mp4"
+    encode_clip(frames, out, fps=10, backends=[PyAVBackend()])
+    assert validate_mp4(out, expect_frames=10)["frames"] == 10
+
+    raw = out.read_bytes()
+    trunc = tmp_path / "trunc.mp4"
+    trunc.write_bytes(raw[:-20])  # clips last packet inside mdat
+    with pytest.raises(EncodeError):
+        validate_mp4(trunc, expect_frames=10)
+    with pytest.raises(EncodeError):
+        validate_mp4(trunc)

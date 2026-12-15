@@ -34,10 +34,11 @@ DEGRADED_RETRY_S = 5.0      # without a valid configuration, retry sooner than t
 
 class Heartbeat:
     def __init__(self, api: EdgeApi, cameras: dict, interval_s: float = 30, *, store: ConfigStore | None = None,
-                 monotonic=time.monotonic, retry_s: float = DEGRADED_RETRY_S):
+                 scheduler=None, monotonic=time.monotonic, retry_s: float = DEGRADED_RETRY_S):
         self.api = api
         self.cameras = cameras           # camera_id -> framebuffer; replaced as a whole, never mutated
         self.workers = {}                # camera_id -> worker (``healthy``); replaced as a whole
+        self.scheduler = scheduler
         self.interval_s = float(interval_s)
         self.retry_s = min(float(retry_s), self.interval_s)
         self.store = store
@@ -67,10 +68,18 @@ class Heartbeat:
 
     @property
     def degraded(self) -> bool:
-        return self.config is None or self.pending_config is not None or bool(self.unhealthy_cameras())
+        sched_degraded = bool(self.scheduler is not None and getattr(self.scheduler, "degraded", False))
+        return (self.config is None or self.pending_config is not None
+                or bool(self.unhealthy_cameras()) or sched_degraded)
 
     def unhealthy_cameras(self) -> list:
-        return sorted(cid for cid, w in dict(self.workers).items() if not getattr(w, "healthy", True))
+        bad = set()
+        for cid, w in dict(self.workers).items():
+            if not getattr(w, "healthy", True):
+                bad.add(cid)
+            elif self.scheduler is not None and not self.scheduler.camera_healthy(cid):
+                bad.add(cid)
+        return sorted(bad)
 
     def uptime_seconds(self) -> int:
         return max(0, int(self.monotonic() - self.started))
@@ -109,16 +118,49 @@ class Heartbeat:
     def camera_status(self) -> list:
         now = self.monotonic()
         workers = dict(self.workers)
+        sched = self.scheduler
         out = []
         for cid, fb in dict(self.cameras).items():
             last = getattr(fb, "last_frame_at", None)
             fresh = last is not None and now - last < STREAMING_WITHIN_S
             worker = workers.get(cid)
             healthy = getattr(worker, "healthy", True)
+            if sched is not None and not sched.camera_healthy(cid):
+                healthy = False
             capture = getattr(worker, "capture", None) or getattr(worker, "rtmp_server", None)
             capture_live = True if capture is None or not hasattr(capture, "streaming") else bool(capture.streaming)
             out.append({"camera_id": cid, "streaming": bool(fresh and healthy and capture_live)})
         return out
+
+    def health_details(self) -> dict:
+        """Rich local status for EDGE_HEALTH_FILE (keeps HTTP heartbeat schema clean)."""
+        sched = self.scheduler
+        sched_m = sched.metrics() if sched is not None and hasattr(sched, "metrics") else None
+        cam_map = (sched_m or {}).get("cameras", {})
+        cameras = {}
+        for row in self.camera_status():
+            cid = row["camera_id"]
+            cm = cam_map.get(cid, {})
+            worker = dict(self.workers).get(cid)
+            cameras[str(cid)] = {
+                "streaming": row["streaming"],
+                "healthy": bool(getattr(worker, "healthy", True)) and (
+                    True if sched is None else sched.camera_healthy(cid)
+                ),
+                "degraded": bool(cm.get("degraded", False)),
+                "analysed_fps": cm.get("achieved_fps", round(getattr(worker, "analysed_fps", 0.0), 2)),
+                "target_fps": cm.get("target_fps"),
+            }
+        consumer_healthy = True if sched is None else bool(getattr(sched, "consumer_healthy", True))
+        return {
+            "healthy": bool(consumer_healthy and not self.unhealthy_cameras()),
+            "degraded": self.degraded,
+            "overloaded": bool((sched_m or {}).get("overloaded", False)),
+            "consumer_healthy": consumer_healthy,
+            "consecutive_gpu_errors": (sched_m or {}).get("consecutive_gpu_errors", 0),
+            "last_success_at": (sched_m or {}).get("last_success_at"),
+            "cameras": cameras,
+        }
 
     def beat(self):
         if self.pending_config is not None:

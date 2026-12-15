@@ -465,3 +465,43 @@ def test_worker_consumes_detector_results(tmp_path):
         fb.set_frame(make_image(50, 128, 128))
         w.process(fb.get_frame(timeout=0))
     assert em.alerts == 1 and det.metrics()["gpu_executions"] == 2
+
+
+def test_p1_a05_torchvision_nms_failure_degrades_explicitly_to_torchnms(tmp_path, monkeypatch, caplog):
+    """P1-A05: If torchvision.ops.nms raises NotImplementedError/RuntimeError at load OR
+    at runtime, Detector selects TorchNMS.nms explicitly (never calling broken nms_boxes)
+    and continues returning valid detections."""
+    import types
+
+    broken_tv = types.ModuleType("torchvision")
+    broken_ops = types.SimpleNamespace(
+        nms=lambda *a, **k: (_ for _ in ()).throw(NotImplementedError("no torchvision CUDA nms"))
+    )
+    broken_tv.ops = broken_ops
+    monkeypatch.setitem(sys.modules, "torchvision", broken_tv)
+
+    backend = FakeBackend(Profile.static(1, (128, 128)))
+    with caplog.at_level("WARNING"):
+        det = detector(backend, tmp_path)
+    assert det.nms_backend == "torchnms"
+    assert det.info()["nms_backend"] == "torchnms"
+    assert any("TorchNMS.nms" in r.getMessage() for r in caplog.records)
+    out = det.predict_batch([solid(20)])
+    assert person_x(out) == [50]
+
+    # Also test runtime failure even if probe succeeded at load time:
+    det._nms_backend_orig = det.nms_backend
+    det.nms_backend = "torchvision"
+    det._nms_fn = broken_ops.nms
+    out2 = det.predict_batch([solid(30)])
+    assert det.nms_backend == "torchnms"
+    assert person_x(out2) == [60]
+
+
+def test_p2_a05_invalid_profile_ranges_rejected():
+    with pytest.raises(ValueError, match="invalid batch profile"):
+        Profile.dynamic(5, 2, 4)
+    with pytest.raises(ValueError, match="invalid batch profile"):
+        Profile.dynamic(0, 1, 4)
+    with pytest.raises(ValueError, match="invalid spatial range"):
+        Profile.dynamic(1, 2, 4, (640, 640), (320, 320))

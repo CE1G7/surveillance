@@ -17,11 +17,12 @@
 import logging
 import os
 import random
+import re
 import socket
 import threading
 import time
 from collections import deque
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import av
 
@@ -39,29 +40,79 @@ RECONNECT_JITTER = float(os.environ.get("EDGE_RECONNECT_JITTER", "0.25"))
 
 _LISTEN_LOCK = threading.Lock()
 _LISTEN_ENDPOINTS: set[tuple[str, int]] = set()
+_DEFAULT_PORTS = {"rtsp": 554, "rtsps": 322, "rtmp": 1935, "rtmps": 443}
+_WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
+_CRED_RE = re.compile(r"(rtsp|rtsps|rtmp|rtmps|http|https)://[^/\s@]+@", re.IGNORECASE)
+_QUERY_RE = re.compile(r"\?[^\s'\"()]+")
 
 
 class ListenConflictError(RuntimeError):
     """Two standalone RTMP listeners tried to bind the same host:port."""
 
 
-def _endpoint_key(url: str) -> tuple[str, int]:
+def redact_url(url: str) -> str:
+    """Remove credentials, query parameters and fragments from a stream URL (P1-A10)."""
+    raw = str(url or "")
+    try:
+        parsed = urlparse(raw)
+        if not parsed.scheme:
+            return _QUERY_RE.sub("", raw).split("#", 1)[0]
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+    except Exception:
+        cleaned = _CRED_RE.sub(r"\1://", raw)
+        return _QUERY_RE.sub("", cleaned).split("#", 1)[0]
+
+
+def _redact_text(text: str, raw_url: str = "") -> str:
+    s = str(text)
+    if raw_url:
+        s = s.replace(raw_url, redact_url(raw_url))
+    s = _CRED_RE.sub(r"\1://", s)
+    s = _QUERY_RE.sub("", s)
+    return s
+
+
+def _parse_host_port(url: str) -> tuple[str, str | None, int | None]:
     parsed = urlparse(url)
-    host = (parsed.hostname or "0.0.0.0").lower()
-    default_port = 1935 if parsed.scheme.lower() in ("rtmp", "rtmps") else 8554
-    return host, int(parsed.port or default_port)
+    scheme = (parsed.scheme or "").lower()
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError(f"invalid URL port in {redact_url(url)}: {e}") from None
+    default_port = _DEFAULT_PORTS.get(scheme)
+    return scheme, parsed.hostname, (port if port is not None else default_port)
+
+
+def _endpoint_key(url: str) -> tuple[str, int]:
+    scheme, host, port = _parse_host_port(url)
+    norm_host = (host or "0.0.0.0").lower()
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme, 1935)
+    return norm_host, int(port)
+
+
+def _endpoints_conflict(a: tuple[str, int], b: tuple[str, int]) -> bool:
+    return a[1] == b[1] and (a[0] == b[0] or a[0] in _WILDCARD_HOSTS or b[0] in _WILDCARD_HOSTS)
 
 
 def probe_server(url: str, timeout_s: float = 2.0) -> tuple[bool, str | None]:
     """Check TCP reachability of the media server separately from stream publication."""
-    parsed = urlparse(url)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ("rtsp", "rtsps", "rtmp", "rtmps"):
-        return True, None
-    host = parsed.hostname
-    if not host:
+    try:
+        scheme, host, port = _parse_host_port(url)
+    except ValueError:
         return False, "invalid_url"
-    port = parsed.port or (8554 if scheme.startswith("rtsp") else 1935)
+    if scheme not in _DEFAULT_PORTS:
+        return True, None
+    if not host or not port:
+        return False, "invalid_url"
     try:
         with socket.create_connection((host, port), timeout=max(0.1, float(timeout_s))):
             return True, None
@@ -122,14 +173,26 @@ class _PyAVStreamSource:
         rate = self._stream.average_rate or self._stream.guessed_rate
         self.fps = float(rate) if rate and float(rate) > 0 else None
         self._tb = self._stream.time_base
-        self._iter = self._container.decode(video=0)
+        self._read_timeout_s = max(0.2, float(timeout[1]) if isinstance(timeout, tuple) else float(timeout))
+        self._demux = self._container.demux(self._stream)
+        self._pending: deque = deque()
 
     def read(self):
-        """Return ``(bgr_ndarray, pts_seconds_or_None)`` or ``None`` on EOF."""
-        try:
-            frame = next(self._iter)
-        except StopIteration:
-            return None
+        """Return ``(bgr_ndarray, pts_seconds_or_None)`` or ``None`` on EOF.
+        Bounds time spent reading non-decodable packets (P1-A04)."""
+        deadline = time.monotonic() + self._read_timeout_s
+        while not self._pending:
+            try:
+                packet = next(self._demux)
+            except StopIteration:
+                return None
+            frames = packet.decode()
+            if frames:
+                self._pending.extend(frames)
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("no decodable video frame within read timeout")
+        frame = self._pending.popleft()
         pts = float(frame.pts * self._tb) if frame.pts is not None and self._tb else None
         return frame.to_ndarray(format="bgr24"), pts
 
@@ -171,6 +234,7 @@ class StreamCapture:
     ):
         self.framebuffer = framebuffer
         self.url = str(url)
+        self.safe_url = redact_url(self.url)
         self.camera_id = framebuffer.camera_id if camera_id is None else camera_id
         self.transport = str(transport)
         self.listen = bool(listen)
@@ -197,6 +261,7 @@ class StreamCapture:
         self._listen_key = None
         self._state = "idle"
         self._connected = False
+        self._stale_triggered = False
         self._last_frame_mono = None
         self._frame_times = deque(maxlen=60)
         self.server_reachable = None
@@ -247,8 +312,12 @@ class StreamCapture:
             return
         key = _endpoint_key(self.url)
         with _LISTEN_LOCK:
-            if key in _LISTEN_ENDPOINTS:
-                raise ListenConflictError(f"RTMP listener already active on {key[0]}:{key[1]}")
+            for existing in _LISTEN_ENDPOINTS:
+                if _endpoints_conflict(key, existing):
+                    raise ListenConflictError(
+                        f"RTMP listener already active on {existing[0]}:{existing[1]} "
+                        f"(conflicts with {key[0]}:{key[1]})"
+                    )
             _LISTEN_ENDPOINTS.add(key)
             self._listen_key = key
 
@@ -300,24 +369,71 @@ class StreamCapture:
         return max(0.01, base * factor)
 
     def _mark_disconnected(self, reason: str, had_frame: bool):
+        safe_reason = _redact_text(reason, self.url)
         with self._lock:
+            already_stale = self._stale_triggered
             was_connected = self._connected
             self._connected = False
+            self._stale_triggered = False
             self._state = "reconnecting" if not self._stop.is_set() else "stopped"
-            self.last_error = reason
+            self.last_error = safe_reason
             self._frame_times.clear()
-            if was_connected or had_frame:
+            notify = (not already_stale) and (was_connected or had_frame)
+            if notify:
                 self.stats["disconnects"] += 1
-        if was_connected or had_frame:
+        if notify:
             self.framebuffer.new_epoch()
             if self.on_disconnect is not None:
                 try:
-                    self.on_disconnect(reason)
+                    self.on_disconnect(safe_reason)
                 except Exception:
                     log.exception("camera %s: on_disconnect callback failed", self.camera_id)
 
+    def _check_stale_once(self):
+        """Watchdog step: invalidate epoch and fire on_disconnect ONCE when a live
+        source stops producing decoded frames for >= stale_timeout_s (P1-A04)."""
+        src_to_interrupt = None
+        with self._lock:
+            if (not self._connected or self._stale_triggered or self._stop.is_set()
+                    or self._last_frame_mono is None):
+                return
+            if (self.monotonic() - self._last_frame_mono) < self.stale_timeout_s:
+                return
+            self._stale_triggered = True
+            self._connected = False
+            self._state = "stale"
+            self.last_error = "stream_stale"
+            self._frame_times.clear()
+            self.stats["disconnects"] += 1
+            src_to_interrupt = self._active_source
+        log.warning("camera %s: stream stale after %.2fs (%s)", self.camera_id, self.stale_timeout_s, self.safe_url)
+        self.framebuffer.new_epoch()
+        if self.on_disconnect is not None:
+            try:
+                self.on_disconnect("stale")
+            except Exception:
+                log.exception("camera %s: on_disconnect callback failed", self.camera_id)
+        # Only call an explicit thread-safe interrupt() hook; container.close() stays in run().
+        interrupt = getattr(src_to_interrupt, "interrupt", None)
+        if interrupt is not None:
+            try:
+                interrupt()
+            except Exception:
+                pass
+
+    def _stale_watchdog(self, done_ev: threading.Event):
+        poll = max(0.01, min(0.05, self.stale_timeout_s / 4.0))
+        while not done_ev.is_set() and not self._stop.is_set():
+            self._check_stale_once()
+            done_ev.wait(poll)
+
     def run(self):
         failures = 0
+        wd_done = threading.Event()
+        watchdog = threading.Thread(
+            target=self._stale_watchdog, args=(wd_done,), name=f"stale-{self.camera_id}", daemon=True
+        )
+        watchdog.start()
         try:
             while not self._stop.is_set():
                 with self._lock:
@@ -328,13 +444,14 @@ class StreamCapture:
                     self.server_reachable = server_ok
                     if not server_ok:
                         failures += 1
+                        safe_probe = _redact_text(probe_err or "server_unreachable", self.url)
                         with self._lock:
                             self.stats["server_unreachable"] += 1
-                            self.last_error = probe_err or "server_unreachable"
+                            self.last_error = safe_probe
                             self._state = "reconnecting"
                         delay = self._next_backoff(failures)
                         log.warning("camera %s: media server unreachable (%s), retry in %.2fs",
-                                    self.camera_id, self.last_error, delay)
+                                    self.camera_id, safe_probe, delay)
                         self._stop.wait(delay)
                         continue
                 else:
@@ -346,8 +463,11 @@ class StreamCapture:
                 disconnect_reason = "eof"
                 try:
                     source = self._opener(self.url, dict(self.options), (self.open_timeout_s, self.read_timeout_s))
+                    if self._stop.is_set():
+                        break
                     with self._lock:
                         self._active_source = source
+                        self._stale_triggered = False
                         self.fps = getattr(source, "fps", None)
                         self.stats["connections"] += 1
                         if self.stats["connections"] > 1:
@@ -356,6 +476,11 @@ class StreamCapture:
                     self.framebuffer.new_epoch()
                     while not self._stop.is_set():
                         item = source.read()
+                        if self._stop.is_set():
+                            break
+                        if self._stale_triggered:
+                            disconnect_reason = "stale"
+                            break
                         if item is None:
                             disconnect_reason = "eof"
                             break
@@ -363,18 +488,21 @@ class StreamCapture:
                         if frame is None:
                             disconnect_reason = "empty_frame"
                             break
+                        if self._stop.is_set():
+                            break
                         self.framebuffer.set_frame(frame, self.fps, pts=pts)
                         now = self.monotonic()
                         with self._lock:
                             was_down = not self._connected
                             self._connected = True
+                            self._stale_triggered = False
                             self._state = "connected"
                             self._last_frame_mono = now
                             self._frame_times.append(now)
                             self.last_error = None
                             self.stats["frames"] += 1
                         if was_down:
-                            log.info("camera %s: stream active (%s)", self.camera_id, self.url)
+                            log.info("camera %s: stream active (%s)", self.camera_id, self.safe_url)
                         had_frame = True
                         failures = 0
                 except Exception as e:
@@ -390,10 +518,10 @@ class StreamCapture:
                             else:
                                 self.stats["read_errors"] += 1
                     else:
-                        disconnect_reason = f"read_error: {type(e).__name__}: {e}"[:200]
+                        disconnect_reason = _redact_text(f"read_error: {type(e).__name__}: {e}", self.url)[:200]
                         with self._lock:
                             self.stats["read_errors"] += 1
-                    log.warning("camera %s: stream %s (%s)", self.camera_id, disconnect_reason, self.url)
+                    log.warning("camera %s: stream %s (%s)", self.camera_id, disconnect_reason, self.safe_url)
                 finally:
                     with self._lock:
                         self._active_source = None
@@ -410,6 +538,8 @@ class StreamCapture:
                 delay = self._next_backoff(failures)
                 self._stop.wait(delay)
         finally:
+            wd_done.set()
+            watchdog.join(timeout=0.5)
             self._release_listen_slot()
             with self._lock:
                 self._connected = False
@@ -418,7 +548,7 @@ class StreamCapture:
     def metrics(self) -> dict:
         with self._lock:
             return dict(
-                url=self.url,
+                url=self.safe_url,
                 listen=self.listen,
                 transport=self.transport,
                 state=self._state,

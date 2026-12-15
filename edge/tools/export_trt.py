@@ -38,9 +38,11 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -137,18 +139,33 @@ def _expand_images(roots: list[Path], base: Path) -> list[Path]:
 def _looks_like_validation_root(path: Path) -> bool:
     name = path.name.lower()
     stem = path.stem.lower()
-    return name in {"val", "val.txt", "validation", "validation.txt"} or stem in {"val", "validation"}
+    return name in {"val", "val.txt", "validation", "validation.txt", "test", "test.txt"} or stem in {
+        "val", "validation", "test"
+    }
+
+
+_SEQ_VISDRONE_RE = re.compile(r"^(\d{7})_\d{5}_[a-z]_\d{7}$", re.IGNORECASE)
+
+
+def _sequence_id(path: Path) -> str | None:
+    m = _SEQ_VISDRONE_RE.match(path.stem)
+    return m.group(1) if m else None
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (int(st.st_dev), int(st.st_ino))
 
 
 def calibration_hash(data, forbidden=VALIDATION_DATA) -> dict:
-    """SHA-256 of the calibration YAML and of the image set it references (names and
-    sizes). Enforces §2C / P1-17:
+    """SHA-256 of the calibration YAML and of the image set it references (paths +
+    content SHA-256). Enforces §2C / P1-17 / P1-A08:
     * refuses a YAML, root or listed image inside ``forbidden`` (validation/evaluation);
     * audits the effective split Ultralytics uses for INT8 calibration (``val`` first);
-    * refuses a split pointing to generic ``val`` / ``val.txt``;
-    * allows ``train == val`` only when both explicitly point to a calibration split
-      (Ultralytics' ``check_det_dataset`` requires both keys in a detection YAML);
-    * checks disjointness against any sibling ``val.txt`` in the dataset base."""
+    * refuses a split pointing to generic ``val`` / ``val.txt`` / ``test`` / ``test.txt``;
+    * allows ``train == val`` only when both explicitly point to a calibration split;
+    * checks disjointness (resolved path, inode/hardlink, content SHA-256 and VisDrone
+      sequence ID) against sibling validation AND test splits (never skipping symlinks)."""
     import yaml
     data = Path(data).resolve(strict=True)
     forbidden_resolved = [Path(f).resolve() for f in forbidden]
@@ -182,25 +199,108 @@ def calibration_hash(data, forbidden=VALIDATION_DATA) -> dict:
             raise PolicyError(f"calibration image missing: {p}")
         if any(p.is_relative_to(f) for f in forbidden_resolved):
             raise PolicyError(f"calibration image {p} lies in the validation area")
+
+    item_set = set(items)
+    cal_inodes = {_file_identity(p) for p in items}
+    cal_hashes = {p: sha256_file(p) for p in items}
+    cal_hash_set = set(cal_hashes.values())
+    cal_seqs = {s for p in items if (s := _sequence_id(p)) is not None}
+
+    # Check disjointness against sibling validation AND test splits (never skipping
+    # symlinks or matching roots — P1-A08).
+    candidate_splits: list[Path] = [
+        base / "val.txt",
+        base / "images" / "val",
+        base / "test.txt",
+        base / "images" / "test",
+    ]
+    for r in roots:
+        if r.parent.is_dir():
+            for sib in ("val.txt", "validation.txt", "test.txt"):
+                candidate_splits.append(r.parent / sib)
+    seen_candidates: set[Path] = set()
     disjoint_checked = []
-    for candidate_val in (base / "val.txt", base / "images" / "val"):
-        if candidate_val.exists() and candidate_val.resolve() not in roots:
-            val_items = set(_expand_images([candidate_val.resolve()], base))
-            overlap = val_items & set(items)
-            if overlap:
-                raise PolicyError(f"calibration overlaps {len(overlap)} validation images from {candidate_val}")
-            disjoint_checked.append(dict(path=str(candidate_val.resolve()), validation_images=len(val_items), overlap=0))
+    for cand in candidate_splits:
+        if not cand.exists():
+            continue
+        cand_resolved = cand.resolve()
+        if cand_resolved in roots:
+            raise PolicyError(f"calibration root matches validation/test split {cand} -> {cand_resolved}")
+        if cand_resolved in seen_candidates:
+            continue
+        seen_candidates.add(cand_resolved)
+        val_items = _expand_images([cand_resolved], base)
+        val_set = set(val_items)
+        path_overlap = val_set & item_set
+        if path_overlap:
+            raise PolicyError(f"calibration overlaps {len(path_overlap)} validation/test images from {cand}")
+        val_inodes = {_file_identity(p) for p in val_items if p.is_file()}
+        inode_overlap = val_inodes & cal_inodes
+        if inode_overlap:
+            raise PolicyError(f"calibration hardlinks {len(inode_overlap)} validation/test files from {cand}")
+        val_hashes = {sha256_file(p) for p in val_items if p.is_file()}
+        hash_overlap = val_hashes & cal_hash_set
+        if hash_overlap:
+            raise PolicyError(
+                f"calibration contains {len(hash_overlap)} byte-identical copies of validation/test images from {cand}"
+            )
+        if cal_seqs:
+            val_seqs = {s for p in val_items if (s := _sequence_id(p)) is not None}
+            seq_overlap = val_seqs & cal_seqs
+            if seq_overlap:
+                raise PolicyError(
+                    f"calibration shares {len(seq_overlap)} sequence(s) with validation/test split {cand}"
+                )
+        disjoint_checked.append(dict(path=str(cand_resolved), validation_images=len(val_set), overlap=0))
+
     h = hashlib.sha256(data.read_bytes())
     ph = hashlib.sha256()
+    ch = hashlib.sha256()
     for p in items:
         try:
             rel = str(p.relative_to(base))
         except ValueError:
             rel = str(p)
-        h.update(f"{rel}\0{p.stat().st_size}\n".encode())
+        digest = cal_hashes[p]
+        h.update(f"{rel}\0{p.stat().st_size}\0{digest}\n".encode())
         ph.update(f"{p}\n".encode())
+    for digest in sorted(cal_hash_set):
+        ch.update(f"{digest}\n".encode())
     return dict(yaml=str(data), split=split_key, sha256=h.hexdigest(), paths_sha256=ph.hexdigest(),
-                files=len(items), roots=[str(r) for r in roots], disjoint_checked=disjoint_checked)
+                content_sha256=ch.hexdigest(), files=len(items), roots=[str(r) for r in roots],
+                expected_paths=[str(p) for p in items], disjoint_checked=disjoint_checked)
+
+
+def validate_calibration_audit(calibration: dict, audit: dict, *, batch_size: int = 1) -> None:
+    """Verify the INT8 calibrator actually consumed images from ``calibration`` only,
+    accounting for ``drop_last`` when ``batch_size > 1`` (P1-A08)."""
+    if not audit:
+        raise RuntimeError("INT8 calibration audit missing")
+    if audit.get("dataset_paths_sha256") != calibration.get("paths_sha256"):
+        raise RuntimeError(f"INT8 calibrator dataset mismatch: {audit}")
+    consumed = audit.get("consumed_paths")
+    unique_consumed = int(audit.get("unique_images_consumed") or 0)
+    if unique_consumed <= 0:
+        raise RuntimeError(f"INT8 calibrator consumed 0 images: {audit}")
+    expected_paths = set(calibration.get("expected_paths") or [])
+    if consumed is not None and expected_paths:
+        foreign = set(consumed) - expected_paths
+        if foreign:
+            raise RuntimeError(f"INT8 calibrator consumed {len(foreign)} unexpected image(s): {sorted(foreign)[:3]}")
+    bs = max(1, int(audit.get("batch_size") or batch_size or 1))
+    frac = float(audit.get("fraction") if audit.get("fraction") is not None else 1.0)
+    total = int(calibration.get("files") or len(expected_paths))
+    effective = max(1, int(round(total * frac))) if total > 0 else 0
+    # Account for DataLoader(drop_last=True) when effective >= bs.
+    expected_min = (effective // bs) * bs if effective >= bs else effective
+    if unique_consumed < expected_min:
+        raise RuntimeError(
+            f"INT8 calibrator consumed {unique_consumed} unique images, expected at least {expected_min} "
+            f"(total={total}, batch_size={bs}, fraction={frac})"
+        )
+    if bs == 1 and abs(frac - 1.0) < 1e-6:
+        if audit.get("consumed_paths_sha256") != calibration.get("paths_sha256"):
+            raise RuntimeError(f"INT8 calibrator consumed paths hash mismatch: {audit}")
 
 
 # --- environment ----------------------------------------------------------------------------
@@ -268,6 +368,9 @@ def make_job(work_dir: Path, weights: Path, tag: str) -> tuple[Path, Path]:
     return job, copy
 
 
+_EXPORT_LOCK = threading.RLock()  # serialises global monkey-patches and os.chdir (P2-A04)
+
+
 class _AuditedDataLoader:
     """Wrap Ultralytics' calibration dataloader to count batches and record every image path consumed."""
 
@@ -294,13 +397,15 @@ class _AuditedDataLoader:
                     consumed.extend(str(Path(p).resolve()) for p in im_files)
                 yield batch
         finally:
+            unique = sorted(set(consumed))
             self._audit["batches_consumed"] = batches
             self._audit["images_consumed"] = len(consumed)
-            self._audit["unique_images_consumed"] = len(set(consumed))
+            self._audit["unique_images_consumed"] = len(unique)
             h = hashlib.sha256()
-            for p in sorted(set(consumed)):
+            for p in unique:
                 h.update(f"{p}\n".encode())
             self._audit["consumed_paths_sha256"] = h.hexdigest()
+            self._audit["consumed_paths"] = unique
             self._audit["sample_consumed"] = consumed[:5]
 
 
@@ -310,56 +415,58 @@ def ultralytics_export(weights: Path, *, _calib_audit: dict | None = None,
     from ultralytics.engine.exporter import Exporter
     from ultralytics.utils.export import engine as export_eng
 
-    orig_loader = Exporter.get_int8_calibration_dataloader
-    orig_t2o = export_eng.torch2onnx
+    with _EXPORT_LOCK:
+        orig_loader = Exporter.get_int8_calibration_dataloader
+        orig_t2o = export_eng.torch2onnx
 
-    if _dynamic_batch_only and kwargs.get("dynamic"):
-        def batch_only_torch2onnx(model, im, output_file, opset=14, input_names=None,
-                                  output_names=None, dynamic=None):
-            if isinstance(dynamic, dict):
-                dynamic = {k: {0: "batch"} for k in dynamic}
-            return orig_t2o(model, im, output_file, opset=opset, input_names=input_names,
-                            output_names=output_names, dynamic=dynamic)
+        if _dynamic_batch_only and kwargs.get("dynamic"):
+            def batch_only_torch2onnx(model, im, output_file, opset=14, input_names=None,
+                                      output_names=None, dynamic=None):
+                if isinstance(dynamic, dict):
+                    dynamic = {k: {0: "batch"} for k in dynamic}
+                return orig_t2o(model, im, output_file, opset=opset, input_names=input_names,
+                                output_names=output_names, dynamic=dynamic)
 
-        export_eng.torch2onnx = batch_only_torch2onnx
+            export_eng.torch2onnx = batch_only_torch2onnx
 
-    if _calib_audit is not None and kwargs.get("quantize") == 8:
-        def audited_loader(self, prefix=""):
-            loader = orig_loader(self, prefix=prefix)
-            ds = getattr(loader, "dataset", None)
-            im_files = [str(Path(p).resolve()) for p in getattr(ds, "im_files", [])]
-            h = hashlib.sha256()
-            for p in sorted(set(im_files)):
-                h.update(f"{p}\n".encode())
-            _calib_audit.update(
-                data=str(getattr(self.args, "data", "")),
-                split=str(getattr(self.args, "split", "") or "val"),
-                fraction=getattr(self.args, "fraction", 1.0),
-                imgsz=list(self.imgsz) if hasattr(self, "imgsz") else None,
-                batch_size=getattr(loader, "batch_size", None),
-                dataset_images=len(im_files),
-                dataset_paths_sha256=h.hexdigest(),
-                sample_dataset_paths=im_files[:5],
-            )
-            return _AuditedDataLoader(loader, _calib_audit)
+        if _calib_audit is not None and kwargs.get("quantize") == 8:
+            def audited_loader(self, prefix=""):
+                loader = orig_loader(self, prefix=prefix)
+                ds = getattr(loader, "dataset", None)
+                im_files = [str(Path(p).resolve()) for p in getattr(ds, "im_files", [])]
+                h = hashlib.sha256()
+                for p in sorted(set(im_files)):
+                    h.update(f"{p}\n".encode())
+                _calib_audit.update(
+                    data=str(getattr(self.args, "data", "")),
+                    split=str(getattr(self.args, "split", "") or "val"),
+                    fraction=getattr(self.args, "fraction", 1.0),
+                    imgsz=list(self.imgsz) if hasattr(self, "imgsz") else None,
+                    batch_size=getattr(loader, "batch_size", None),
+                    dataset_images=len(im_files),
+                    dataset_paths_sha256=h.hexdigest(),
+                    sample_dataset_paths=im_files[:5],
+                )
+                return _AuditedDataLoader(loader, _calib_audit)
 
-        Exporter.get_int8_calibration_dataloader = audited_loader
+            Exporter.get_int8_calibration_dataloader = audited_loader
 
-    try:
-        return Path(YOLO(str(weights)).export(format="engine", **kwargs))
-    finally:
-        Exporter.get_int8_calibration_dataloader = orig_loader
-        export_eng.torch2onnx = orig_t2o
+        try:
+            return Path(YOLO(str(weights)).export(format="engine", **kwargs))
+        finally:
+            Exporter.get_int8_calibration_dataloader = orig_loader
+            export_eng.torch2onnx = orig_t2o
 
 
 @contextlib.contextmanager
 def cwd(path):
-    old = Path.cwd()
-    os.chdir(path)
-    try:
-        yield
-    finally:
-        os.chdir(old)
+    with _EXPORT_LOCK:
+        old = Path.cwd()
+        os.chdir(path)
+        try:
+            yield
+        finally:
+            os.chdir(old)
 
 
 def build(weights: Path, job: Path, export_args: dict, export_fn=ultralytics_export,
@@ -412,7 +519,8 @@ def inspect_engine(path: Path) -> dict:
     return dict(header_bytes=offset, header=header, io=io, tensorrt=trt.__version__)
 
 
-def validate_inspection(insp: dict, *, policy: dict | None = None, imgsz=None, batch=None, dynamic=None) -> dict:
+def validate_inspection(insp: dict, *, policy: dict | None = None, imgsz=None, batch=None, dynamic=None,
+                        dynamic_batch_only: bool = False) -> dict:
     """Pure checks of an inspection (CPU-testable): one image input, one detection
     output, classes, shapes vs the request, and the layout vs header and policy."""
     sys.path.insert(0, str(SRC))
@@ -439,6 +547,17 @@ def validate_inspection(insp: dict, *, policy: dict | None = None, imgsz=None, b
         lo, opt, hi = inp["profile"]
         profile = dict(kind="dynamic", min=lo, opt=opt, max=hi)
         probe_in = opt
+        if not (1 <= lo[0] <= opt[0] <= hi[0]):
+            problems.append(f"invalid dynamic batch profile {lo[0]}/{opt[0]}/{hi[0]}")
+        if not (lo[2] <= opt[2] <= hi[2] and lo[3] <= opt[3] <= hi[3]):
+            problems.append(f"invalid dynamic spatial profile {lo[2:]}/{opt[2:]}/{hi[2:]}")
+        if dynamic_batch_only:
+            if not (list(lo[2:]) == list(opt[2:]) == list(hi[2:])):
+                problems.append(
+                    f"requested --dynamic-batch-only (locked spatial HxW), got min={lo[2:]} opt={opt[2:]} max={hi[2:]}"
+                )
+            elif imgsz is not None and list(lo[2:]) != [imgsz, imgsz]:
+                problems.append(f"requested locked imgsz {imgsz}, engine spatial profile {lo[2:]}")
     else:
         profile = dict(kind="static", shape=inp["shape"])
         probe_in = inp["shape"]
@@ -746,9 +865,14 @@ def cli(argv=None):
     if a.verify_only is None and a.weights is None:
         p.error("--weights is required to build or adopt")
     if a.adopt_engine is None and a.verify_only is None:
-        a.imgsz = a.imgsz or 640
-        a.batch = a.batch or 1
-        a.quantize = a.quantize or 16
+        if a.imgsz is None:
+            a.imgsz = 640
+        if a.batch is None:
+            a.batch = 1
+        if a.quantize is None:
+            a.quantize = 16
+    if a.dynamic_batch_only and not a.dynamic:
+        p.error("--dynamic-batch-only requires --dynamic")
     for name in ("imgsz", "batch"):
         v = getattr(a, name)
         if v is not None and (v < 1 or (name == "imgsz" and v % 32)):
@@ -845,17 +969,27 @@ def run(a, *, export_fn=ultralytics_export, inspect_fn=inspect_engine, smoke_fn=
     if sha256_file(copy) != weights_sha:
         raise RuntimeError("weights copy differs from the source")
     calib_audit = {} if a.quantize == 8 else None
+    dyn_batch_only = bool(getattr(a, "dynamic_batch_only", False))
     result = build(copy, job, export_args, export_fn=export_fn, calib_audit=calib_audit,
-                   dynamic_batch_only=bool(getattr(a, "dynamic_batch_only", False)))
-    if calib_audit:
-        if calibration and calib_audit.get("dataset_paths_sha256") != calibration.get("paths_sha256"):
-            raise RuntimeError(f"INT8 calibrator loaded unexpected images: {calib_audit}")
-        if calibration is not None:
-            calibration = dict(calibration, audit=calib_audit)
+                   dynamic_batch_only=dyn_batch_only)
+    if a.quantize == 8 and calibration is not None:
+        require_audit = export_fn is ultralytics_export
+        if require_audit and not calib_audit:
+            raise RuntimeError("INT8 calibration audit missing: calibrator dataloader was not observed")
+        if calib_audit:
+            validate_calibration_audit(calibration, calib_audit, batch_size=a.batch)
+            # Omit full path lists from manifest to keep it compact while preserving hashes/samples.
+            audit_summary = {k: v for k, v in calib_audit.items() if k != "consumed_paths"}
+            calibration = {k: v for k, v in calibration.items() if k != "expected_paths"}
+            calibration["audit"] = audit_summary
+        else:
+            calibration = {k: v for k, v in calibration.items() if k != "expected_paths"}
     engine = result.pop("engine")
     insp = inspect_fn(engine)
-    validation = validate_inspection(insp, policy=policy, imgsz=a.imgsz if not a.dynamic else None,
-                                     batch=a.batch, dynamic=a.dynamic)
+    validation = validate_inspection(
+        insp, policy=policy, imgsz=a.imgsz if (not a.dynamic or dyn_batch_only) else None,
+        batch=a.batch, dynamic=a.dynamic, dynamic_batch_only=dyn_batch_only,
+    )
     policy = validation["policy"]
     smoke = smoke_fn(engine, a.sample, a.warmup)
     name = artifact_name(weights, weights_sha, policy, a.imgsz, a.batch, a.dynamic)
