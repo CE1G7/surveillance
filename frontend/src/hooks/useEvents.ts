@@ -1,18 +1,29 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, apiFetch, getJson, type ApiEvent, type Page } from "../api";
-import { KEEP, mergeEvents, type EventStore } from "./eventStore";
-import { syncEvents, type StreamState } from "./eventSync";
-import { readSse } from "./sse";
+import { ApiError } from "../api/client";
+import { acknowledgeEvent, getEvent, listEvents, openEventStream } from "../api/events";
+import type { ApiEvent } from "../api/types";
+import { messageOf } from "../utils/formatting";
+import { KEEP, mergeEvents, type EventStore } from "../lib/eventStore";
+import { syncEvents, type StreamState } from "../lib/eventSync";
+import { readSse } from "../utils/sse";
 
-export type { StreamState } from "./eventSync";
+export { compareEvents } from "../lib/eventStore";
+export type { StreamState } from "../lib/eventSync";
 
 export function useEvents() {
   const [{ recent, opened }, setStore] = useState<EventStore>({ recent: new Map(), opened: null });
   const [stream, setStream] = useState<StreamState>("connecting");
   const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const reload = useCallback(() => setRefresh(n => n + 1), []);
   const open = useCallback((event: ApiEvent | null) => {
-    setStore(prev => ({ ...prev, opened: event && (prev.recent.get(event.id) ?? event) }));
+    setLoadError("");
+    setLoading(!!event);
+    setStore(prev => {
+      const live = event && prev.recent.get(event.id);
+      return { ...prev, opened: event && live && live.seq > event.seq ? live : event };
+    });
   }, []);
   const merge = useCallback((incoming: ApiEvent[]) => {
     setStore(prev => mergeEvents(prev, incoming));
@@ -22,8 +33,8 @@ export function useEvents() {
     const ctrl = new AbortController();
     void syncEvents({
       signal: ctrl.signal,
-      list: async (signal) => (await getJson<Page<ApiEvent>>(`/events?limit=${KEEP}`, { signal })).items,
-      openStream: async (headers, signal) => readSse((await apiFetch("/events/stream", { signal, headers })).body!),
+      list: async (signal) => (await listEvents({ limit: KEEP }, signal)).items,
+      openStream: async (headers, signal) => readSse(await openEventStream(Number(headers["Last-Event-ID"] ?? 0), signal)),
       merge,
       setStream,
       sleep,
@@ -39,15 +50,22 @@ export function useEvents() {
     if (!id) return;
     const ctrl = new AbortController();
     const { signal } = ctrl;
+    setLoading(true);
+    setLoadError("");
     (async () => {
       for (let n = 0; n < (waiting ? 12 : 3) && !signal.aborted; n++) {
         try {
-          const event: ApiEvent = await getJson<ApiEvent>(`/events/${id}`, { signal });
+          const event = await getEvent(id, signal);
           if (signal.aborted) return;
+          setLoadError("");
           setStore(prev => mergeEvents(prev, [event], id));
           if (event.id === id && event.has_clip) return;
         } catch (e) {
-          if (signal.aborted || (e instanceof ApiError && e.status === 401)) return;
+          if (signal.aborted) return;
+          setLoadError(messageOf(e));
+          if (e instanceof ApiError && e.status === 401) return;
+        } finally {
+          if (!signal.aborted) setLoading(false);
         }
         await sleep(Math.min(2000 * 2 ** n, 30_000), signal);
       }
@@ -57,11 +75,12 @@ export function useEvents() {
 
   const events = useMemo(() => [...recent.values()], [recent]);
   const setAcknowledged = useCallback(async (id: string, acknowledged: boolean) => {
-    const r = await apiFetch(`/events/${id}/star`, { method: acknowledged ? "PUT" : "DELETE" });
-    merge([await r.json()]);
+    const saved = await acknowledgeEvent(id, acknowledged);
+    merge([saved]);
+    return saved;
   }, [merge]);
 
-  return { events, opened, open, stream, setAcknowledged, reload };
+  return { events, opened, open, stream, setAcknowledged, reload, loading, loadError };
 }
 
 function sleep(ms: number, signal: AbortSignal) {

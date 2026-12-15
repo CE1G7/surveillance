@@ -1,0 +1,264 @@
+import asyncio
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import uuid4
+
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+from sqlalchemy.schema import CreateSchema, DropSchema
+
+
+@unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "Set TEST_DATABASE_URL to run PostgreSQL integration tests")
+class ApiContracts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        resources = ExitStack()
+        cls.addClassCleanup(resources.close)
+        url = make_url(os.environ["TEST_DATABASE_URL"])
+        schema = f"contract_{uuid4().hex}"
+        engine = create_engine(url)
+        resources.callback(engine.dispose)
+        with engine.begin() as connection:
+            connection.execute(CreateSchema(schema))
+
+        def drop_schema():
+            with engine.begin() as connection:
+                connection.execute(DropSchema(schema, cascade=True))
+
+        resources.callback(drop_schema)
+        cls.media_dir = resources.enter_context(TemporaryDirectory())
+        resources.enter_context(patch.dict(os.environ, {
+            "POSTGRES_USER": url.username or "",
+            "POSTGRES_PASSWORD": url.password or "",
+            "POSTGRES_HOST": url.host or "localhost",
+            "POSTGRES_PORT": str(url.port or 5432),
+            "POSTGRES_DB": url.database or "",
+            "PGOPTIONS": f"-c search_path={schema}",
+            "JWT_SECRET": "integration-test-secret-for-access-tokens",
+            "MEDIA_TOKEN_SECRET": "integration-test-secret-for-media-tokens",
+            "EDGE_API_KEY": "integration-test-edge-key",
+            "RTSP_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+            "MEDIA_DIR": cls.media_dir,
+            "API_PREFIX": "/api/v1",
+        }))
+        from app.main import app
+
+        cls.client = resources.enter_context(TestClient(app))
+        cls.edge = {"X-Edge-Key": os.environ["EDGE_API_KEY"]}
+
+    def setUp(self):
+        from app.db import SessionLocal
+        from app.enums import Role
+        from app.models import User
+        from app.security import create_access_token, hash_password
+
+        self.tag = uuid4().hex[:8]
+        self.admin_email = f"admin-{self.tag}@example.com"
+        with SessionLocal.begin() as session:
+            admin = User(email=self.admin_email, name="Test admin", role=Role.admin,
+                         password_hash=hash_password("test-password"))
+            session.add(admin)
+            session.flush()
+            self.admin_id = admin.id
+        self.admin = {"Authorization": f"Bearer {create_access_token(self.admin_id)[0]}"}
+
+    def request(self, method, path, status=200, *, headers=None, **options):
+        response = self.client.request(method, f"/api/v1{path}", headers=self.admin if headers is None else headers,
+                                       **options)
+        self.assertEqual(response.status_code, status, response.text)
+        return response
+
+    def create_area(self):
+        return self.request("POST", "/areas", 201, json={"name": f" Yard {self.tag} "}).json()
+
+    def create_camera(self, area_id):
+        return self.request("POST", "/cameras", 201, json={
+            "name": "Gate", "area_id": area_id, "rtsp_url": "rtsp://user:password@camera.example/gate",
+            "zones": [{"name": "Perimeter", "polygon": [[0, 0], [1, 0], [1, 1]]}],
+        }).json()
+
+    def create_operator(self, area_id):
+        from app.security import create_access_token
+
+        user = self.request("POST", "/users", 201, json={
+            "email": f"operator-{self.tag}@example.com", "name": "Gate operator",
+            "password": "test-password", "area_ids": [area_id],
+        }).json()
+        return user, {"Authorization": f"Bearer {create_access_token(user['id'])[0]}"}
+
+    def ingest(self, event_id, camera_id, *, snapshot=None, status=201, **overrides):
+        return self.request("POST", f"/edge/events/{event_id}", status, headers=self.edge, json={
+            "camera_id": camera_id, "detected_at": "2026-12-01T10:00:00Z", "confidence": 0.8,
+            "config_version": 0, "snapshot_base64": snapshot, **overrides,
+        }).json()
+
+    def test_admin_crud_filters_and_permissions(self):
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, operator_auth = self.create_operator(area["id"])
+        self.assertEqual(area["name"], f"Yard {self.tag}")
+        users = self.request("GET", f"/users?area_id={area['id']}&role=operator").json()
+        self.assertEqual([user["id"] for user in users], [operator["id"]])
+        self.assertEqual(self.request("GET", f"/users?area_id={area['id']}&role=admin").json(), [])
+        self.assertTrue(any(user["id"] == self.admin_id for user in self.request("GET", "/users").json()))
+        self.request("GET", "/users", 403, headers=operator_auth)
+        self.assertIsNone(self.request("GET", f"/cameras/{camera['id']}", headers=operator_auth).json()["rtsp_url"])
+        self.assertEqual(self.request("GET", "/areas", headers=operator_auth).json()[0]["camera_ids"], [camera["id"]])
+        camera["enabled"] = False
+        saved = self.request("PUT", f"/cameras/{camera['id']}", json=camera).json()
+        self.assertEqual(saved["zones"], camera["zones"])
+        self.request("GET", f"/media/streams/{camera['id']}", 404, headers=operator_auth)
+        config = self.request("GET", "/edge/config", headers=self.edge)
+        self.request("GET", "/edge/config", 304, headers={**self.edge, "If-None-Match": config.headers["etag"]})
+        self.request("POST", "/edge/heartbeat", headers=self.edge, json={"cameras": []})
+        self.request("DELETE", f"/areas/{area['id']}", 409)
+        self.request("DELETE", f"/cameras/{camera['id']}", 204)
+        self.request("DELETE", f"/areas/{area['id']}", 204)
+        self.assertEqual(self.request("GET", f"/users/{operator['id']}").json()["area_ids"], [])
+        self.request("DELETE", f"/users/{operator['id']}", 204)
+
+    def test_request_validation_and_legacy_response_contract(self):
+        area = self.create_area()
+        payload = {"name": "Gate", "area_id": area["id"], "rtsp_url": "rtsp://camera.example"}
+        self.request("POST", "/cameras", 422, json={**payload, "name": " "})
+        self.request("POST", "/cameras", 422, json={**payload, "name": "x" * 201})
+        invalid_url = self.request("POST", "/cameras", 422, json={**payload, "rtsp_url": "http://secret@camera.example"})
+        self.assertNotIn("secret", invalid_url.text)
+        zone = {"id": "same", "name": "Perimeter", "polygon": [[0, 0], [1, 0], [1, 1]]}
+        self.request("POST", "/cameras", 422, json={**payload, "zones": [zone, zone]})
+        self.request("POST", "/cameras", 422, json={**payload, "zones": [{**zone, "polygon": [[0, 0], [0.5, 0.5], [1, 1]]}]})
+        self.request("POST", "/cameras", 422, json={**payload, "zones": [{**zone, "polygon": [[0, 0], [1.1, 0], [1, 1]]}]})
+        camera = self.create_camera(area["id"])
+        self.ingest(uuid4(), camera["id"], status=422, detected_at="2026-12-01T10:00:00")
+        self.ingest(uuid4(), camera["id"], status=422, bbox={"x": 0.9, "y": 0, "w": 0.5, "h": 1})
+        self.ingest(uuid4(), camera["id"], status=422, zone_id="x" * 65)
+        from app.db import SessionLocal
+        from app.models import Camera
+
+        with SessionLocal.begin() as session:
+            session.get(Camera, camera["id"]).zones = [{"id": None, "name": "", "polygon": []}]
+        legacy = self.request("GET", f"/cameras/{camera['id']}").json()
+        self.assertEqual(legacy["zones"][0]["polygon"], [])
+        schema = self.client.get("/openapi.json").json()
+        users = schema["paths"]["/api/v1/users"]["get"]
+        self.assertEqual(users["responses"]["200"]["content"]["application/json"]["schema"]["type"], "array")
+        self.assertIn("has_clip", {p["name"] for p in schema["paths"]["/api/v1/events"]["get"]["parameters"]})
+
+    def test_clip_filter_and_concurrent_media_retries(self):
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        event_id, newer_id = uuid4(), uuid4()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            def post_snapshot(snapshot):
+                return self.client.post(f"/api/v1/edge/events/{event_id}", headers=self.edge, json={
+                    "camera_id": camera["id"], "detected_at": "2026-12-01T10:00:00Z",
+                    "confidence": 0.8, "config_version": 0, "snapshot_base64": snapshot,
+                })
+
+            first, second = list(pool.map(post_snapshot, ["Zmlyc3Q=", "c2Vjb25k"]))
+        self.assertEqual(sorted([first.status_code, second.status_code]), [200, 201])
+        event = self.request("GET", f"/events/{event_id}").json()
+        self.assertEqual(self.client.get(event["snapshot_url"]).content, b"first" if first.status_code == 201 else b"second")
+        self.assertEqual(len(list(Path(self.media_dir).glob(f"snapshots/{event_id}-*"))), 1)
+        self.ingest(newer_id, camera["id"], detected_at="2026-12-01T11:00:00Z")
+        for clip in [b"first clip", b"second clip"]:
+            self.request("PUT", f"/edge/events/{event_id}/clip", content=clip,
+                         headers={**self.edge, "Content-Type": "video/mp4"})
+        self.assertEqual(len(list(Path(self.media_dir).glob(f"clips/{event_id}-*"))), 1)
+        result = self.request("GET", f"/events?camera_id={camera['id']}&has_clip=true&limit=1").json()
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["items"][0]["id"], str(event_id))
+        self.assertEqual(self.client.get(result["items"][0]["clip_url"]).content, b"second clip")
+        self.assertGreater(result["items"][0]["seq"], event["seq"])
+        self.assertEqual(self.request("GET", f"/events?camera_id={camera['id']}&has_clip=false").json()["items"][0]["id"],
+                         str(newer_id))
+        self.request("DELETE", f"/cameras/{camera['id']}", 409)
+
+    def test_failed_media_writes_leave_no_candidate_file(self):
+        from app.repositories.events import EventRepository
+
+        camera = self.create_camera(self.create_area()["id"])
+        event_id = uuid4()
+        with patch.object(EventRepository, "add_if_new", side_effect=RuntimeError("database write failed")):
+            with self.assertRaisesRegex(RuntimeError, "database write failed"):
+                self.ingest(event_id, camera["id"], snapshot="Zmlyc3Q=")
+        self.assertEqual(list(Path(self.media_dir).glob(f"snapshots/{event_id}-*")), [])
+        self.request("GET", f"/events/{event_id}", 404)
+        self.ingest(event_id, camera["id"])
+        upload_headers = {**self.edge, "Content-Type": "video/mp4"}
+        self.request("PUT", f"/edge/events/{event_id}/clip", content=b"original clip", headers=upload_headers)
+        with patch.object(EventRepository, "set_clip", side_effect=RuntimeError("database write failed")):
+            with self.assertRaisesRegex(RuntimeError, "database write failed"):
+                self.request("PUT", f"/edge/events/{event_id}/clip", content=b"failed clip", headers=upload_headers)
+        self.assertEqual(len(list(Path(self.media_dir).glob(f"clips/{event_id}-*"))), 1)
+        event = self.request("GET", f"/events/{event_id}").json()
+        self.assertEqual(self.client.get(event["clip_url"]).content, b"original clip")
+
+    def test_migrations_match_orm_metadata(self):
+        from alembic import command
+        from app.db import migration_config
+
+        command.check(migration_config())
+
+    def test_sse_without_cursor_and_permission_changes(self):
+        from app.deps import StreamIdentity
+        from app.routers.events import _latest_seq, _poll, stream_events
+        from app.util import utcnow
+
+        class ConnectedRequest:
+            async def is_disconnected(self):
+                return False
+
+        async def next_stream_message(event_id, camera_id):
+            identity = StreamIdentity(self.admin_id, int(utcnow().timestamp()) + 10)
+            response = await stream_events(ConnectedRequest(), identity)
+            iterator = response.body_iterator
+            try:
+                self.assertEqual(await anext(iterator), "retry: 3000\n\n")
+                self.ingest(event_id, camera_id)
+                self.assertIn(str(event_id), await asyncio.wait_for(anext(iterator), 3))
+            finally:
+                await iterator.aclose()
+
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, _ = self.create_operator(area["id"])
+        start = _latest_seq()
+        event_id = uuid4()
+        asyncio.run(next_stream_message(event_id, camera["id"]))
+        self.assertIn(str(event_id), _poll(start, operator["id"])[0][1])
+        operator["area_ids"] = []
+        self.request("PUT", f"/users/{operator['id']}", json=operator)
+        self.assertEqual(_poll(start, operator["id"]), [])
+        self.request("DELETE", f"/users/{operator['id']}", 204)
+        self.assertIsNone(_poll(start, operator["id"]))
+
+    def test_sse_closes_when_access_token_expires(self):
+        from app.deps import StreamIdentity
+        from app.routers.events import stream_events
+
+        async def read_expired_stream():
+            response = await stream_events(None, StreamIdentity(self.admin_id, 0), last_event_id=0)
+            return [message async for message in response.body_iterator]
+
+        self.assertEqual(asyncio.run(read_expired_stream()), ["retry: 3000\n\n"])
+
+    def test_refresh_token_rotates_once_under_concurrency(self):
+        pair = self.request("POST", "/auth/login", headers={}, json={
+            "email": self.admin_email, "password": "test-password",
+        }).json()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            def refresh(_):
+                return self.client.post("/api/v1/auth/refresh", json={"refresh_token": pair["refresh_token"]})
+
+            responses = list(pool.map(refresh, range(2)))
+        self.assertEqual(sorted(response.status_code for response in responses), [200, 401])
+        new_pair = next(response.json() for response in responses if response.status_code == 200)
+        self.request("POST", "/auth/refresh", 401, headers={}, json={"refresh_token": new_pair["refresh_token"]})

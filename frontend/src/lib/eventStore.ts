@@ -1,6 +1,10 @@
-import type { ApiEvent } from "../api";
+import type { ApiEvent } from "../api/types";
 
 export const KEEP = 200;
+
+export function compareEvents(a: ApiEvent, b: ApiEvent) {
+  return Date.parse(b.detected_at) - Date.parse(a.detected_at) || b.seq - a.seq;
+}
 
 export interface EventStore {
   recent: Map<string, ApiEvent>;
@@ -26,8 +30,7 @@ export function mergeEvents(store: EventStore, incoming: ApiEvent[], requestedId
     if (opened?.id === event.id) opened = event;
     recent.set(event.id, event);
   }
-  const sorted = [...recent.values()].sort((a, b) =>
-    Date.parse(b.detected_at) - Date.parse(a.detected_at) || b.seq - a.seq);
+  const sorted = [...recent.values()].sort(compareEvents);
   return { recent: new Map(sorted.slice(0, KEEP).map(e => [e.id, e])), opened };
 }
 

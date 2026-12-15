@@ -12,7 +12,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let msg: Partial<SseMessage> & { data?: string } = {};
+  let msg: Partial<SseMessage> = {};
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -37,6 +37,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
       }
     }
   } finally {
+    await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

@@ -46,7 +46,7 @@ def get_area_status(area_id: int, user: CurrentUser, areas: AreasDep, cameras: C
 def create_area(body: AreaIn, admin: AdminUser, session: SessionDep, areas: AreasDep, audit: AuditDep):
     if areas.get_by_name(body.name):
         raise HTTPException(409, NAME_TAKEN)
-    with conflict_on_integrity(session, NAME_TAKEN):
+    with conflict_on_integrity(session, NAME_TAKEN, "areas_name_key"):
         area = areas.add(Area(name=body.name, description=body.description))
         audit.record("area_created", user_id=admin.id, area_id=area.id)
         session.commit()
@@ -61,7 +61,7 @@ def update_area(area_id: int, body: AreaIn, admin: AdminUser, session: SessionDe
     other = areas.get_by_name(body.name)
     if other is not None and other.id != area.id:
         raise HTTPException(409, NAME_TAKEN)
-    with conflict_on_integrity(session, NAME_TAKEN):
+    with conflict_on_integrity(session, NAME_TAKEN, "areas_name_key"):
         area.name, area.description = body.name, body.description
         audit.record("area_updated", user_id=admin.id, area_id=area.id)
         session.commit()
@@ -76,7 +76,10 @@ def delete_area(area_id: int, admin: AdminUser, session: SessionDep, areas: Area
     if area.cameras:
         raise HTTPException(409, "Area still has cameras; move or delete them first")
     # Events keep their area for as long as they exist, so an area with recorded events can't be deleted.
-    with conflict_on_integrity(session, "Area still has recorded events and cannot be deleted"):
+    with (
+        conflict_on_integrity(session, "Area still has recorded events and cannot be deleted", "events_area_id_fkey"),
+        conflict_on_integrity(session, "Area still has cameras; move or delete them first", "cameras_area_id_fkey"),
+    ):
         areas.delete(area)
         audit.record("area_deleted", user_id=admin.id, detail=f"area {area_id}")
         session.commit()

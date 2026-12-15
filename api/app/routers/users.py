@@ -46,7 +46,10 @@ def create_user(body: UserCreate, admin: AdminUser, session: SessionDep, users: 
     email = body.email.lower()
     if users.get_by_email(email):
         raise HTTPException(409, EMAIL_TAKEN)
-    with conflict_on_integrity(session, EMAIL_TAKEN):
+    with (
+        conflict_on_integrity(session, EMAIL_TAKEN, "ix_users_email"),
+        conflict_on_integrity(session, "An assigned area no longer exists", "user_areas_area_id_fkey"),
+    ):
         user = users.add(User(email=email, name=body.name, role=body.role, password_hash=hash_password(body.password)))
         _set_areas(users, user, body.area_ids)
         audit.record("user_created", user_id=admin.id, detail=f"user {user.id}")
@@ -75,7 +78,10 @@ def update_user(
     other = users.get_by_email(email)
     if other is not None and other.id != user.id:
         raise HTTPException(409, EMAIL_TAKEN)
-    with conflict_on_integrity(session, EMAIL_TAKEN):
+    with (
+        conflict_on_integrity(session, EMAIL_TAKEN, "ix_users_email"),
+        conflict_on_integrity(session, "An assigned area no longer exists", "user_areas_area_id_fkey"),
+    ):
         user.email, user.name, user.role = email, body.name, body.role
         _set_areas(users, user, body.area_ids)
         if body.password:

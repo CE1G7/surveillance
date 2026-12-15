@@ -1,5 +1,5 @@
-import type { ApiEvent } from "../api";
-import type { SseMessage } from "./sse";
+import type { ApiEvent } from "../api/types";
+import type { SseMessage } from "../utils/sse";
 
 export type StreamState = "connecting" | "live" | "reconnecting";
 

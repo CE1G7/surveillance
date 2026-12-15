@@ -15,9 +15,9 @@ from app.util import utcnow
 
 @pytest.fixture
 def postgres():
-    url = os.getenv("TEST_POSTGRES_URL")
+    url = os.getenv("TEST_POSTGRES_URL") or os.getenv("TEST_DATABASE_URL")
     if not url:
-        pytest.skip("set TEST_POSTGRES_URL to a PostgreSQL test database")
+        pytest.skip("set TEST_DATABASE_URL to a PostgreSQL test database")
     schema = f"test_events_{uuid4().hex}"
     engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
     try:

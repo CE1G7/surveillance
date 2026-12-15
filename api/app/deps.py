@@ -20,7 +20,7 @@ from app.repositories import (
     RefreshTokenRepository,
     UserRepository,
 )
-from app.security import TokenError, decode_access_token
+from app.security import TokenError, decode_access_claims
 from app.storage import LocalStorage, get_storage
 
 
@@ -80,17 +80,18 @@ def _unauthenticated(detail: str = "Not authenticated") -> HTTPException:
     return HTTPException(status.HTTP_401_UNAUTHORIZED, detail, headers={"WWW-Authenticate": "Bearer"})
 
 
-def _user_id_from(creds: HTTPAuthorizationCredentials | None) -> int:
+def _access_claims(creds: HTTPAuthorizationCredentials | None) -> tuple[int, int]:
     if creds is None:
         raise _unauthenticated()
     try:
-        return decode_access_token(creds.credentials)
+        return decode_access_claims(creds.credentials)
     except TokenError:
         raise _unauthenticated("Invalid or expired token") from None
 
 
 def get_current_user(users: UsersDep, creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]) -> User:
-    user = users.get(_user_id_from(creds))
+    user_id, _ = _access_claims(creds)
+    user = users.get(user_id)
     if user is None:
         raise _unauthenticated("Invalid or expired token")
     return user
@@ -114,22 +115,21 @@ def ensure_area_access(user: User, area_id: int) -> None:
 
 
 @dataclass(frozen=True)
-class Principal:
-    # Who is calling, without holding a database session open. For the SSE stream.
-    id: int
-    area_ids: list[int] | None  # None = every area (admin)
+class StreamIdentity:
+    user_id: int
+    expires_at: int
 
 
-def get_principal(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]) -> Principal:
-    user_id = _user_id_from(creds)
+def get_stream_identity(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]) -> StreamIdentity:
+    # Validate the initial request without keeping a session open for the stream.
+    user_id, expires_at = _access_claims(creds)
     with SessionLocal() as session:
-        user = session.get(User, user_id)
-        if user is None:
+        if session.get(User, user_id) is None:
             raise _unauthenticated("Invalid or expired token")
-        return Principal(id=user.id, area_ids=None if user.role == Role.admin else user.area_ids)
+    return StreamIdentity(user_id, expires_at)
 
 
-PrincipalDep = Annotated[Principal, Depends(get_principal)]
+StreamUser = Annotated[StreamIdentity, Depends(get_stream_identity)]
 
 
 def require_edge(key: Annotated[str | None, Depends(_edge_key)]) -> None:

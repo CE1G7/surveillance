@@ -1,3 +1,6 @@
+from pathlib import Path
+
+from alembic.config import Config
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import sessionmaker
@@ -6,6 +9,10 @@ from sqlalchemy.orm import sessionmaker
 SessionLocal = sessionmaker(expire_on_commit=False)
 
 _engine: Engine | None = None
+
+
+def migration_config() -> Config:
+    return Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
 
 
 def init_engine(url: str | URL, **engine_kwargs) -> Engine:

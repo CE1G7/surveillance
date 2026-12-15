@@ -1,12 +1,18 @@
 from datetime import datetime
-from typing import Generic, TypeVar
+from math import fsum
+from typing import Annotated, Generic, TypeVar
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, StringConstraints, field_validator, model_validator
 
 from app.enums import CameraKind, Role
 
 T = TypeVar("T")
+EntityName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+ZoneId = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+FrameCoordinate = Annotated[float, Field(ge=0, le=1)]
+NonNegativeDbInteger = Annotated[int, Field(ge=0, le=2_147_483_647)]
 
 
 class ORMOut(BaseModel):
@@ -47,15 +53,15 @@ class UserOut(ORMOut):
 
 class UserCreate(BaseModel):
     email: EmailStr
-    name: str
+    name: EntityName
     password: str = Field(min_length=8)
     role: Role = Role.operator
-    area_ids: list[int] = []
+    area_ids: list[int] = Field(default_factory=list)
 
 
 class UserUpdate(BaseModel):
     email: EmailStr
-    name: str
+    name: EntityName
     role: Role
     area_ids: list[int]
     password: str | None = Field(default=None, min_length=8)
@@ -67,7 +73,7 @@ class PasswordChange(BaseModel):
 
 
 class AreaIn(BaseModel):
-    name: str
+    name: EntityName
     description: str | None = None
 
 
@@ -107,18 +113,53 @@ class Zone(BaseModel):
     polygon: list[tuple[float, float]]
 
 
+class ZoneIn(Zone):
+    id: ZoneId | None = None
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    polygon: list[tuple[FrameCoordinate, FrameCoordinate]] = Field(min_length=3)
+
+    @field_validator("polygon")
+    @classmethod
+    def validate_polygon(cls, points):
+        if len(set(points)) != len(points):
+            raise ValueError("polygon vertices must be distinct")
+        edges = zip(points, points[1:] + points[:1])
+        area = fsum(x * next_y - next_x * y for (x, y), (next_x, next_y) in edges)
+        if abs(area) <= 1e-10:
+            raise ValueError("polygon must have a nonzero area")
+        return points
+
+
 class CameraIn(BaseModel):
-    name: str
+    name: EntityName
     kind: CameraKind = CameraKind.fixed
     area_id: int
     rtsp_url: str | None = None  # required for fixed cameras; the drone pushes its stream instead
     enabled: bool = True
-    zones: list[Zone] = []
+    zones: list[ZoneIn] = Field(default_factory=list)
+
+    @field_validator("rtsp_url")
+    @classmethod
+    def validate_rtsp_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            url = urlsplit(value)
+            if url.scheme in {"rtsp", "rtsps"} and url.hostname and not any(c.isspace() for c in value):
+                # Accessing port also rejects malformed or out-of-range values.
+                if url.port is None or url.port > 0:
+                    return value
+        except ValueError:
+            pass
+        raise ValueError("must be an RTSP or RTSPS URL with a host")
 
     @model_validator(mode="after")
-    def _fixed_camera_needs_url(self):
+    def validate_camera(self):
         if self.kind == CameraKind.fixed and not self.rtsp_url:
             raise ValueError("rtsp_url is required for fixed cameras")
+        ids = [zone.id for zone in self.zones if zone.id is not None]
+        if len(set(ids)) != len(ids):
+            raise ValueError("zone IDs must be unique within a camera")
         return self
 
 
@@ -139,6 +180,19 @@ class BBox(BaseModel):
     y: float
     w: float
     h: float
+
+
+class BBoxIn(BBox):
+    x: FrameCoordinate
+    y: FrameCoordinate
+    w: FrameCoordinate
+    h: FrameCoordinate
+
+    @model_validator(mode="after")
+    def within_frame(self):
+        if self.x + self.w > 1 + 1e-9 or self.y + self.h > 1 + 1e-9:
+            raise ValueError("bounding box must fit inside the frame")
+        return self
 
 
 class EventOut(BaseModel):
@@ -176,11 +230,11 @@ class StreamAccess(BaseModel):
 
 class EdgeEventCreate(BaseModel):
     camera_id: int
-    detected_at: datetime
+    detected_at: AwareDatetime
     confidence: float = Field(ge=0, le=1)
-    bbox: BBox | None = None
-    zone_id: str | None = None
-    config_version: int
+    bbox: BBoxIn | None = None
+    zone_id: ZoneId | None = None
+    config_version: NonNegativeDbInteger
     snapshot_base64: str | None = None
 
 
@@ -198,9 +252,9 @@ class ClipAck(BaseModel):
 
 
 class DetectionSettings(BaseModel):
-    confidence_threshold: float = 0.5
-    cooldown_seconds: int = 20
-    min_frames: int = 3
+    confidence_threshold: float = Field(default=0.5, ge=0, le=1)
+    cooldown_seconds: int = Field(default=20, ge=0)
+    min_frames: int = Field(default=3, ge=1)
 
 
 class EdgeCameraConfig(BaseModel):
@@ -227,9 +281,9 @@ class HeartbeatCamera(BaseModel):
 
 
 class HeartbeatIn(BaseModel):
-    config_version: int | None = None
-    uptime_seconds: int | None = None
-    cameras: list[HeartbeatCamera] = []
+    config_version: NonNegativeDbInteger | None = None
+    uptime_seconds: NonNegativeDbInteger | None = None
+    cameras: list[HeartbeatCamera] = Field(default_factory=list)
 
 
 class HeartbeatOut(BaseModel):

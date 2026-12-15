@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.dialects.sqlite.base import SQLiteCompiler
 from sqlalchemy.orm import sessionmaker
 
-from app import deps
+from app import deps, event_media
 from app.config import get_settings
 from app.models import Area, Base, Camera, Event, User
 from app.repositories import EventRepository
@@ -34,6 +34,7 @@ def site(monkeypatch, tmp_path):
     sessions = sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(events, "SessionLocal", sessions)
     monkeypatch.setattr(deps, "SessionLocal", sessions)
+    monkeypatch.setattr(event_media, "SessionLocal", sessions)
     with sessions.begin() as s:
         area = Area(id=1, name="visible")
         s.add(User(id=1, name="operator", email="test@example.org", password_hash="", areas=[area]))

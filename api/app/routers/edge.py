@@ -1,5 +1,3 @@
-import base64
-import binascii
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -7,6 +5,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.deps import CamerasDep, EdgeDep, EventsDep, SessionDep, StorageDep, require_edge
+from app.event_media import attach_clip, event_exists, ingest_event
 from app.schemas import (
     ClipAck,
     DetectionSettings,
@@ -24,16 +23,15 @@ router = APIRouter(prefix="/edge", tags=["edge"], dependencies=[Depends(require_
 
 
 @router.get("/config", response_model=EdgeConfig)
-def get_config(request: Request, response: Response, session: SessionDep, edge: EdgeDep, cameras: CamerasDep):
-    config = edge.get_config()
-    session.commit()
+def get_config(request: Request, response: Response, edge: EdgeDep, cameras: CamerasDep):
+    config = edge.get_config(shared_lock=True)
     etag = f'"{config.version}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
     response.headers["ETag"] = etag
     return EdgeConfig(
         version=config.version,
-        cameras=[EdgeCameraConfig.model_validate(c, from_attributes=True) for c in cameras.list_all()],
+        cameras=[EdgeCameraConfig.model_validate(c, from_attributes=True) for c in cameras.list_all(include_rtsp=True)],
         detection=DetectionSettings(**config.detection),
         retention_days=config.retention_days,
     )
@@ -58,36 +56,7 @@ def create_event(
 ):
     """201 on first receipt; 200 with created=false when the edge device retries an event we already have
     (the id comes from the edge device, which makes retries after an outage safe)."""
-    event = events.get(event_id)
-    created = False
-    if event is None:
-        camera = cameras.get(body.camera_id)
-        if camera is None:
-            raise HTTPException(422, f"Unknown camera_id {body.camera_id}")
-        snapshot_key = None
-        if body.snapshot_base64:
-            try:
-                data = base64.b64decode(body.snapshot_base64, validate=True)
-            except (binascii.Error, ValueError):
-                raise HTTPException(422, "snapshot_base64 is not valid base64") from None
-            if len(data) > get_settings().max_snapshot_bytes:
-                raise HTTPException(413, "Snapshot too large")
-            snapshot_key = storage.save_snapshot(event_id, data)
-        created = events.add_if_new(
-            {
-                "id": event_id,
-                "camera_id": camera.id,
-                "area_id": camera.area_id,
-                "detected_at": body.detected_at,
-                "confidence": body.confidence,
-                "bbox": body.bbox.model_dump() if body.bbox else None,
-                "zone_id": body.zone_id,
-                "config_version": body.config_version,
-                "snapshot_path": snapshot_key,
-            }
-        )
-        session.commit()
-        event = events.get(event_id)  # on a lost race, the event the other request created
+    event, created = ingest_event(event_id, body, session, events, cameras, storage)
     response.status_code = 201 if created else 200
     return EdgeEventAck(
         id=event_id,
@@ -103,23 +72,24 @@ def create_event(
     response_model=ClipAck,
     openapi_extra={"requestBody": {"required": True, "content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}}},
 )
-async def upload_clip(event_id: UUID, request: Request, session: SessionDep, events: EventsDep, storage: StorageDep):
+async def upload_clip(event_id: UUID, request: Request, storage: StorageDep):
     max_bytes = get_settings().max_clip_bytes
-    if not request.headers.get("content-type", "").startswith("video/mp4"):
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "video/mp4":
         raise HTTPException(415, "Content-Type must be video/mp4")
-    if int(request.headers.get("content-length") or 0) > max_bytes:
+    try:
+        length = int(request.headers.get("content-length", "0"))
+        if length < 0:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(400, "Invalid Content-Length") from None
+    if length > max_bytes:
         raise HTTPException(413, "Clip too large")
-    event = await run_in_threadpool(events.get, event_id)
-    if event is None:
+    if not await run_in_threadpool(event_exists, event_id):
         raise HTTPException(404, "Event not found")
     try:
         key, size = await storage.save_clip(event_id, request.stream(), max_bytes)
     except ClipTooLarge:
         raise HTTPException(413, "Clip too large") from None
 
-    def save() -> None:
-        events.set_clip(event, key, size)  # also bumps seq, so dashboards are told the clip is ready
-        session.commit()
-
-    await run_in_threadpool(save)
+    await run_in_threadpool(attach_clip, event_id, key, size, storage)
     return ClipAck(id=event_id, size_bytes=size)
