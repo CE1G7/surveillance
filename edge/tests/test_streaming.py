@@ -472,3 +472,51 @@ def test_p1_a10_redacts_standalone_tokens_in_errors_and_intermediate_path_segmen
     blob = str(cap.metrics()) + "\n" + "\n".join(r.getMessage() for r in caplog.records)
     for secret in ("DETACHED_TOK_777", "QUOTED_TOK_888", "ABC/DEF==", "DEF==", "eyJabc123", "PATHSECRET99", "PW123"):
         assert secret not in blob
+
+
+def test_low_latency_probe_analyze_options_and_slice_thread_type(monkeypatch):
+    """StreamCapture sets bounded probesize/analyzeduration and SLICE decode threading to avoid
+    multi-second RTSP startup and frame-threading latency."""
+    import av
+    from streaming import _PyAVStreamSource
+
+    opts = build_ffmpeg_options("rtsp://mediamtx:8554/live/stream", transport="tcp", read_timeout_s=3.0)
+    assert opts["probesize"] == "500000"
+    assert opts["analyzeduration"] == "500000"
+
+    # Clamping and explicit disable
+    clamped = build_ffmpeg_options("rtsp://cam/1", probesize=100, analyze_duration_us=100)
+    assert clamped["probesize"] == "32768" and clamped["analyzeduration"] == "50000"
+    omitted = build_ffmpeg_options("rtsp://cam/1", probesize=None, analyze_duration_us=0)
+    assert "probesize" not in omitted and "analyzeduration" not in omitted
+
+    # _PyAVStreamSource configures thread_type="SLICE" by default
+    class _FakeVideoStream:
+        thread_type = None
+        average_rate = 30
+        guessed_rate = 30
+        time_base = 1 / 90000
+
+    class _FakeStreams:
+        video = [_FakeVideoStream()]
+
+    class _FakeContainer:
+        streams = _FakeStreams()
+        def demux(self, s):
+            return iter(())
+        def close(self):
+            pass
+
+    seen = {}
+    def fake_open(url, mode="r", options=None, timeout=None):
+        seen["options"] = options
+        return _FakeContainer()
+
+    monkeypatch.setattr(av, "open", fake_open)
+    src = _PyAVStreamSource("rtsp://mediamtx:8554/live/stream", opts, (3.0, 3.0))
+    try:
+        assert src._stream.thread_type == "SLICE"
+        assert src.fps == 30.0
+        assert seen["options"]["probesize"] == "500000"
+    finally:
+        src.close()

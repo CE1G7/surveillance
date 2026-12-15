@@ -35,6 +35,9 @@ RTSP_TRANSPORT = os.environ.get("RTSP_TRANSPORT", "tcp").strip().lower() or "tcp
 STREAM_OPEN_TIMEOUT_S = float(os.environ.get("EDGE_STREAM_OPEN_TIMEOUT_S", "3.0"))
 STREAM_READ_TIMEOUT_S = float(os.environ.get("EDGE_STREAM_READ_TIMEOUT_S", "3.0"))
 STREAM_STALE_S = float(os.environ.get("EDGE_STREAM_STALE_S", "5.0"))
+STREAM_PROBESIZE = int(os.environ.get("EDGE_STREAM_PROBESIZE", "500000"))
+STREAM_ANALYZE_DURATION_US = int(os.environ.get("EDGE_STREAM_ANALYZE_DURATION_US", "500000"))
+STREAM_THREAD_TYPE = os.environ.get("EDGE_STREAM_THREAD_TYPE", "SLICE").strip().upper() or "SLICE"
 RECONNECT_INITIAL_S = float(os.environ.get("EDGE_RECONNECT_INITIAL_S", "0.5"))
 RECONNECT_MAX_S = float(os.environ.get("EDGE_RECONNECT_MAX_S", "15.0"))
 RECONNECT_JITTER = float(os.environ.get("EDGE_RECONNECT_JITTER", "0.25"))
@@ -152,7 +155,9 @@ def probe_server(url: str, timeout_s: float = 2.0) -> tuple[bool, str | None]:
 
 
 def build_ffmpeg_options(url: str, *, transport: str = RTSP_TRANSPORT, listen: bool = False,
-                         read_timeout_s: float = STREAM_READ_TIMEOUT_S) -> dict[str, str]:
+                         read_timeout_s: float = STREAM_READ_TIMEOUT_S,
+                         probesize: int | None = STREAM_PROBESIZE,
+                         analyze_duration_us: int | None = STREAM_ANALYZE_DURATION_US) -> dict[str, str]:
     """Per-instance FFmpeg demuxer options (never mutates process environment)."""
     scheme = (urlparse(url).scheme or "").lower()
     timeout_us = str(max(100_000, int(float(read_timeout_s) * 1_000_000)))
@@ -161,6 +166,10 @@ def build_ffmpeg_options(url: str, *, transport: str = RTSP_TRANSPORT, listen: b
         "flags": "low_delay",
         "max_delay": "500000",
     }
+    if probesize is not None and int(probesize) > 0:
+        opts["probesize"] = str(max(32_768, int(probesize)))
+    if analyze_duration_us is not None and int(analyze_duration_us) > 0:
+        opts["analyzeduration"] = str(max(50_000, int(analyze_duration_us)))
     if scheme in ("rtsp", "rtsps"):
         if listen:
             raise ValueError("listen=True is only valid for standalone rtmp:// URLs, not RTSP")
@@ -196,7 +205,9 @@ class _PyAVStreamSource:
             self.close()
             raise RuntimeError("stream has no video track")
         self._stream = self._container.streams.video[0]
-        self._stream.thread_type = "AUTO"
+        # Avoid frame-level decoder buffering (~12-24 frames on multi-core ARM/Orin);
+        # SLICE threading preserves low latency while sustaining 1080p60 / 4K30 decode.
+        self._stream.thread_type = STREAM_THREAD_TYPE if STREAM_THREAD_TYPE in ("SLICE", "FRAME", "AUTO") else "SLICE"
         rate = self._stream.average_rate or self._stream.guessed_rate
         self.fps = float(rate) if rate and float(rate) > 0 else None
         self._tb = self._stream.time_base

@@ -51,6 +51,8 @@ MAX_BATCH_WAIT_S = float(os.environ.get("EDGE_SCHED_BATCH_WAIT_S", "0.008"))
 DRONE_MAX_FRAME_AGE_S = float(os.environ.get("EDGE_SCHED_DRONE_MAX_AGE_S", "1.5"))
 FIXED_MAX_FRAME_AGE_S = float(os.environ.get("EDGE_SCHED_FIXED_MAX_AGE_S", "2.5"))
 POST_QUEUE_SIZE = int(os.environ.get("EDGE_SCHED_POST_QUEUE", "2"))
+IDLE_WAIT_S = float(os.environ.get("EDGE_SCHED_IDLE_WAIT_S", "0.2"))
+IDLE_POLL_FALLBACK_S = 0.02
 TICK_INTERVAL_S = 0.2
 
 
@@ -335,6 +337,12 @@ class InferenceScheduler:
         self._thread = None
         self._batch_sizes: deque = deque(maxlen=1024)
         self._batch_ms: deque = deque(maxlen=1024)
+        self._est_batch_s = 0.0
+        self._idle_wait_s = max(0.01, float(IDLE_WAIT_S))
+        self._notify_seq = 0
+        self._cam_frame_seq: dict[int, int] = {}
+        self._waiting_cams: set[int] = set()
+        self._fb_listeners: dict[int, tuple[object, object]] = {}
         self.consecutive_gpu_errors = 0
         self.last_gpu_error = None
         self.last_success_at = None
@@ -349,26 +357,68 @@ class InferenceScheduler:
 
     # --- registration -----------------------------------------------------------------
 
+    def _on_frame(self, camera_id: int) -> None:
+        """FrameBuffer arrival hook: wake the GPU loop immediately if this camera is due-and-empty."""
+        with self._wake:
+            self._cam_frame_seq[camera_id] = self._cam_frame_seq.get(camera_id, 0) + 1
+            if camera_id in self._waiting_cams:
+                self._wake.notify_all()
+
+    @staticmethod
+    def _detach_listener(fb, cb) -> None:
+        rem = getattr(fb, "remove_frame_listener", None)
+        if callable(rem):
+            try:
+                rem(cb)
+            except Exception:
+                log.exception("scheduler: detaching frame listener failed")
+
     def register(self, worker) -> None:
         now = self.monotonic()
-        with self._wake:
-            cid = worker.camera_id
-            old = self._slots.pop(cid, None)
-            if old is not None:
-                if getattr(old.worker, "_scheduler", None) is self:
-                    old.worker._scheduler = None
-                old.close(timeout=1.0)
-            self._slots[cid] = _CameraSlot(worker, self.policy, now, start_thread=self.async_post)
-            if hasattr(worker, "_scheduler"):
-                worker._scheduler = self
-            self._wake.notify_all()
+        cid = worker.camera_id
+        fb = getattr(worker, "framebuffer", None)
+        add_fn = getattr(fb, "add_frame_listener", None)
+        cb = (lambda c=cid: self._on_frame(c)) if callable(add_fn) else None
+        if cb is not None:
+            add_fn(cb)
+        old_listener = None
+        try:
+            with self._wake:
+                old = self._slots.pop(cid, None)
+                old_listener = self._fb_listeners.pop(cid, None)
+                if old is not None:
+                    if getattr(old.worker, "_scheduler", None) is self:
+                        old.worker._scheduler = None
+                    old.close(timeout=1.0)
+                slot = _CameraSlot(worker, self.policy, now, start_thread=self.async_post)
+                slot._has_frame_listener = cb is not None
+                self._slots[cid] = slot
+                self._cam_frame_seq.setdefault(cid, 0)
+                if cb is not None:
+                    self._fb_listeners[cid] = (fb, cb)
+                if hasattr(worker, "_scheduler"):
+                    worker._scheduler = self
+                self._notify_seq += 1
+                self._wake.notify_all()
+        except BaseException:
+            if cb is not None:
+                self._detach_listener(fb, cb)
+            raise
+        if old_listener is not None:
+            self._detach_listener(*old_listener)
 
     def unregister(self, camera_id: int, timeout: float = 2.0) -> bool:
         with self._wake:
             slot = self._slots.pop(camera_id, None) or self._draining_slots.get(camera_id)
+            listener = self._fb_listeners.pop(camera_id, None)
+            self._waiting_cams.discard(camera_id)
+            self._cam_frame_seq.pop(camera_id, None)
             if slot is not None:
                 self._draining_slots[camera_id] = slot
+            self._notify_seq += 1
             self._wake.notify_all()
+        if listener is not None:
+            self._detach_listener(*listener)
         if slot is not None:
             if getattr(slot.worker, "_scheduler", None) is self:
                 slot.worker._scheduler = None
@@ -383,6 +433,7 @@ class InferenceScheduler:
     def notify(self) -> None:
         """Wake the GPU scheduling loop immediately (e.g. when a candidate starts bursting)."""
         with self._wake:
+            self._notify_seq += 1
             self._wake.notify_all()
 
     @property
@@ -441,10 +492,16 @@ class InferenceScheduler:
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(max(0.0, deadline - time.monotonic()))
             ok &= not self._thread.is_alive()
-        with self._lock:
+        with self._wake:
             slots = list(self._slots.values()) + list(self._draining_slots.values())
+            listeners = list(self._fb_listeners.values())
             self._slots.clear()
             self._draining_slots.clear()
+            self._fb_listeners.clear()
+            self._waiting_cams.clear()
+            self._cam_frame_seq.clear()
+        for fb, cb in listeners:
+            self._detach_listener(fb, cb)
         for slot in slots:
             if getattr(slot.worker, "_scheduler", None) is self:
                 slot.worker._scheduler = None
@@ -500,7 +557,7 @@ class InferenceScheduler:
         (including before the first dispatch, P0-A01), then drone freshness & bursting
         fixed cameras, then earliest deadline."""
         min_period = 1.0 / self.policy.fixed_min_fps
-        est_s = (float(np.percentile(self._batch_ms, 50)) / 1000.0) if self._batch_ms else 0.0
+        est_s = self._est_batch_s
         reserve_margin = min(0.15 * min_period, max(est_s, 0.1 * min_period))
         ref = slot.last_dispatched_at
         if ref is None:
@@ -553,7 +610,8 @@ class InferenceScheduler:
         due = [s for s in slots if t_now >= s.next_due]
         if not due:
             return 0
-        due.sort(key=lambda s: self._priority_key(s, t_now, drone_active))
+        if len(due) > 1:
+            due.sort(key=lambda s: self._priority_key(s, t_now, drone_active))
 
         chosen: list[tuple[_CameraSlot, object]] = []
         for s in due:
@@ -603,6 +661,7 @@ class InferenceScheduler:
         self.stats["frames_scheduled"] += len(chosen)
         self._batch_sizes.append(len(chosen))
         self._batch_ms.append(batch_ms)
+        self._est_batch_s = float(np.percentile(self._batch_ms, 50)) / 1000.0
 
         for (slot, frame), dets in zip(chosen, dets_list):
             if self.async_post:
@@ -611,33 +670,57 @@ class InferenceScheduler:
                 slot._deliver(frame, dets, enq_mono, now=enq_mono)
         return len(chosen)
 
-    def _next_wait(self, now: float) -> float:
+    def _next_wait_plan(self, now: float) -> tuple[float, set[int]]:
+        """Compute sleep duration and due-but-empty camera IDs after an empty poll."""
         with self._lock:
             slots = list(self._slots.values())
         if not slots:
-            return 0.05
-        earliest = min(s.next_due for s in slots)
-        wait = earliest - now
-        if wait <= 0:
-            # Optional tiny batch accumulation window ONLY if max_batch > 1 and another
-            # camera is due imminently; never exceeds max_batch_wait_s.
-            if self.max_batch > 1 and self.policy.max_batch_wait_s > 0:
-                later = [s.next_due - now for s in slots if s.next_due > now]
-                if later and min(later) <= self.policy.max_batch_wait_s:
-                    return min(later)
-            return 0.0
-        return min(0.05, wait)
+            return self._idle_wait_s, set()
+        waiting_cams: set[int] = set()
+        future_waits: list[float] = []
+        all_have_listener = True
+        for s in slots:
+            wait = s.next_due - now
+            if wait <= 0:
+                waiting_cams.add(s.camera_id)
+                if not getattr(s, "_has_frame_listener", False):
+                    all_have_listener = False
+            else:
+                future_waits.append(wait)
+        cap = self._idle_wait_s if (not waiting_cams or all_have_listener) else IDLE_POLL_FALLBACK_S
+        if future_waits:
+            return min(cap, min(future_waits)), waiting_cams
+        # All cameras are due-but-empty: sleep calmly until a frame arrives (instant wakeup via
+        # FrameBuffer listener) or the bounded fallback timeout expires.
+        return cap, waiting_cams
+
+    def _next_wait(self, now: float) -> float:
+        delay, _ = self._next_wait_plan(now)
+        return delay
 
     def _run(self):
         try:
             while not self._stop.is_set():
+                with self._wake:
+                    notify_before = self._notify_seq
+                    seq_before = dict(self._cam_frame_seq)
                 now = self.monotonic()
                 ran = self.step_once(now)
                 if ran == 0:
-                    delay = self._next_wait(self.monotonic())
+                    delay, waiting_cams = self._next_wait_plan(self.monotonic())
                     with self._wake:
-                        if not self._stop.is_set():
+                        if self._stop.is_set():
+                            break
+                        if self._notify_seq != notify_before:
+                            continue
+                        if any(self._cam_frame_seq.get(cid, 0) != seq_before.get(cid, 0)
+                               for cid in waiting_cams):
+                            continue
+                        self._waiting_cams = waiting_cams
+                        try:
                             self._wake.wait(timeout=max(0.002, delay))
+                        finally:
+                            self._waiting_cams = set()
         except BaseException as e:
             self.fatal = f"{type(e).__name__}: {e}"[:200]
             log.critical("scheduler: GPU consumer loop died (%s)", self.fatal)

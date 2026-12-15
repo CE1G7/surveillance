@@ -571,3 +571,48 @@ def test_p1_a07_deadline_checked_at_eventmanager_admission_under_cv(tmp_path):
     assert w2.stats["stale_results"] == 0
     ep2 = next(iter(w2.machine.episodes.values()))
     assert ep2.notified is True and ep2.reason != "deferred_deadline"
+
+
+def test_idle_scheduler_avoids_busy_spin_wakes_on_frame_and_detaches_listeners():
+    """Idle scheduler must not spin at 500 Hz when cameras have no frames, yet must wake
+    immediately (< 60 ms, well below idle_wait_s=0.2) when a fresh frame arrives."""
+    det = FakeBatchDetector(batch_max=2)
+    em = RecordingEM()
+    fb, w = make_cam(2, "drone", time.monotonic, det, em)
+    sched = InferenceScheduler(det, policy=Policy(drone_fps=12.0), async_post=False)
+    sched.register(w)
+    assert len(fb._frame_listeners) == 1
+    sched.start()
+    try:
+        # Let it sit completely idle for 0.35 s: before the fix this spun ~175 empty polls.
+        time.sleep(0.35)
+        idle_polls = sched.stats["empty_polls"]
+        assert idle_polls <= 6, f"scheduler busy-spun while idle ({idle_polls} empty_polls in 0.35s)"
+
+        # Push one frame and verify near-instant wakeup via FrameBuffer listener (<< 0.2 s idle wait).
+        t0 = time.monotonic()
+        fb.set_frame(make_image(150))
+        deadline = t0 + 0.5
+        while time.monotonic() < deadline and sched.stats["batches"] < 1:
+            time.sleep(0.002)
+        wake_s = time.monotonic() - t0
+        assert sched.stats["batches"] == 1
+        assert wake_s < 0.08, f"slow wakeup after frame arrival: {wake_s:.3f}s"
+
+        # Future-due camera must never be delayed by an idle due-empty sibling.
+        fb_f, w_f = make_cam(1, "fixed", time.monotonic, det, em)
+        sched.register(w_f)
+        now = time.monotonic()
+        with sched._lock:
+            sched._slots[2].next_due = now - 1.0  # due-but-empty
+            sched._slots[1].next_due = now + 0.03  # due in 30 ms
+        delay, waiting = sched._next_wait_plan(now)
+        assert waiting == {2}
+        assert 0.02 <= delay <= 0.035
+
+        # Unregistering detaches the listener cleanly.
+        assert sched.unregister(1, timeout=1.0)
+        assert fb_f._frame_listeners == []
+    finally:
+        assert sched.stop(timeout=2.0)
+    assert fb._frame_listeners == []

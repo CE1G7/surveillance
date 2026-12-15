@@ -60,6 +60,7 @@ class FrameBuffer:
         self.clock = clock
         self.lock = threading.Lock()
         self._ready = threading.Condition(self.lock)
+        self._frame_listeners = []   # optional lightweight callbacks notified outside self.lock
         self._latest = None          # newest Frame not yet taken by inference
         self.buffer = deque()        # JpegRef, oldest first
         self._analysis = {}          # key -> PENDING | IN_FLIGHT | SKIPPED | tuple(Obj)
@@ -123,7 +124,26 @@ class FrameBuffer:
             self.last_frame_at = mono
             self._trim(mono)
             self._ready.notify_all()
-            return meta
+            listeners = tuple(self._frame_listeners) if self._frame_listeners else ()
+        for cb in listeners:
+            try:
+                cb()
+            except Exception:
+                log.exception("camera %s: frame listener failed", self.camera_id)
+        return meta
+
+    def add_frame_listener(self, cb) -> None:
+        """Register a callback invoked (outside ``self.lock``) whenever a new frame is stored."""
+        with self.lock:
+            if cb not in self._frame_listeners:
+                self._frame_listeners.append(cb)
+
+    def remove_frame_listener(self, cb) -> None:
+        with self.lock:
+            try:
+                self._frame_listeners.remove(cb)
+            except ValueError:
+                pass
 
     def _drop_latest(self):
         if self._latest is not None:
