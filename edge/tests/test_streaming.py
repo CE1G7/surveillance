@@ -520,3 +520,28 @@ def test_low_latency_probe_analyze_options_and_slice_thread_type(monkeypatch):
         assert seen["options"]["probesize"] == "500000"
     finally:
         src.close()
+
+
+def test_stale_transition_invalidates_inflight_jpeg_before_logging(monkeypatch):
+    import streaming
+
+    fb = FrameBuffer(camera_id=21)
+    reasons = []
+    cap = StreamCapture(fb, "rtsp://cam/slow", monotonic=lambda: 10.0,
+                        stale_timeout_s=1.0, on_disconnect=reasons.append)
+    cap._connected = True
+    cap._last_frame_mono = 8.0
+    epoch = fb.new_epoch()
+    published = []
+
+    def delayed_log(*args):
+        # The decoder can finish its JPEG while a log handler is blocked.
+        assert cap.state == "stale"
+        published.append(fb.set_frame(make_image(80), expected_epoch=epoch))
+
+    monkeypatch.setattr(streaming.log, "warning", delayed_log)
+    cap._check_stale_once()
+    cap._check_stale_once()
+    assert published == [None]
+    assert fb.epoch == epoch + 1 and fb.stats["frames"] == 0
+    assert reasons == ["stale"]

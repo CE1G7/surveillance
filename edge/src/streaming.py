@@ -395,14 +395,7 @@ class StreamCapture:
             src = self._active_source
             self._connected = False
             self._state = "stopping"
-        # Never call av.Container.close() from another thread while run() decodes;
-        # only invoke an explicit thread-safe interrupt() hook if the source offers one.
-        interrupt = getattr(src, "interrupt", None)
-        if interrupt is not None:
-            try:
-                interrupt()
-            except Exception:
-                pass
+        self._interrupt(src)
         if self.thread.is_alive() and self.thread is not threading.current_thread():
             self.thread.join(timeout)
         alive = self.thread.is_alive()
@@ -411,6 +404,16 @@ class StreamCapture:
             with self._lock:
                 self._state = "stopped"
         return not alive
+
+    @staticmethod
+    def _interrupt(source):
+        # Only an explicit thread-safe hook is safe here. The owner closes PyAV in run().
+        interrupt = getattr(source, "interrupt", None)
+        if interrupt is not None:
+            try:
+                interrupt()
+            except Exception:
+                pass
 
     def _next_backoff(self, failures: int) -> float:
         base = min(self.backoff_max_s, self.backoff_initial_s * (2 ** min(max(0, failures - 1), 16)))
@@ -434,22 +437,27 @@ class StreamCapture:
                 self.stats["disconnects"] += 1
         if notify:
             self.framebuffer.new_epoch()
-            if self.on_disconnect is not None:
-                try:
-                    self.on_disconnect(safe_reason)
-                except Exception:
-                    log.exception("camera %s: on_disconnect callback failed", self.camera_id)
+            self._notify_disconnect(safe_reason)
+
+    def _notify_disconnect(self, reason):
+        if self.on_disconnect is not None:
+            try:
+                self.on_disconnect(reason)
+            except Exception:
+                log.exception("camera %s: on_disconnect callback failed", self.camera_id)
 
     def _check_stale_once(self):
         """Watchdog step: invalidate epoch and fire on_disconnect ONCE when a live
         source stops producing decoded frames for >= stale_timeout_s (P1-A04)."""
-        src_to_interrupt = None
         with self._lock:
             if (not self._connected or self._stale_triggered or self._stop.is_set()
                     or self._last_frame_mono is None):
                 return
             if (self.monotonic() - self._last_frame_mono) < self.stale_timeout_s:
                 return
+            # Invalidate in-flight JPEGs before publishing stale or allowing a
+            # reconnect. FrameBuffer releases its lock before invoking listeners.
+            self.framebuffer.new_epoch()
             self._stale_triggered = True
             self._connected = False
             self._state = "stale"
@@ -457,20 +465,9 @@ class StreamCapture:
             self._frame_times.clear()
             self.stats["disconnects"] += 1
             src_to_interrupt = self._active_source
+        self._notify_disconnect("stale")
+        self._interrupt(src_to_interrupt)
         log.warning("camera %s: stream stale after %.2fs (%s)", self.camera_id, self.stale_timeout_s, self.safe_url)
-        self.framebuffer.new_epoch()
-        if self.on_disconnect is not None:
-            try:
-                self.on_disconnect("stale")
-            except Exception:
-                log.exception("camera %s: on_disconnect callback failed", self.camera_id)
-        # Only call an explicit thread-safe interrupt() hook; container.close() stays in run().
-        interrupt = getattr(src_to_interrupt, "interrupt", None)
-        if interrupt is not None:
-            try:
-                interrupt()
-            except Exception:
-                pass
 
     def _stale_watchdog(self, done_ev: threading.Event):
         poll = max(0.01, min(0.05, self.stale_timeout_s / 4.0))
