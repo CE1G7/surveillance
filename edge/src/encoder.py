@@ -366,10 +366,11 @@ class _GstNVENCWriter:
             _gst_check_bus(Gst, bus, "start")
             raise BackendError("GStreamer NVENC pipeline failed to enter PLAYING state")
 
-    def _emit_bounded(self, signal: str, *args):
-        """Invoke appsrc.emit(...) bounded by ``self._deadline``; on timeout, immediately
-        tear down the pipeline (unblocking GStreamer) and raise BackendError (P1-A09)."""
-        slack = min(0.002, 0.05 * self.timeout_s)
+    def _emit_bounded(self, signal: str, *args, elem=None):
+        """Invoke ``elem.emit(...)`` (default appsrc) bounded by ``self._deadline``; on timeout,
+        immediately tear down the pipeline and raise BackendError (P1-A09)."""
+        target = self._src if elem is None else elem
+        slack = min(0.004, 0.08 * self.timeout_s)
         rem = (self._deadline - slack) - time.monotonic()
         if rem <= 0:
             self._teardown_pipe()
@@ -380,7 +381,7 @@ class _GstNVENCWriter:
 
         def _do():
             try:
-                box.append(self._src.emit(signal, *args))
+                box.append(target.emit(signal, *args))
             except BaseException as e:
                 err.append(e)
             finally:
@@ -397,13 +398,13 @@ class _GstNVENCWriter:
 
     def _drain_appsink(self, timeout_ns=0) -> bool:
         pulled = False
-        slack = min(0.002, 0.05 * self.timeout_s)
+        slack = min(0.004, 0.08 * self.timeout_s)
         while True:
             rem = (self._deadline - slack) - time.monotonic()
             if rem <= 0:
                 raise BackendError(f"NVENC drain timed out after {self.timeout_s:.2f}s")
             wait_ns = min(int(timeout_ns), max(0, int(rem * 1_000_000_000))) if timeout_ns else 0
-            sample = self._sink.emit("try-pull-sample", wait_ns)
+            sample = self._emit_bounded("try-pull-sample", wait_ns, elem=self._sink)
             if sample is None:
                 break
             pulled = True

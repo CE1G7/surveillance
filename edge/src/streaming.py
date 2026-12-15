@@ -61,15 +61,20 @@ class ListenConflictError(RuntimeError):
 
 
 def _redact_path(path: str) -> str:
-    """Strip inline params (;...) and sensitive key=val segments inside a URL path."""
+    """Strip inline params (;...) and any sensitive key=val segment through the rest of
+    the path so base64/slash-bearing tokens like /token=ABC/DEF==/stream never leak (P1-A10)."""
     if not path:
         return ""
-    cleaned_segs = []
-    for seg in path.split("/"):
-        seg = seg.split(";", 1)[0]
-        seg = _SENSITIVE_PATH_KV_RE.sub(r"\1\2***", seg)
-        cleaned_segs.append(seg)
-    return "/".join(cleaned_segs)
+    # Strip ;params on each segment first
+    segs = [seg.split(";", 1)[0] for seg in path.split("/")]
+    cleaned = []
+    for seg in segs:
+        m = _SENSITIVE_PATH_KV_RE.search(seg)
+        if m:
+            cleaned.append(seg[:m.start()] + f"{m.group(1)}{m.group(2)}***")
+            break
+        cleaned.append(seg)
+    return "/".join(cleaned)
 
 
 def redact_url(url: str) -> str:

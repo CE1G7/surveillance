@@ -446,17 +446,23 @@ class Worker:
                     self.stats["stale_results"] += 1
                     continue
                 kwargs = dict(zone_id=ep.zone_id, config_version=ep.version)
+                expired_in_admit = [False]
                 if self._confirm_admit:
-                    kwargs["admit"] = lambda dl=deadline: (
-                        (not self._stop.is_set()) and (dl is None or self.monotonic() <= dl)
-                    )
+                    def _admit(dl=deadline):
+                        if self._stop.is_set():
+                            return False
+                        if dl is not None and self.monotonic() > dl:
+                            expired_in_admit[0] = True
+                            return False
+                        return True
+                    kwargs["admit"] = _admit
                     kwargs["admit_lock"] = self._fence_lock
                 session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames), **kwargs)
                 accepted = session is not None and not getattr(session, "rejected", False)
                 if not accepted and self._stop.is_set():
                     ep.session = _REFUSED
                     self.stats["fenced"] += 1
-                elif not accepted and deadline is not None and self.monotonic() > deadline:
+                elif not accepted and expired_in_admit[0]:
                     self.machine.defer_confirm(ep)
                     self.stats["stale_results"] += 1
                 else:

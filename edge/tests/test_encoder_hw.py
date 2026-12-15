@@ -492,9 +492,20 @@ def test_p1_a09_slow_teardown_and_continuous_appsink_drain_respect_timeout(tmp_p
         return e
 
     gst2.ElementFactory.make = endless_make
-    hw2 = GStreamerNVENCBackend(mode="remux", timeout_s=0.06, gst_loader=lambda: gst2)
+    hw2 = GStreamerNVENCBackend(mode="remux", timeout_s=0.05, gst_loader=lambda: gst2)
     t1 = time.monotonic()
-    res2 = encode_clip(frames, tmp_path / "endless_drain.mp4", fps=10, backends=[hw2, PyAVBackend()])
-    dt2 = time.monotonic() - t1
+    w2 = hw2.open(tmp_path / "strict_endless.mp4", 160, 120, 10)
+    try:
+        w2.write(make_image(40, 120, 160), 0, 9000)
+        w2.close()
+        assert False
+    except BackendError:
+        w2.abort()
+    assert (time.monotonic() - t1) < 0.05  # strictly < 50 ms even with 10ms samples!
+
+    hw3 = GStreamerNVENCBackend(mode="remux", timeout_s=0.06, gst_loader=lambda: gst2)
+    t2 = time.monotonic()
+    res2 = encode_clip(frames, tmp_path / "endless_drain.mp4", fps=10, backends=[hw3, PyAVBackend()])
+    dt2 = time.monotonic() - t2
     assert res2.backend == SOFTWARE and res2.fallback_from == (HARDWARE,)
     assert dt2 < 0.25

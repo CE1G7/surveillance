@@ -550,3 +550,24 @@ def test_p1_a07_deadline_checked_at_eventmanager_admission_under_cv(tmp_path):
         assert len(eb.ids()) == 1
     finally:
         em.stop(timeout=2.0)
+
+    # Queue-full rejection where deadline ALSO passes during wait must stay refused (NOT deferred_deadline!)
+    class QueueFullLateEM:
+        def confirm(self, cid, fb, frames, *, admit=None, admit_lock=None, **kw):
+            assert admit is not None and admit() is True
+            time.sleep(0.05)
+            return None  # refused by queue limit, NOT by admit()!
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+
+    fb2 = FrameBuffer(camera_id=2)
+    w2 = Worker(QueueFullLateEM(), 2, framebuffer=fb2, recognizer=det,
+                runtime=default_runtime(2, kind="fixed", min_frames=1, zones=FULL_ZONE),
+                external_inference=True)
+    fb2.set_frame(make_image(150))
+    w2.consume_detections(fb2.get_frame(timeout=0), Detections([BOX], [0.9], [0]),
+                          deadline=time.monotonic() + 0.02)
+    assert w2.stats["refused"] == 1
+    assert w2.stats["stale_results"] == 0
+    ep2 = next(iter(w2.machine.episodes.values()))
+    assert ep2.notified is True and ep2.reason != "deferred_deadline"
