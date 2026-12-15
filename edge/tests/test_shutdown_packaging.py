@@ -273,6 +273,7 @@ def test_jetson_packaging_files_and_dockerignore_hygiene():
     assert "gstreamer1.0-plugins-bad" in df  # provides h264parse for 3A direct HW mux
     assert "YOLO_AUTOINSTALL=False" in df
     assert "ENCODER_BACKENDS=nvv4l2h264enc,libx264" in df
+    assert "ENCODER_GST_MUX=remux" in df
     assert "pypi.jetson-ai-lab.io/jp6/cu126" in df
     assert "libopenblas0" in df
     assert "libcudss-linux-aarch64" in df and "ADD --checksum=sha256:" in df
@@ -288,6 +289,7 @@ def test_jetson_packaging_files_and_dockerignore_hygiene():
     compose = (REPO / "deploy" / "docker-compose.edge.yml").read_text()
     assert "${MEDIAMTX_BIND_ADDR:-127.0.0.1}:1935:1935" in compose
     assert 'EDGE_REQUIRE_PUBLISH_LOCK: "1"' in compose
+    assert yaml.safe_load(compose)["services"]["edge"]["environment"]["ENCODER_GST_MUX"] == "remux"
     mtx_cfg = yaml.safe_load((REPO / "deploy" / "mediamtx.yml").read_text())
     assert list(mtx_cfg["paths"].keys()) == ["live/stream"]
     assert "all_others" not in mtx_cfg["paths"]
