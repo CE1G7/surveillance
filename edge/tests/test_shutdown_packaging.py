@@ -714,6 +714,67 @@ def test_p1_a03_worker_created_concurrently_with_fence_all_is_fenced_and_cannot_
     )
     assert alerts == []
 
+
+def test_r3_fence_all_during_stop_and_concurrent_draining_no_keyerror():
+    """Round-3 P1 fixes:
+    1) _stop() moves worker -> draining & fences atomically under _fence_lock so fence_all()
+       can never miss a worker mid-removal.
+    2) Concurrent _drain() and stop_all() never raise KeyError on double deletion of draining."""
+    fb = FrameBuffer(camera_id=1)
+
+    class _EM:
+        def confirm(self, *a, **k): return object()
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+
+    w = Worker(_EM(), 1, framebuffer=fb, recognizer=_Det(),
+               runtime=default_runtime(1, min_frames=1), external_inference=True)
+    sup = CameraSupervisor(lambda rt, src: None, None)
+    sup.workers = {1: w}
+    sup.sources = {1: ("rtsp", "fixed", "rtsp://1")}
+
+    # Hook _drain to run stop_all() concurrently while _drain() is stopping the same worker
+    orig_drain = sup._drain
+    errs = []
+
+    def racing_drain(cid):
+        t = threading.Thread(target=lambda: sup.stop_all(timeout=1.0), daemon=True)
+        t.start()
+        try:
+            res = orig_drain(cid)
+        except Exception as e:
+            errs.append(e)
+            raise
+        finally:
+            t.join(timeout=2.0)
+        return res
+
+    sup._drain = racing_drain
+    sup._stop(1, "removed")
+    assert errs == []
+    assert w.fenced is True
+    assert sup.draining == {}
+
+
+def test_r3_worker_close_exception_returns_false():
+    """Round-3 P2 fix: an exception inside machine.close() makes Worker.stop() return False."""
+    class _EM:
+        def confirm(self, *a, **k): return object()
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+
+    fb = FrameBuffer(camera_id=1)
+    w = Worker(_EM(), 1, framebuffer=fb, recognizer=_Det(),
+               runtime=default_runtime(1, min_frames=1), external_inference=True)
+    w.machine.close = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("close boom"))
+    assert w.stop(timeout=0.5) is False
+
     compose = (REPO / "deploy" / "docker-compose.edge.yml").read_text()
     assert "bluenviron/mediamtx:1@sha256:" in compose
     assert "Dockerfile.jetson" in compose

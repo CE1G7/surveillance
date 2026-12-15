@@ -451,7 +451,9 @@ def test_p1_a10_redacts_standalone_tokens_in_errors_and_intermediate_path_segmen
 
     def err_opener(u, o, t):
         fired["n"] += 1
-        raise av.error.InvalidDataError(1, "invalid header token=DETACHED_TOK_777 Bearer eyJabc123")
+        raise av.error.InvalidDataError(
+            1, 'invalid header token=DETACHED_TOK_777 token="QUOTED_TOK_888" key=ABC/DEF== Bearer eyJabc123'
+        )
 
     cap = StreamCapture(fb, path_secret_url, backoff_initial_s=0.5, opener=err_opener)
     with caplog.at_level("INFO"):
@@ -463,7 +465,5 @@ def test_p1_a10_redacts_standalone_tokens_in_errors_and_intermediate_path_segmen
         assert cap.stop(timeout=2.0)
 
     blob = str(cap.metrics()) + "\n" + "\n".join(r.getMessage() for r in caplog.records)
-    assert "DETACHED_TOK_777" not in blob
-    assert "eyJabc123" not in blob
-    assert "PATHSECRET99" not in blob
-    assert "PW123" not in blob
+    for secret in ("DETACHED_TOK_777", "QUOTED_TOK_888", "ABC/DEF==", "DEF==", "eyJabc123", "PATHSECRET99", "PW123"):
+        assert secret not in blob

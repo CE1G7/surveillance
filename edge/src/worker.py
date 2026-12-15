@@ -442,7 +442,7 @@ class Worker:
                     self.stats["fenced"] += 1
                     continue
                 if deadline is not None and self.monotonic() > deadline:
-                    ep.session = _REFUSED
+                    self.machine.defer_confirm(ep)
                     self.stats["stale_results"] += 1
                     continue
                 kwargs = dict(zone_id=ep.zone_id, config_version=ep.version)
@@ -453,12 +453,14 @@ class Worker:
                     kwargs["admit_lock"] = self._fence_lock
                 session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames), **kwargs)
                 accepted = session is not None and not getattr(session, "rejected", False)
-                ep.session = session if accepted else _REFUSED
                 if not accepted and self._stop.is_set():
+                    ep.session = _REFUSED
                     self.stats["fenced"] += 1
                 elif not accepted and deadline is not None and self.monotonic() > deadline:
+                    self.machine.defer_confirm(ep)
                     self.stats["stale_results"] += 1
                 else:
+                    ep.session = session if accepted else _REFUSED
                     self.stats["alerts" if accepted else "refused"] += 1
             elif d.kind == "extend":
                 if ep.session is not None and ep.session is not _REFUSED:
@@ -474,23 +476,33 @@ class Worker:
                 self._execute(self.machine.close(self.monotonic()))
                 self._sync_candidate_flag()
                 return True
-        # P1-A01: bound BOTH _lock acquisition AND EventManager.finish() inside one deadline.
+        # P1-A01: bound BOTH _lock acquisition AND EventManager.finish() inside one deadline,
+        # reserving a tiny scheduler wake slack so stop(timeout) stays strictly within budget.
+        rem_total = deadline - time.monotonic()
+        if rem_total <= 0:
+            return False
+        slack = min(0.002, 0.05 * rem_total)
+        wait_until = deadline - slack
         done = threading.Event()
+        ok = [False]
 
         def _do_close():
-            rem_lock = max(0.0, deadline - time.monotonic())
+            rem_lock = max(0.0, wait_until - time.monotonic())
             if not self._lock.acquire(timeout=rem_lock):
                 return
             try:
                 self._execute(self.machine.close(self.monotonic()))
                 self._sync_candidate_flag()
+                ok[0] = True
+            except Exception:
+                log.exception("camera %s: closing state machine failed", self.camera_id)
             finally:
                 self._lock.release()
                 done.set()
 
         th = threading.Thread(target=_do_close, name=f"close-{self.camera_id}", daemon=True)
         th.start()
-        return done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return bool(done.wait(timeout=max(0.0, wait_until - time.monotonic())) and ok[0])
 
     @staticmethod
     def _supports_admit(em) -> bool:

@@ -361,6 +361,13 @@ class EpisodeMachine:
                 ep.hits += 1
                 if ep.notified:
                     out.append(Decision("extend", ep, (hit,)))
+                elif ep.reason == "deferred_deadline":
+                    ep.notified, ep.reason, ep.version = True, None, self.version
+                    self.stats["notified"] += 1
+                    self.zone_alerts[ep.zone_id] = now
+                    if p.static:
+                        self.static.notified(ep.zone_id, ep.identity, now)
+                    out.append(Decision("confirm", ep, (hit,)))
                 elif (ep.reason == "static" and ep.suppressed_box is not None
                       and _moved(ep.suppressed_box, ep.identity.box, p.static_iou, p.static_shift)):
                     out += self._promote(ep, hit, now)
@@ -451,10 +458,24 @@ class EpisodeMachine:
             self.static.notified(ep.zone_id, ep.identity, now)
         return [Decision("confirm", ep, (hit,))]
 
+    def defer_confirm(self, ep: Episode) -> None:
+        """Roll back a confirmation rejected solely due to deadline expiry so the next
+        fresh detection of the same active episode can still confirm an alert."""
+        if self.episodes.get(ep.target) is not ep:
+            return
+        if ep.notified:
+            ep.notified = False
+            self.stats["notified"] = max(0, self.stats["notified"] - 1)
+        ep.reason = "deferred_deadline"
+        ep.session = None
+        if self.zone_alerts.get(ep.zone_id) == ep.confirmed_at:
+            self.zone_alerts.pop(ep.zone_id, None)
+
     def _exit(self, ep: Episode, now) -> Decision:
         self.episodes.pop(ep.target, None)
         ep.exited_at = now
-        self.cooldowns[ep.target] = now
+        if ep.reason != "deferred_deadline":
+            self.cooldowns[ep.target] = now
         self.stats["exits"] += 1
         return Decision("exit", ep)
 

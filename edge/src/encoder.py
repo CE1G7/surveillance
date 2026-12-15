@@ -369,7 +369,8 @@ class _GstNVENCWriter:
     def _emit_bounded(self, signal: str, *args):
         """Invoke appsrc.emit(...) bounded by ``self._deadline``; on timeout, immediately
         tear down the pipeline (unblocking GStreamer) and raise BackendError (P1-A09)."""
-        rem = self._deadline - time.monotonic()
+        slack = min(0.002, 0.05 * self.timeout_s)
+        rem = (self._deadline - slack) - time.monotonic()
         if rem <= 0:
             self._teardown_pipe()
             raise BackendError(f"NVENC {signal} timed out after {self.timeout_s:.2f}s")
@@ -396,8 +397,9 @@ class _GstNVENCWriter:
 
     def _drain_appsink(self, timeout_ns=0) -> bool:
         pulled = False
+        slack = min(0.002, 0.05 * self.timeout_s)
         while True:
-            rem = self._deadline - time.monotonic()
+            rem = (self._deadline - slack) - time.monotonic()
             if rem <= 0:
                 raise BackendError(f"NVENC drain timed out after {self.timeout_s:.2f}s")
             wait_ns = min(int(timeout_ns), max(0, int(rem * 1_000_000_000))) if timeout_ns else 0
@@ -445,14 +447,17 @@ class _GstNVENCWriter:
             ret = self._emit_bounded("end-of-stream")
             if ret != Gst.FlowReturn.OK:
                 raise BackendError(f"appsrc end-of-stream failed ({ret})")
-            deadline = self._deadline
+            slack = min(0.004, 0.08 * self.timeout_s)
+            deadline = self._deadline - slack
             if self._sink is not None:
                 while True:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         raise BackendError(f"NVENC EOS timed out after {self.timeout_s:.1f}s")
-                    poll_ns = min(50_000_000, max(1, int(rem * 1_000_000_000)))
+                    poll_ns = min(5_000_000, max(1, int(rem * 1_000_000_000)))
                     if self._drain_appsink(poll_ns):
+                        if time.monotonic() >= deadline:
+                            raise BackendError(f"NVENC EOS timed out after {self.timeout_s:.1f}s")
                         continue
                     _gst_check_bus(Gst, self._bus, "eos")
                     if self._sink.get_property("eos"):
@@ -509,8 +514,9 @@ class _GstNVENCWriter:
         th = threading.Thread(target=_null, name="nvenc-null", daemon=True)
         th.start()
         rem = self._deadline - time.monotonic()
-        wait = min(0.05, max(0.005, rem)) if rem > 0 else 0.005
-        done.wait(timeout=wait)
+        # Only wait when budget remains; never add extra wait past an exhausted timeout (P1-A09).
+        if rem > 0.002:
+            done.wait(timeout=min(0.02, rem - 0.002))
 
     def abort(self):
         self._teardown_pipe()

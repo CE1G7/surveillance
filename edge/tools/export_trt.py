@@ -206,19 +206,21 @@ def calibration_hash(data, forbidden=VALIDATION_DATA) -> dict:
     cal_hash_set = set(cal_hashes.values())
     cal_seqs = {s for p in items if (s := _sequence_id(p)) is not None}
 
-    # Check disjointness against declared test split, sibling dataset YAMLs, and sibling
-    # validation/test/holdout splits (never skipping symlinks or matching roots — P1-A08).
-    candidate_splits: list[Path] = [
-        base / "val.txt",
-        base / "images" / "val",
-        base / "test.txt",
-        base / "images" / "test",
-        base / "holdout.txt",
-        base / "images" / "holdout",
+    # Check disjointness against declared test split, sibling dataset YAMLs (.yaml/.yml) using
+    # each YAML's own base path, and sibling validation/test/holdout splits (P1-A08).
+    candidate_splits: list[tuple[Path, Path]] = [
+        (base / "val.txt", base),
+        (base / "images" / "val", base),
+        (base / "test.txt", base),
+        (base / "images" / "test", base),
+        (base / "holdout.txt", base),
+        (base / "images" / "holdout", base),
     ]
     if cfg.get("test") is not None:
-        candidate_splits.extend(_split_entries(cfg["test"], base))
-    for sib_yaml in sorted(data.parent.glob("*.yaml")):
+        for entry in _split_entries(cfg["test"], base):
+            candidate_splits.append((entry, base))
+    sib_yamls = sorted(list(data.parent.glob("*.yaml")) + list(data.parent.glob("*.yml")))
+    for sib_yaml in sib_yamls:
         if sib_yaml.resolve() == data or "calib" in sib_yaml.name.lower():
             continue
         with contextlib.suppress(Exception):
@@ -228,23 +230,25 @@ def calibration_hash(data, forbidden=VALIDATION_DATA) -> dict:
                 sbase = (sib_yaml.parent / sbase).resolve()
             for key in ("val", "test"):
                 if scfg.get(key) is not None:
-                    candidate_splits.extend(_split_entries(scfg[key], sbase))
+                    for entry in _split_entries(scfg[key], sbase):
+                        candidate_splits.append((entry, sbase))
     for r in roots:
         if r.parent.is_dir():
             for sib in ("val.txt", "validation.txt", "test.txt", "holdout.txt"):
-                candidate_splits.append(r.parent / sib)
-    seen_candidates: set[Path] = set()
+                candidate_splits.append((r.parent / sib, base))
+    seen_candidates: set[tuple[Path, Path]] = set()
     disjoint_checked = []
-    for cand in candidate_splits:
+    for cand, cand_base in candidate_splits:
         if not cand.exists():
             continue
         cand_resolved = cand.resolve()
         if cand_resolved in roots:
             raise PolicyError(f"calibration root matches validation/test split {cand} -> {cand_resolved}")
-        if cand_resolved in seen_candidates:
+        cand_key = (cand_resolved, cand_base.resolve())
+        if cand_key in seen_candidates:
             continue
-        seen_candidates.add(cand_resolved)
-        val_items = _expand_images([cand_resolved], base)
+        seen_candidates.add(cand_key)
+        val_items = _expand_images([cand_resolved], cand_base)
         val_set = set(val_items)
         path_overlap = val_set & item_set
         if path_overlap:
@@ -307,7 +311,7 @@ def validate_calibration_audit(calibration: dict, audit: dict, *, batch_size: in
     for p in actual_unique:
         h.update(f"{p}\n".encode())
     actual_hash = h.hexdigest()
-    if audit.get("consumed_paths_sha256") and audit.get("consumed_paths_sha256") != actual_hash:
+    if "consumed_paths_sha256" in audit and audit.get("consumed_paths_sha256") != actual_hash:
         raise RuntimeError("INT8 calibrator audit consumed_paths_sha256 does not match consumed_paths")
     expected_paths = set(calibration.get("expected_paths") or [])
     if expected_paths:

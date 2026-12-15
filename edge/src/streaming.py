@@ -45,8 +45,13 @@ _DEFAULT_PORTS = {"rtsp": 554, "rtsps": 322, "rtmp": 1935, "rtmps": 443}
 _WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
 _CRED_RE = re.compile(r"(rtsp|rtsps|rtmp|rtmps|http|https)://[^/\s@]+@", re.IGNORECASE)
 _QUERY_RE = re.compile(r"\?[^\s'\"()]+")
-_SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b(token|access_token|auth|apikey|api_key|key|secret|pass|password|pwd|sig|signature|jwt)\s*([=:])\s*([^\s'\"&;,/)]+)"
+_SENSITIVE_PATH_KV_RE = re.compile(
+    r"(?i)\b(token|access_token|auth|apikey|api_key|key|secret|pass|password|pwd|sig|signature|jwt)"
+    r"\s*([=:])\s*(?:\"[^\"]*\"|'[^']*'|[^\s'\"&;,/)]+)"
+)
+_SENSITIVE_TEXT_KV_RE = re.compile(
+    r"(?i)\b(token|access_token|auth|apikey|api_key|key|secret|pass|password|pwd|sig|signature|jwt)"
+    r"\s*([=:])\s*(?:\"[^\"]*\"|'[^']*'|[^\s'\"&;,)]+)"
 )
 _BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
 
@@ -62,7 +67,7 @@ def _redact_path(path: str) -> str:
     cleaned_segs = []
     for seg in path.split("/"):
         seg = seg.split(";", 1)[0]
-        seg = _SENSITIVE_KV_RE.sub(r"\1\2***", seg)
+        seg = _SENSITIVE_PATH_KV_RE.sub(r"\1\2***", seg)
         cleaned_segs.append(seg)
     return "/".join(cleaned_segs)
 
@@ -74,7 +79,7 @@ def redact_url(url: str) -> str:
         parsed = urlparse(raw)
         if not parsed.scheme:
             s = _QUERY_RE.sub("", raw).split("#", 1)[0]
-            return _SENSITIVE_KV_RE.sub(r"\1\2***", s)
+            return _SENSITIVE_TEXT_KV_RE.sub(r"\1\2***", s)
         host = parsed.hostname or ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
@@ -88,7 +93,7 @@ def redact_url(url: str) -> str:
     except Exception:
         cleaned = _CRED_RE.sub(r"\1://", raw)
         cleaned = _QUERY_RE.sub("", cleaned).split("#", 1)[0]
-        return _SENSITIVE_KV_RE.sub(r"\1\2***", cleaned)
+        return _SENSITIVE_TEXT_KV_RE.sub(r"\1\2***", cleaned)
 
 
 def _redact_text(text: str, raw_url: str = "") -> str:
@@ -97,7 +102,7 @@ def _redact_text(text: str, raw_url: str = "") -> str:
         s = s.replace(raw_url, redact_url(raw_url))
     s = _CRED_RE.sub(r"\1://", s)
     s = _QUERY_RE.sub("", s)
-    s = _SENSITIVE_KV_RE.sub(r"\1\2***", s)
+    s = _SENSITIVE_TEXT_KV_RE.sub(r"\1\2***", s)
     s = _BEARER_RE.sub(r"\1 ***", s)
     return s
 

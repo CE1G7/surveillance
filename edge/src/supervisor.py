@@ -193,29 +193,24 @@ class CameraSupervisor:
             self._fence_worker(cid, worker)
 
     def _stop(self, cid, why):
-        worker = self.workers.pop(cid)
-        self.sources.pop(cid, None)
-        # P1-A03: fence immediately BEFORE unregistering or waiting on any thread.
-        fence = getattr(worker, "fence", None)
-        if fence is not None:
-            try:
-                fence()
-            except Exception:
-                log.exception("camera %s: fencing worker failed", cid)
+        # P1-A03: move worker from workers -> draining atomically under _fence_lock and fence
+        # immediately so fence_all() can never miss a worker mid-removal.
+        with self._fence_lock:
+            worker = self.workers.pop(cid)
+            self.sources.pop(cid, None)
+            self.draining[cid] = worker
+            self._fence_worker(cid, worker)
         log.info("camera %s: stopping worker (%s)", cid, why)
-        self.draining[cid] = worker
         self._drain(cid)
 
     def _drain(self, cid) -> bool:
         """Stop a fenced worker. True once both scheduler post-loop and worker capture
         really stopped; otherwise it stays in ``draining`` and config is not confirmed."""
-        worker = self.draining[cid]
-        fence = getattr(worker, "fence", None)
-        if fence is not None:
-            try:
-                fence()
-            except Exception:
-                log.exception("camera %s: fencing worker failed", cid)
+        with self._fence_lock:
+            worker = self.draining.get(cid)
+        if worker is None:
+            return True
+        self._fence_worker(cid, worker)
         deadline = time.monotonic() + max(0.0, float(self.stop_timeout))
         unreg_ok = True
         if self.scheduler is not None:
@@ -231,7 +226,9 @@ class CameraSupervisor:
             worker_ok = False
         stopped = bool(unreg_ok and worker_ok)
         if stopped:
-            del self.draining[cid]
+            with self._fence_lock:
+                if self.draining.get(cid) is worker:
+                    self.draining.pop(cid, None)
             log.info("camera %s: worker stopped", cid)
         else:
             log.error("camera %s: worker not stopped within %.1fs (fenced, retried)", cid, self.stop_timeout)
@@ -295,7 +292,7 @@ class CameraSupervisor:
             if cam_ok:
                 with self._fence_lock:
                     if self.draining.get(c) is w:
-                        del self.draining[c]
+                        self.draining.pop(c, None)
 
         for cid, worker in workers:
             t = threading.Thread(target=_stop_one, args=(cid, worker), name=f"stop-cam-{cid}", daemon=True)

@@ -835,6 +835,23 @@ def test_p1_a08_rejects_custom_test_holdout_and_forged_audit_counts(tmp_path):
             "consumed_paths": [imgs[0]],
         }, batch_size=1)
 
+    # Round-3 P1-A08: empty consumed_paths_sha256 rejected
+    with pytest.raises(RuntimeError, match="consumed_paths_sha256"):
+        ex.validate_calibration_audit(cal, {
+            "dataset_paths_sha256": cal["paths_sha256"],
+            "unique_images_consumed": 4,
+            "consumed_paths": imgs,
+            "consumed_paths_sha256": "",
+        }, batch_size=1)
+
+    # Round-3 P1-A08: sibling .yml with DIFFERENT path root + relative split catches byte-identical copy
+    other_root = tmp_path / "other_dataset_root"
+    (other_root / "rel_val").mkdir(parents=True)
+    (other_root / "rel_val" / "dup.jpg").write_bytes(b"img-0")  # identical to i0.jpg in d2!
+    (d2 / "sibling_dataset.yml").write_text(f"path: {other_root}\nval: rel_val\n")
+    with pytest.raises(ex.PolicyError, match="byte-identical"):
+        ex.calibration_hash(d2 / "calibration.yaml", forbidden=())
+
 
 def test_concurrent_build_log_handlers_are_isolated(tmp_path):
     """Bonus audit finding: concurrent build() calls must not leak ultralytics log warnings

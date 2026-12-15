@@ -535,3 +535,18 @@ def test_p1_a07_deadline_checked_at_eventmanager_admission_under_cv(tmp_path):
     assert w.stats["alerts"] == 0
     assert w.stats["stale_results"] >= 1
     assert eb.ids() == []
+
+    # Round-3 P1 fix: episode rejected due to deadline expiry must NOT stay silenced;
+    # the next fresh detection of the same person must confirm 1 alert!
+    em.start()
+    try:
+        fb.set_frame(make_image(150))
+        fresh_frame = fb.get_frame(timeout=0)
+        w.consume_detections(fresh_frame, Detections([BOX], [0.9], [0]), deadline=time.monotonic() + 5.0)
+        assert w.stats["alerts"] == 1
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not eb.ids():
+            time.sleep(0.02)
+        assert len(eb.ids()) == 1
+    finally:
+        em.stop(timeout=2.0)
