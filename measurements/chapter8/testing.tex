@@ -1,0 +1,640 @@
+\chapter{Testing}\label{ch:testing}
+
+This chapter specifies how each mandatory requirement of \autoref{ch:system-requirements} will be
+verified. It defines the verification activities completely -- method, level, owner, preconditions,
+stimulus, procedure, measurand, pass criterion and evidence artefact -- but reports no results:
+execution follows once the prototype build is stable on the target hardware. Every case below
+therefore carries the status \emph{specified}, \emph{blocked} or \emph{external}, and no requirement
+is recorded as satisfied.
+
+Verification asks whether the system was built to its requirements; validation asks whether it is the
+right system for the stakeholders' need. This chapter addresses verification only. Quantitative
+proof-of-concept measurements taken during design are reported in \autoref{sec:poc-results}; they
+informed the design and are cited here only as the basis of a pass criterion or as a recorded risk,
+never as verification evidence against the final build.
+
+Where \autoref{sec:requirements:acceptance} already fixes acceptance criteria for a core verification
+area, this chapter cites that section rather than restating or refining it.
+
+\section{Method Vocabulary, Levels and Conventions}\label{sec:testing:conventions}
+
+\subsection{Verification Methods}
+
+Four standard methods are used, applied in their precise sense:
+
+\begin{description}
+  \item[Inspection.] Examination of the item itself -- configuration, source code or documentation.
+  The system is not executed.
+  \item[Analysis.] Reasoning, modelling or calculation from established data, used where direct
+  measurement is impractical.
+  \item[Demonstration.] Operation of the system showing qualitative conformance, without
+  instrumented measurement.
+  \item[Test.] Operation under defined conditions with recorded, quantitative results compared
+  against a stated criterion.
+\end{description}
+
+The \emph{Verification} column of \autoref{tab:requirements:functional} and the two tables following
+it names test \emph{types} rather than verification \emph{methods} in the sense of
+ISO/IEC/IEEE~29148 \cite{iso_29148_2018}. \autoref{tab:testing:method-map} maps one onto the other.
+Most register entries collapse onto \emph{Test}; where this chapter instead applies Inspection,
+Analysis or Demonstration, the deviation is stated in the case specification together with its
+reason.
+
+\begingroup
+\small
+\begin{table}[h]
+  \centering
+  \caption{Mapping from the register's verification labels to the four standard methods}
+  \label{tab:testing:method-map}
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    \textbf{Register label} & \textbf{Standard method} \\
+    \midrule
+    System, scenario, integration, end-to-end test & Test \\
+    Load test, benchmark, timing test & Test \\
+    Fault-injection test & Test \\
+    Security test & Test \\
+    Inspection & Inspection \\
+    Analysis \& inspection & Analysis and Inspection (both required) \\
+    Security / fault-injection test & Test, in both a security and a fault-injection activity \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+\endgroup
+
+A composite label requires both named activities; it is not satisfied by either one alone.
+
+\subsection{Verification Levels}
+
+\begin{description}
+  \item[System.] The integrated prototype from camera input to operator browser.
+  \item[Subsystem.] One deployable unit in isolation -- the edge application, the cloud backend or
+  the dashboard.
+  \item[Element.] A single module, configuration file or interface within a subsystem.
+\end{description}
+
+\subsection{Case Identifiers, Owners and Status}
+
+Verification cases are identified \texttt{VT-nn} for functional requirements, \texttt{VT-Snn} for
+security requirements and \texttt{VT-Qnn} for quality and performance requirements. A requirement
+consolidated from several entries of the earlier candidate register may carry more than one
+verifiable claim; such a requirement is decomposed into sub-cases \texttt{VT-nn.1},
+\texttt{VT-nn.2} and so on, so that each case has exactly one pass criterion.
+
+Owners are proposed from the agreed division of work and are subject to group confirmation. The
+status vocabulary is:
+
+\begin{description}
+  \item[Specified.] The case is fully defined and executable once the build is stable.
+  \item[Blocked.] The case cannot be executed because the behaviour it would measure is not
+  implemented. The gap, not the test, is the finding.
+  \item[External.] The case must be executed by whoever holds access to the deployed instances; it
+  cannot be performed from a development machine.
+\end{description}
+
+\section{Verification Matrix}\label{sec:testing:matrix}
+
+\begingroup
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{longtable}{@{}>{\raggedright\arraybackslash\bfseries}p{0.058\linewidth}>{\raggedright\arraybackslash}p{0.058\linewidth}>{\raggedright\arraybackslash}p{0.095\linewidth}>{\raggedright\arraybackslash}p{0.082\linewidth}>{\raggedright\arraybackslash}p{0.072\linewidth}>{\raggedright\arraybackslash}p{0.37\linewidth}>{\raggedright\arraybackslash}p{0.115\linewidth}@{}}
+\caption{Verification matrix. No case has been executed.}\label{tab:testing:matrix}\\
+\toprule
+\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Pass criterion (abbreviated)} & \textbf{Status} \\
+\midrule
+\endfirsthead
+\multicolumn{7}{@{}l@{}}{\small\tablename~\thetable: Verification matrix\ (continued)} \\
+\toprule
+\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Pass criterion (abbreviated)} & \textbf{Status} \\
+\midrule
+\endhead
+\midrule
+\multicolumn{7}{@{}r@{}}{\small\emph{Continued on next page}} \\
+\endfoot
+\bottomrule
+\endlastfoot
+VT-01 & FR-01 & Test & System & Marius & Every annotated presence $\geq$\,5\,s on each fixed camera yields $\geq$\,1 event; neither camera worker idle $>$\,1.5\,s & Specified \\
+VT-02.1 & FR-02 & Test & Subsystem & Marius & Zero seconds of missing recording per camera over a 30\,min run, apart from an agreed segment-rollover tolerance & Specified \\
+VT-02.2 & FR-02 & Inspection & Element & Marius & Recorded resolution, frame rate, codec and bitrate equal the configured values on both cameras & Specified \\
+VT-03 & FR-03 & Demonstration + Inspection & System & Simonas & Polygon served to the edge equals the polygon entered; configuration version increments; edge reports it within one heartbeat interval & Specified \\
+VT-04 & FR-04 & Test & System & Marius & Zero events from $\geq$\,20 annotated presences entirely outside the ROI; $\geq$\,1 event per annotated presence $\geq$\,5\,s inside it & Blocked \\
+VT-05.1 & FR-05 & Test & System & Simonas & Zero duplicate identifiers and zero incomplete records over $\geq$\,200 events; every timestamp carries an explicit UTC offset & Specified \\
+VT-05.2 & FR-05 & Test & System & Aleksander & Edge-to-cloud clock skew $\leq$\,1\,s throughout the timing campaign & Specified \\
+VT-06 & FR-06 & Test & System & Aleksander & One alert per qualifying event over a sample of $\geq$\,30, each carrying timestamp, source, thumbnail and review status & Specified \\
+VT-07.1 & FR-07 & Test & System & Simonas & Review status survives reload, re-login and a second authorised user, for $\geq$\,20 events & Specified \\
+VT-07.2 & FR-07 & Test & System & Aleksander & Media resolvable from the event record at $t=0$, $t=20$\,min and $t=24$\,h, with identical file hashes & Specified \\
+VT-08.1 & FR-08 & Demonstration & System & Marius & Drone-priority mode engages on stream start and normal mode is restored on stream stop & Specified \\
+VT-08.2 & FR-08 & Test & System & Antonio & Drone footage produces person detections at the recorded threshold and operating mode & Specified \\
+VT-08.3 & FR-08 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (concurrent load and perimeter coverage) & Specified \\
+VT-09 & FR-09 & Test + Inspection & System & Aleksander & Over $\geq$\,50 events: every event present in the cloud with matching snapshot and clip hashes; zero orphaned media & Specified \\
+VT-10.1 & FR-10 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (offline indication) & Specified \\
+VT-10.2 & FR-10 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (local continuity during outage) & Specified \\
+VT-10.3 & FR-10 & Test & System & Aleksander & As fixed in \autoref{sec:requirements:acceptance} (ID-level set equality on recovery) & Specified \\
+VT-11.1 & FR-11 & Test & System & Aleksander & Zero set differences against database ground truth over $\geq$\,15 filter combinations; page union exact and duplicate-free & Specified \\
+VT-11.2 & FR-11 & Demonstration & System & Aleksander & An authorised user opens a result and replays a clip covering the detection time & Specified \\
+VT-12 & FR-12 & Test & System & Simonas & After the retention job: zero objects older than the configured window remain; zero objects inside it deleted & Specified \\
+\addlinespace[0.4em]
+VT-S01.1 & SEC-01 & Inspection + Test & System & Marius & Browser-to-cloud traffic authenticated and encrypted; plaintext access to protected endpoints refused & External \\
+VT-S01.2 & SEC-01 & Inspection + Test & System & Marius & Edge-to-cloud traffic authenticated and encrypted; untrusted peer and tampered payload rejected & External \\
+VT-S01.3 & SEC-01 & Inspection & Element & Aleksander & Edge HTTP client performs certificate verification; no call path disables it & Specified \\
+VT-S02 & SEC-02 & Test & Subsystem & Simonas & Valid edge credential accepted; absent, malformed and revoked credentials rejected in every case & Specified \\
+VT-S03.1 & SEC-03 & Test & System & Aleksander & Zero unauthorised successes across every protected endpoint $\times$ anonymous, operator, admin & Specified \\
+VT-S03.2 & SEC-03 & Test & System & Aleksander & Resources outside the user's assigned areas are refused without revealing their existence & Specified \\
+VT-S03.3 & SEC-03 & Test & System & Simonas & Under induced authorisation-dependency failure, zero protected responses are served & Specified \\
+VT-S04.1 & SEC-04 & Inspection + Test & System & Simonas & Stored camera URLs are ciphertext for every camera; plaintext search for known values returns zero hits & Specified \\
+VT-S04.2 & SEC-04 & Inspection + Test & System & Simonas & Passwords stored only as hashes of the configured algorithm; zero secrets in repository or logs & Specified \\
+VT-S05 & SEC-05 & Inspection + Test & System & Marius & Only required ports reachable between trusted segments; camera and edge services unreachable from outside & External \\
+VT-S06 & SEC-06 & Inspection + Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (drone-stream publication boundary) & Specified \\
+VT-S07.1 & SEC-07 & Test & System & Aleksander & Zero protected responses served without authentication or with an expired session & Specified \\
+VT-S07.2 & SEC-07 & Test & System & Simonas & Logout revokes server-side; reuse of a rotated refresh token ends all of that user's sessions & Specified \\
+VT-S08 & SEC-08 & Test & Subsystem & Aleksander & Every malformed, traversal and injection case refused with a client error; zero server errors; zero internal detail disclosed & Specified \\
+VT-S09 & SEC-09 & Test + Inspection & System & Simonas & All five security-relevant action classes recorded with actor, time and action; zero sensitive values in log content & Specified \\
+\addlinespace[0.4em]
+VT-Q01 & QR-01 & Test & Subsystem & Marius & As fixed in \autoref{sec:requirements:acceptance} (throughput and inter-frame gap), measured on the Jetson AGX Orin & Specified \\
+VT-Q02 & QR-02 & Test & System & Aleksander & As fixed in \autoref{sec:requirements:acceptance} (alert timeliness, eligibility and entry--alert matching) & Specified \\
+VT-Q03 & QR-03 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (local storage exhaustion and event retention) & Specified \\
+\end{longtable}
+\endgroup
+
+\section{Functional Verification Cases}\label{sec:testing:functional}
+
+\begin{description}
+
+\item[VT-01 (FR-01) -- Person detection on both fixed streams.]
+\emph{Method:} Test, system level. \emph{Preconditions:} two fixed cameras configured, enabled and
+streaming over the baseline protocol (RTSP/H.264); detector weights and configuration version
+recorded. \emph{Stimulus:} a scripted sequence containing at least twenty annotated person presences
+per camera together with at least ten minutes of annotated person-free footage, live or replayed.
+\emph{Procedure:} run the edge pipeline over the full sequence, export the generated events and align
+them with the ground-truth annotation. \emph{Measurand:} per camera, the number of annotated
+presences of at least five seconds that produce at least one event, and the number of events falling
+in annotated person-free intervals. \emph{Pass criterion:} every annotated presence of at least five
+seconds on each camera produces at least one event, and no camera worker is inactive for longer than
+1.5\,s. \emph{Evidence:} ground-truth annotation file, event export and pipeline log.
+Detections during person-free intervals are reported as the false-positive rate in
+\autoref{sec:testing:detection-evaluation} and are not a pass gate here.
+
+\item[VT-02.1 (FR-02) -- Continuity of local recording.]
+\emph{Method:} Test, subsystem level. \emph{Preconditions:} both cameras enabled; local storage below
+its capacity limit, so that this case stays independent of QR-03. \emph{Stimulus:} a continuous
+30\,min run covering periods without detections, an intrusion scenario, drone activity and reduced
+inference sampling. \emph{Procedure:} enumerate the recorded segments per camera and compute
+wall-clock coverage against the run interval. \emph{Measurand:} seconds of missing recording per
+camera and the longest single gap. \emph{Pass criterion:} zero seconds missing, apart from a
+segment-rollover tolerance agreed by the group and documented with the result. \emph{Evidence:}
+segment inventory with timestamps and durations, and the coverage calculation.
+The requirement states continuity without stating a tolerance, so the tolerance is a group decision
+rather than a figure derived from the requirement; this is recorded in
+\autoref{sec:testing:unverifiable}.
+
+\item[VT-02.2 (FR-02) -- Recording quality.]
+\emph{Method:} Inspection, element level. Execution is unnecessary: the recorded files and the
+recorder configuration are both examinable artefacts. \emph{Preconditions:} recordings produced by
+VT-02.1 available. \emph{Procedure:} read the container metadata of a sample of segments from each
+camera and compare it with the recorder configuration. \emph{Measurand:} resolution, frame rate,
+codec and bitrate per segment. \emph{Pass criterion:} the recorded parameters equal the configured
+parameters for both cameras. \emph{Evidence:} metadata dump and the configuration file, both
+referenced by commit.
+
+\item[VT-03 (FR-03) -- Restricted-area configuration.]
+\emph{Method:} Demonstration of the administrator workflow, followed by Inspection of the delivered
+configuration. The register names a system test; Demonstration is applied because the administrator
+workflow is qualitative, and the remaining claim -- that the stored polygon reaches the edge device
+unchanged -- is an inspection of an interface payload rather than a measurement.
+\emph{Preconditions:} an authenticated administrator session and at least one fixed camera.
+\emph{Stimulus:} create a restricted area on each fixed camera, then modify one of them.
+\emph{Procedure:} after each change, read the edge configuration endpoint and the edge device's own
+heartbeat exchange. \emph{Measurand:} the polygon vertices served to the edge device, the
+configuration version before and after each change, and the number of heartbeat intervals until the
+edge device reports the new version. \emph{Pass criterion:} the served polygon equals the entered
+polygon vertex for vertex; the configuration version increments on every change; the edge device
+reports the new version within one heartbeat interval. \emph{Evidence:} screen recording of the
+workflow, the served configuration payloads and the heartbeat log.
+This case verifies configuration and propagation only. The further claim that detection uses the
+updated area belongs to FR-04 and is blocked; see \autoref{sec:testing:unverifiable}.
+
+\item[VT-04 (FR-04) -- Intrusion events confined to the restricted area.] \textbf{Blocked.}
+\emph{Method:} Test, system level. \emph{Preconditions:} a configured restricted area per fixed
+camera, verified by VT-03. \emph{Stimulus:} at least twenty annotated presences entirely outside the
+restricted area and at least twenty entries into it, on each camera. \emph{Procedure:} run the
+pipeline over the annotated sequence and match generated events one-to-one to annotated entries using
+the matching rules of \autoref{sec:requirements:acceptance}. \emph{Measurand:} events generated from
+presences entirely outside the area, and entries inside the area producing no event.
+\emph{Pass criterion:} zero events from presences entirely outside the restricted area, and at least
+one event for every annotated entry of at least five seconds inside it. \emph{Evidence:} annotation
+file, event export with zone attribution and the matching table.
+The case cannot be executed against the current build: the edge device emits every event with a null
+zone and performs no zone test, so no event can be attributed to a restricted area. FR-04 is
+therefore not implemented rather than merely unverified; see \autoref{sec:testing:unverifiable}.
+
+\item[VT-05.1 (FR-05) -- Event identity and record completeness.]
+\emph{Method:} Test, system level. \emph{Preconditions:} a populated event store holding at least two
+hundred events, including events delivered after a retry. \emph{Procedure:} export all stored events
+and evaluate identifier uniqueness and field completeness. \emph{Measurand:} count of duplicate
+identifiers; count of records missing any required field; count of timestamps without an explicit UTC
+offset. \emph{Pass criterion:} all three counts are zero. \emph{Evidence:} event export and the
+evaluation output.
+FR-05 also calls for a model identifier, which the current event schema does not carry; see
+\autoref{sec:testing:unverifiable}.
+
+\item[VT-05.2 (FR-05) -- Timestamp synchronisation.]
+\emph{Method:} Test, system level. This case is a precondition for the validity of VT-Q02: an
+unbounded clock offset between the edge device and the cloud backend would make any end-to-end
+latency figure uninterpretable. \emph{Stimulus:} the periodic heartbeat exchange, which returns the
+backend's server time. \emph{Procedure:} sample the offset between the edge and backend clocks across
+the duration of the timing campaign. \emph{Measurand:} the signed offset per sample and its maximum
+absolute value. \emph{Pass criterion:} the maximum absolute offset is at most one second throughout.
+\emph{Evidence:} offset time series recorded alongside the timing run.
+
+\item[VT-06 (FR-06) -- Dashboard alerting against triggering rules.]
+\emph{Method:} Test, system level. \emph{Preconditions:} the configured triggering rules recorded,
+including the confidence threshold and cooldown in force. \emph{Stimulus:} a sample of at least
+thirty stored events spanning qualifying and non-qualifying cases. \emph{Procedure:} compare the
+alerts shown on the dashboard with the events stored in the backend. \emph{Measurand:} alerts shown
+per qualifying event; alerts shown for non-qualifying events; per alert, the presence and correctness
+of timestamp, source camera, evidence thumbnail and review status. \emph{Pass criterion:} exactly one
+alert per qualifying event, no alert for a non-qualifying event, and all four fields present and
+correct for every alert in the sample. \emph{Evidence:} backend export, dashboard capture and the
+comparison table.
+
+\item[VT-07.1 (FR-07) -- Persistence of cloud records and review status.]
+\emph{Method:} Test, system level. \emph{Stimulus:} set and clear the review status on at least twenty
+events. \emph{Procedure:} after each change, reload the dashboard, re-authenticate, and open the same
+events as a second authorised user. \emph{Measurand:} the review status observed in each of the three
+situations against the status last set. \emph{Pass criterion:} the review status matches in all three
+situations for all twenty events. \emph{Evidence:} action log and the resulting record exports.
+
+\item[VT-07.2 (FR-07) -- Stability of media references.]
+\emph{Method:} Test, system level. \emph{Preconditions:} events carrying both a snapshot and a clip.
+\emph{Procedure:} resolve the media for each event from its stored record immediately, after the
+signed-URL lifetime has elapsed, and again after twenty-four hours, hashing each retrieved file.
+\emph{Measurand:} resolution success and file hash at each of the three times. \emph{Pass criterion:}
+the media resolve successfully at all three times with identical hashes. \emph{Evidence:} resolution
+log and hash table.
+Evidence is served through deliberately short-lived signed URLs, so a stable media reference is
+interpreted as a stable event-to-media association that can be re-resolved, not as a stable URL
+string. The interpretation is recorded in \autoref{sec:testing:unverifiable}.
+
+\item[VT-08.1 (FR-08) -- Mode transition and restoration.]
+\emph{Method:} Demonstration, system level. Qualitative conformance is sufficient here; the
+quantitative claims of FR-08 are carried by VT-08.2 and VT-08.3. \emph{Stimulus:} start, then stop,
+the phone-relayed drone stream. \emph{Procedure:} observe the pipeline's operating mode and the
+continuity of both fixed-camera workers across each transition. \emph{Pass criterion:} drone-priority
+mode engages on stream start and normal mode is restored on stream stop, with neither fixed-camera
+worker stopping. \emph{Evidence:} screen or log recording of both transitions.
+Continuous flight is not required; replayed drone video is acceptable and is recorded as such.
+
+\item[VT-08.2 (FR-08) -- Person detection in drone footage.]
+\emph{Method:} Test, system level. \emph{Preconditions:} detector weights, confidence threshold and
+operating mode recorded. \emph{Stimulus:} annotated drone footage. \emph{Measurand:} detections
+matched to annotated persons, missed detections and false positives. \emph{Pass criterion:} reported
+against the detection-performance targets of \autoref{sec:testing:detection-evaluation}, separately
+from fixed-camera performance. \emph{Evidence:} annotation file and detection export.
+
+\item[VT-08.3 (FR-08) -- Sustained concurrent processing.]
+\emph{Method:} Test, system level. \emph{Preconditions:} target hardware; both fixed cameras plus
+active or replayed drone video; power mode recorded. \emph{Stimulus:} a representative 30\,min run.
+\emph{Measurand:} per-stream analysed frame rate, worst-case inter-frame gap, process restarts and
+recording coverage. \emph{Pass criterion:} as fixed in \autoref{sec:requirements:acceptance} for
+concurrent load and perimeter coverage. \emph{Evidence:} benchmark output, process supervisor log and
+recording inventory.
+
+\item[VT-09 (FR-09) -- Delivery of events and evidence to the cloud.]
+\emph{Method:} Test, system level, complemented by Inspection of the transport configuration.
+\emph{Preconditions:} edge device and backend reachable; at least fifty events with snapshots, and
+clips where produced. \emph{Procedure:} hash each media file on the edge device before upload; after
+delivery, retrieve the corresponding media through the backend and hash it again; reconcile
+identifiers. \emph{Measurand:} events present in the cloud; snapshot and clip hash matches; media
+objects with no corresponding event. \emph{Pass criterion:} every edge event is present in the cloud
+with matching snapshot and clip hashes, and no orphaned media objects exist. \emph{Evidence:} hash
+tables from both sides and the reconciliation output.
+The protection of this transfer is verified by VT-S01.2; this case verifies delivery and association
+only. The overlap is deliberate and is recorded in \autoref{sec:testing:coverage}.
+
+\item[VT-10.1 (FR-10) -- Offline indication.]
+\emph{Method:} Test, system level, by fault injection. \emph{Stimulus:} disconnect the edge device's
+internet access. \emph{Measurand:} elapsed time from disconnection until the dashboard indicates that
+the site edge device is offline. \emph{Pass criterion:} as fixed in
+\autoref{sec:requirements:acceptance}. \emph{Evidence:} timestamped dashboard capture and the outage
+log.
+The timing of this indication is bounded by configuration rather than by the test; see
+\autoref{sec:testing:unverifiable}.
+
+\item[VT-10.2 (FR-10) -- Local continuity during disconnection.]
+\emph{Method:} Test, system level, by fault injection. \emph{Stimulus:} an outage of at least ten
+minutes with annotated person activity throughout. \emph{Measurand:} events created locally,
+recording coverage, and detections against the annotation during the outage. \emph{Pass criterion:}
+as fixed in \autoref{sec:requirements:acceptance}. \emph{Evidence:} edge event buffer contents,
+segment inventory and annotation file.
+
+\item[VT-10.3 (FR-10) -- Recovery reconciliation.]
+\emph{Method:} Test, system level, by fault injection. \emph{Stimulus:} restore connectivity after the
+outage of VT-10.2. \emph{Procedure:} compare the set of event identifiers buffered on the edge device
+with the set displayed on the dashboard, and log the delay until the two agree. \emph{Measurand:} set
+difference in both directions, appearances per identifier, preservation of original detection
+timestamps, presence of the delayed-delivery flag, playability of evidence, and the post-reconnection
+recovery delay. \emph{Pass criterion:} as fixed in \autoref{sec:requirements:acceptance}.
+\emph{Evidence:} both identifier sets, the reconciliation table and the recovery-delay log.
+Matching counts alone would not satisfy this criterion, because a dropped event offset by a duplicate
+would pass; set equality at identifier level is required.
+
+\item[VT-11.1 (FR-11) -- Search and filter correctness.]
+\emph{Method:} Test, system level. \emph{Preconditions:} a dataset of at least two hundred events with
+known camera, area, time, review status and confidence. \emph{Stimulus:} at least fifteen filter
+combinations spanning each dimension individually, pairwise combinations, boundary values at the ends
+of the selected time range, and an empty result. \emph{Procedure:} for each combination, compare the
+set returned by the dashboard with the set computed directly from the database, and page through
+every result set. \emph{Measurand:} symmetric set difference per combination; the reported total
+against the true count; the union of pages against the unpaged set, and duplicates across pages.
+\emph{Pass criterion:} zero set differences across all combinations; reported totals equal true
+counts; the page union equals the unpaged set with no duplicates; a selected end date includes events
+occurring throughout that day. \emph{Evidence:} query log, both result sets per combination and the
+comparison output.
+
+\item[VT-11.2 (FR-11) -- Replay of a selected alert.]
+\emph{Method:} Demonstration, system level. \emph{Stimulus:} open a search result as an authorised
+user and play its recorded segment. \emph{Pass criterion:} the segment plays and spans the detection
+time of the selected event. \emph{Evidence:} screen recording.
+
+\item[VT-12 (FR-12) -- Automatic retention.]
+\emph{Method:} Test, system level, on a test instance whose retention period is configured to a short
+value. Testing at the production retention period is impractical; shortening the configured period
+exercises the same mechanism and keeps the case a Test rather than an Analysis. The configured value
+is recorded with the result. \emph{Preconditions:} evidence objects seeded on both sides of the
+retention boundary, including every documented exception. \emph{Stimulus:} advance past the retention
+boundary and run the retention job. \emph{Measurand:} objects older than the window still present;
+objects inside the window deleted; documented exceptions deleted. \emph{Pass criterion:} all three
+counts are zero. \emph{Evidence:} object inventory before and after, and the retention job log.
+
+\end{description}
+
+\section{Security Verification Cases}\label{sec:testing:security}
+
+\begin{description}
+
+\item[VT-S01.1 (SEC-01) -- Browser-to-cloud transport protection.] \textbf{External.}
+\emph{Method:} Inspection of the deployed configuration, complemented by Test. \emph{Procedure:}
+inspect the reverse proxy's transport configuration and certificate, then attempt plaintext access to
+a protected endpoint. \emph{Measurand:} negotiated protocol version and cipher; the response to the
+plaintext request. \emph{Pass criterion:} traffic is authenticated and encrypted, and plaintext access
+to protected endpoints is refused. \emph{Evidence:} redacted configuration excerpt and request
+transcript.
+Local development runs over plain HTTP on the loopback interface, so this case says nothing about the
+deployed system and cannot be executed from a development machine. It must be performed by whoever
+holds access to the deployed instances. No address, certificate or key material is reproduced in this
+report.
+
+\item[VT-S01.2 (SEC-01) -- Edge-to-cloud transport protection.] \textbf{External.}
+\emph{Method:} Inspection of the deployed configuration, complemented by Test. \emph{Stimulus:}
+delivery attempts from an untrusted peer and with a tampered payload. \emph{Measurand:} the outcome
+per attempt. \emph{Pass criterion:} metadata and media are authenticated and encrypted in transit,
+and the untrusted peer and the tampered payload are both rejected. \emph{Evidence:} redacted
+configuration excerpt and attempt log.
+
+\item[VT-S01.3 (SEC-01) -- Edge client certificate verification.]
+\emph{Method:} Inspection, element level. The item examined is the edge device's HTTP client
+configuration, so no execution is required. \emph{Procedure:} read every call path through which the
+edge device contacts the backend. \emph{Measurand:} the presence of any setting that disables
+certificate verification. \emph{Pass criterion:} certificate verification is left at its secure
+default on every call path. \emph{Evidence:} source references by file and commit.
+
+\item[VT-S02 (SEC-02) -- Edge device authentication.]
+\emph{Method:} Test, subsystem level. \emph{Stimulus:} edge requests carrying a valid credential, no
+credential, a malformed credential and a revoked credential. \emph{Measurand:} the response status
+and whether any data was accepted, per case. \emph{Pass criterion:} the valid credential is accepted
+and every other case is rejected with no data accepted. \emph{Evidence:} request and response
+transcript, with credential values redacted.
+
+\item[VT-S03.1 (SEC-03) -- Role enforcement across protected resources.]
+\emph{Method:} Test, system level. \emph{Preconditions:} one operator and one administrator account,
+with recorded area assignments. \emph{Stimulus:} every protected endpoint exercised as an anonymous
+caller, as the operator and as the administrator. \emph{Measurand:} the response status per endpoint
+and role, against an expected-outcome table fixed before execution. \emph{Pass criterion:} zero
+unauthorised successes. \emph{Evidence:} the expected-outcome table and the full response matrix.
+
+\item[VT-S03.2 (SEC-03) -- Direct access to another user's resources.]
+\emph{Method:} Test, system level. \emph{Stimulus:} direct requests, by identifier, for events, clips,
+snapshots and streams belonging to areas the caller is not assigned to. \emph{Measurand:} the response
+status per request. \emph{Pass criterion:} every such request is refused, and the status returned does
+not distinguish an existing resource from a missing one, so that existence is not revealed.
+\emph{Evidence:} request transcript.
+
+\item[VT-S03.3 (SEC-03) -- Authorisation under dependency failure.]
+\emph{Method:} Test, system level, by fault injection. This case supplies the fault-injection half of
+the composite label on SEC-03; VT-S03.1 and VT-S03.2 supply the security half. \emph{Stimulus:}
+induce a failure of the component that resolves the caller's identity and permissions.
+\emph{Measurand:} responses to protected requests during the failure. \emph{Pass criterion:} zero
+protected responses are served, that is, the system fails closed. \emph{Evidence:} the fault-injection
+procedure and the response log.
+
+\item[VT-S04.1 (SEC-04) -- Protection of stored surveillance data.]
+\emph{Method:} Inspection of the key-management approach, complemented by Test against stored data.
+\emph{Procedure:} read the stored camera records directly from the database, search the raw storage
+for known plaintext values, and inspect how the encryption key is supplied and rotated.
+\emph{Measurand:} cameras whose stored URL is ciphertext; plaintext hits. \emph{Pass criterion:} every
+stored camera URL is ciphertext, plaintext hits are zero, and the key-management approach is
+documented and followed. \emph{Evidence:} redacted query output and the documented key-management
+description.
+
+\item[VT-S04.2 (SEC-04) -- Protection of credentials.]
+\emph{Method:} Inspection, complemented by Test. \emph{Procedure:} inspect the password hashing
+configuration, then scan the repository history and the runtime logs for credential material.
+\emph{Measurand:} password records not stored as a hash of the configured algorithm; secret matches in
+the repository or logs. \emph{Pass criterion:} both counts are zero. \emph{Evidence:} scan
+configuration and summary counts only; no matched value is reproduced.
+
+\item[VT-S05 (SEC-05) -- Network isolation.] \textbf{External.}
+\emph{Method:} Inspection, as named in the register, complemented by a negative connectivity Test.
+Inspection alone establishes what the rules say, not that they are in force; the complementary test is
+recommended and the choice is recorded with the result. \emph{Procedure:} inspect the firewall and
+subnet configuration, then attempt to reach camera, ingest and edge services from outside the trusted
+segment. \emph{Measurand:} ports reachable from each vantage point. \emph{Pass criterion:} only the
+required ports are reachable between trusted segments, and the camera, ingest and edge services are
+unreachable from outside. \emph{Evidence:} redacted configuration excerpt and connectivity results.
+
+\item[VT-S06 (SEC-06) -- Drone-stream publication boundary.]
+\emph{Method:} Inspection and Test, as the composite label requires, system level. \emph{Stimulus:}
+publication attempts from authorised and unauthorised hosts and routes, and, where an authenticated
+relay is used, with valid and invalid relay credentials. \emph{Measurand:} the admission outcome per
+attempt and the corresponding ingest log entries. \emph{Pass criterion:} as fixed in
+\autoref{sec:requirements:acceptance} for the drone-stream publication boundary, including the
+recorded residual risks. \emph{Evidence:} attempt log, ingest admission or authentication log, and the
+configuration excerpt.
+
+\item[VT-S07.1 (SEC-07) -- Dashboard session enforcement.]
+\emph{Method:} Test, system level. \emph{Stimulus:} dashboard access with no authentication, with a
+valid session and with an expired session. \emph{Measurand:} the response per case. \emph{Pass
+criterion:} zero protected responses served without authentication or with an expired session.
+\emph{Evidence:} request transcript with token values redacted.
+
+\item[VT-S07.2 (SEC-07) -- Server-side logout and session reuse.]
+\emph{Method:} Test, system level. \emph{Stimulus:} log out, then attempt to continue the session;
+separately, reuse a refresh token that has already been rotated. \emph{Measurand:} the outcome of the
+continued session, the outcome of the reuse attempt, and the state of that user's remaining sessions.
+\emph{Pass criterion:} logout revokes the session on the server, the reuse attempt is refused, and
+reuse ends all of that user's sessions. \emph{Evidence:} request transcript and session-store state
+before and after.
+
+\item[VT-S08 (SEC-08) -- Input validation.]
+\emph{Method:} Test, subsystem level. \emph{Stimulus:} a recorded corpus covering malformed bodies and
+types, oversized uploads, path traversal in media and event identifiers, identifiers that are not
+well-formed, and injection strings. \emph{Measurand:} the response status per case; the occurrence of
+any unsafe side effect, such as a file written outside the media directory; the presence of internal
+detail in the response body. \emph{Pass criterion:} every case is refused with a client-error status
+before unsafe processing; no case produces a server-error status, since that would indicate the input
+reached processing; no response discloses internal detail. \emph{Evidence:} the corpus and the
+response log.
+
+\item[VT-S09 (SEC-09) -- Security logging.]
+\emph{Method:} Test, complemented by Inspection of log content, system level. \emph{Stimulus:}
+generate at least one instance of each of five action classes: successful login, failed login, denied
+access, privilege change, and evidence export or clip view. \emph{Measurand:} action classes appearing
+in the audit log with actor, time and action; occurrences of credential, token or media payload
+material in log content. \emph{Pass criterion:} all five classes are recorded with those three fields,
+and sensitive occurrences are zero. \emph{Evidence:} the generated action list, the audit log export
+and the scan summary; no matched value is reproduced.
+
+\end{description}
+
+\section{Quality and Performance Verification Cases}\label{sec:testing:quality}
+
+\begin{description}
+
+\item[VT-Q01 (QR-01) -- Analysis throughput and inter-frame gap.]
+\emph{Method:} Test, subsystem level, on the target hardware. \emph{Preconditions:} the Jetson AGX
+Orin with its power mode, detector weights, input resolution and operating mode recorded; both fixed
+cameras active, and drone video active for the drone-priority condition. \emph{Stimulus:} a continuous
+run in each operating mode. \emph{Procedure:} record the timestamp of every analysed frame per stream.
+\emph{Measurand:} per-camera analysed frames per second, and the worst-case interval between
+consecutive analysed frames of the same stream. \emph{Pass criterion:} as fixed in
+\autoref{sec:requirements:acceptance} for concurrent load and perimeter coverage. \emph{Evidence:}
+per-frame timestamp series and the derived throughput and gap statistics.
+
+\emph{Recorded risk.} A baseline taken on a development laptop's CPU, not on the target hardware,
+gives a median of 383\,ms per frame at 1280$\times$720 with a 95th percentile of 514\,ms, against a
+per-frame budget of 333\,ms for three concurrent streams. That baseline is reported in
+\autoref{sec:poc-results}. It is not a QR-01 result and carries no implication for the Jetson AGX
+Orin, which is the hardware the requirement applies to.
+
+\item[VT-Q02 (QR-02) -- Alert timeliness.]
+\emph{Method:} Test, system level. \emph{Preconditions:} nominal network conditions documented; clock
+skew bounded by VT-05.2; annotated ground-truth entries satisfying the eligibility rules of
+\autoref{sec:requirements:acceptance}. \emph{Stimulus:} scripted entries into a fixed-camera
+restricted area, separated so that the entry and cooldown rules are respected. \emph{Procedure:}
+record the first frame of each visible entry and the moment the matched alert is displayed, applying
+the one-to-one matching rules of \autoref{sec:requirements:acceptance}. \emph{Measurand:} per
+qualifying entry, the interval from first visible entry to matched alert displayed; entries producing
+no alert. \emph{Pass criterion:} as fixed in \autoref{sec:requirements:acceptance} for alert
+timeliness, eligibility and entry--alert matching. \emph{Evidence:} annotated footage, alert display
+log and the entry--alert matching table.
+
+\emph{Recorded risk.} A chain measurement reported in \autoref{sec:poc-results} timed the interval
+from edge detection to cloud receipt: eight events with a median of 21.5\,s and a 95th percentile of
+32.7\,s, none within 5\,s; a second run over all stored events gave nine events with a median of
+21.7\,s and a 95th percentile of 1793.8\,s. That interval is a proper subset of the path QR-02
+defines, which runs from the first frame of a visible entry to the alert being displayed on the
+dashboard. The figures are therefore a lower bound on the specified metric. Because the lower bound
+already exceeds the 5\,s budget roughly fourfold, it is sufficient to demonstrate non-conformance, but
+it is not a measurement of QR-02 as defined and is not presented as one.
+
+\emph{Inference from the source code, not a measurement.} The edge pipeline posts an event only after
+the event closes, and the event manager then re-runs the detector over the frames skipped while the
+pipeline was behind. It follows that alert latency grows with the duration of the intrusion, so the
+system responds most slowly to the longest intrusions. This is a structural property derived from the
+code and supported by a single observation -- the 1793.8\,s 95th percentile above -- rather than an
+established result. If it holds, the worst case for QR-02 is set by the longest credible intrusion
+rather than by network conditions, and VT-Q02 must therefore include sustained entries and not only
+brief ones.
+
+\item[VT-Q03 (QR-03) -- Local storage exhaustion.]
+\emph{Method:} Test, system level, by fault injection. \emph{Preconditions:} detection and event
+creation active; a quota-limited volume or pre-populated footage prepared. \emph{Stimulus:} fill local
+edge storage to its configured capacity limit while person activity continues. \emph{Measurand:} the
+presence and timing of the capacity warning; the degradation behaviour against the documented policy;
+generated event identifiers reconciled against persisted local records. \emph{Pass criterion:} as
+fixed in \autoref{sec:requirements:acceptance} for local storage exhaustion and event retention.
+\emph{Evidence:} storage state before and after, dashboard capture of the warning, and the identifier
+reconciliation table.
+
+\end{description}
+
+\section{Requirements Not Verifiable as Written}\label{sec:testing:unverifiable}
+
+Specifying the activities above exposed requirements that no test can currently decide. Identifying
+them is a result of this work, and each is recorded here rather than resolved by inventing a threshold
+or by weakening a criterion.
+
+\begin{description}
+
+\item[FR-04 is not implemented.] The edge application emits every event with a null zone and performs
+no zone test, as its own source comment states. No event can therefore be attributed to a restricted
+area, and the claim that intrusion events arise only from persons inside one cannot be satisfied by
+any configuration of VT-04. This is an implementation gap, not a verification gap. VT-04 is specified
+and held in \emph{blocked} status so that it can be executed unchanged once zone evaluation exists.
+
+\item[FR-03 is verifiable only in part.] Configuring a restricted area and delivering it to the edge
+device are verifiable today and are covered by VT-03. The further claim that detection uses the
+updated area depends on the same missing zone evaluation and is blocked with FR-04.
+
+\item[FR-05 requires a model identifier that the event schema does not carry.] The stored event record
+carries a configuration version, which identifies the delivered edge configuration rather than the
+detector weights that produced the detection. Two runs with different weights under one configuration
+version are indistinguishable in the record. Either the requirement or the schema must change; VT-05.1
+verifies the fields that do exist and reports this one as absent.
+
+\item[FR-07 does not define a stable media reference.] Evidence is served through deliberately
+short-lived signed URLs, so no URL is stable by design. VT-07.2 adopts the interpretation that the
+event-to-media association must remain re-resolvable, which is falsifiable; the group should confirm
+that this is what the requirement intends.
+
+\item[FR-02 states continuity without a tolerance.] Taken literally, any segment boundary fails the
+requirement. VT-02.1 sets the criterion at zero missing seconds apart from a rollover tolerance to be
+agreed, rather than choosing a figure here.
+
+\item[SEC-01 cannot be verified from a development machine.] Local development runs over plain HTTP on
+the loopback interface. Any transport protection exists only on the deployed instances, so the method
+is inspection of the deployed configuration and the owner is whoever holds that access. VT-S01.1 and
+VT-S01.2 are held in \emph{external} status; VT-S01.3, which inspects the edge client's certificate
+verification, can be performed from the repository and is specified normally.
+
+\item[The timeliness of the offline indication is bounded by configuration, not by the test.] The edge
+device emits a heartbeat every 30\,s, the backend treats the device as offline only after 90\,s
+without one, and the dashboard polls area status every 5\,s. A disconnection occurring immediately
+after a heartbeat is therefore not shown for approximately 95\,s in the worst case. This is a property
+of the configured values, obtained by inspection of the source rather than by measurement, and it
+determines in advance whether any requirement placing a bound below that figure can pass. VT-10.1 will
+measure the interval actually achieved; the configuration, not the test, is what would have to change.
+
+\end{description}
+
+\section{Coverage and Known Gaps}\label{sec:testing:coverage}
+
+Thirty-eight cases cover the twelve functional, nine security and three quality requirements that this
+chapter specifies. Requirements consolidated from several entries of the earlier candidate register
+are decomposed so that each case carries exactly one pass criterion: FR-02, FR-05, FR-07 and FR-11
+into two cases each, FR-10, FR-08, SEC-03 and SEC-01 into three each, and SEC-07 into two.
+
+Two overlaps are deliberate and are recorded rather than removed. The protection of edge-to-cloud
+delivery is verified by VT-S01.2 under SEC-01, while VT-09 under FR-09 verifies delivery and
+association only. Clock synchronisation is verified by VT-05.2 under FR-05 and is additionally a
+precondition of VT-Q02 under QR-02.
+
+Five quality requirements added to the register after this chapter's structure was fixed, QR-04 to
+QR-08, are not yet covered. They restate in quantified form claims that FR-08 and FR-10 already carry,
+so whether they take their own cases or are verified through the existing ones, with traceability
+recorded to both, is a scoping decision for the group. Until that decision is taken, their coverage is
+open and is reported here as such.
+
+\section{Detection Performance Evaluation}\label{sec:testing:detection-evaluation}
+
+% Retains the evaluation commitment from original register ID QR-10.
+Detection performance is reported separately for fixed-camera and drone footage, including false
+positives and missed detections. Precision and recall are recorded together with the input footage,
+scenario conditions, confidence threshold and operating mode, following \autoref{ch:methodology}.
+Measurements are repeated, and observed results are distinguished throughout from the provisional
+targets they are compared against.
+
+This evaluation characterises detector performance rather than deciding a single requirement, so it is
+reported here alongside the verification cases that depend on it -- VT-01, VT-04 and VT-08.2 -- rather
+than as a row of \autoref{tab:testing:matrix}.
