@@ -94,66 +94,73 @@ status vocabulary is:
 
 \section{Verification Matrix}\label{sec:testing:matrix}
 
+Methods are abbreviated in \autoref{tab:testing:matrix}: \textbf{I} inspection, \textbf{A} analysis, \textbf{D} demonstration, \textbf{T} test. A composite entry such
+as \textbf{D + I} requires both activities, not either one alone. The pass criterion,
+preconditions, stimulus, procedure, measurand and evidence artefact for every case are
+given in \autoref{sec:testing:functional}, \autoref{sec:testing:security} and
+\autoref{sec:testing:quality}; they are not repeated here, so that the matrix carries
+traceability only and cannot drift out of step with the specifications.
+
 \begingroup
 \footnotesize
-\setlength{\tabcolsep}{3pt}
-\renewcommand{\arraystretch}{1.15}
-\begin{longtable}{@{}>{\raggedright\arraybackslash\bfseries}p{0.058\linewidth}>{\raggedright\arraybackslash}p{0.058\linewidth}>{\raggedright\arraybackslash}p{0.095\linewidth}>{\raggedright\arraybackslash}p{0.082\linewidth}>{\raggedright\arraybackslash}p{0.072\linewidth}>{\raggedright\arraybackslash}p{0.37\linewidth}>{\raggedright\arraybackslash}p{0.115\linewidth}@{}}
+\setlength{\tabcolsep}{6pt}
+\renewcommand{\arraystretch}{1.2}
+\begin{longtable}{@{}>{\raggedright\arraybackslash\bfseries}p{0.12\linewidth}>{\raggedright\arraybackslash}p{0.11\linewidth}>{\raggedright\arraybackslash}p{0.12\linewidth}>{\raggedright\arraybackslash}p{0.15\linewidth}>{\raggedright\arraybackslash}p{0.16\linewidth}>{\raggedright\arraybackslash}p{0.14\linewidth}@{}}
 \caption{Verification matrix. No case has been executed.}\label{tab:testing:matrix}\\
 \toprule
-\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Pass criterion (abbreviated)} & \textbf{Status} \\
+\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Status} \\
 \midrule
 \endfirsthead
-\multicolumn{7}{@{}l@{}}{\small\tablename~\thetable: Verification matrix\ (continued)} \\
+\multicolumn{6}{@{}l@{}}{\small\tablename~\thetable: Verification matrix\ (continued)} \\
 \toprule
-\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Pass criterion (abbreviated)} & \textbf{Status} \\
+\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Status} \\
 \midrule
 \endhead
 \midrule
-\multicolumn{7}{@{}r@{}}{\small\emph{Continued on next page}} \\
+\multicolumn{6}{@{}r@{}}{\small\emph{Continued on next page}} \\
 \endfoot
 \bottomrule
 \endlastfoot
-VT-01 & FR-01 & Test & System & Marius & Every annotated presence $\geq$\,5\,s on each fixed camera yields $\geq$\,1 event; neither camera worker idle $>$\,1.5\,s & Specified \\
-VT-02.1 & FR-02 & Test & Subsystem & Marius & Zero seconds of missing recording per camera over a 30\,min run, apart from an agreed segment-rollover tolerance & Specified \\
-VT-02.2 & FR-02 & Inspection & Element & Marius & Recorded resolution, frame rate, codec and bitrate equal the configured values on both cameras & Specified \\
-VT-03 & FR-03 & Demonstration + Inspection & System & Simonas & Polygon served to the edge equals the polygon entered; configuration version increments; edge reports it within one heartbeat interval & Specified \\
-VT-04 & FR-04 & Test & System & Marius & Zero events from $\geq$\,20 annotated presences entirely outside the ROI; $\geq$\,1 event per annotated presence $\geq$\,5\,s inside it & Blocked \\
-VT-05.1 & FR-05 & Test & System & Simonas & Zero duplicate identifiers and zero incomplete records over $\geq$\,200 events; every timestamp carries an explicit UTC offset & Specified \\
-VT-05.2 & FR-05 & Test & System & Aleksander & Edge-to-cloud clock skew $\leq$\,1\,s throughout the timing campaign & Specified \\
-VT-06 & FR-06 & Test & System & Aleksander & One alert per qualifying event over a sample of $\geq$\,30, each carrying timestamp, source, thumbnail and review status & Specified \\
-VT-07.1 & FR-07 & Test & System & Simonas & Review status survives reload, re-login and a second authorised user, for $\geq$\,20 events & Specified \\
-VT-07.2 & FR-07 & Test & System & Aleksander & Media resolvable from the event record at $t=0$, $t=20$\,min and $t=24$\,h, with identical file hashes & Specified \\
-VT-08.1 & FR-08 & Demonstration & System & Marius & Drone-priority mode engages on stream start and normal mode is restored on stream stop & Specified \\
-VT-08.2 & FR-08 & Test & System & Antonio & Drone footage produces person detections at the recorded threshold and operating mode & Specified \\
-VT-08.3 & FR-08 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (concurrent load and perimeter coverage) & Specified \\
-VT-09 & FR-09 & Test + Inspection & System & Aleksander & Over $\geq$\,50 events: every event present in the cloud with matching snapshot and clip hashes; zero orphaned media & Specified \\
-VT-10.1 & FR-10 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (offline indication) & Specified \\
-VT-10.2 & FR-10 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (local continuity during outage) & Specified \\
-VT-10.3 & FR-10 & Test & System & Aleksander & As fixed in \autoref{sec:requirements:acceptance} (ID-level set equality on recovery) & Specified \\
-VT-11.1 & FR-11 & Test & System & Aleksander & Zero set differences against database ground truth over $\geq$\,15 filter combinations; page union exact and duplicate-free & Specified \\
-VT-11.2 & FR-11 & Demonstration & System & Aleksander & An authorised user opens a result and replays a clip covering the detection time & Specified \\
-VT-12 & FR-12 & Test & System & Simonas & After the retention job: zero objects older than the configured window remain; zero objects inside it deleted & Specified \\
+VT-01 & FR-01 & T & System & Marius & Specified \\
+VT-02.1 & FR-02 & T & Subsystem & Marius & Specified \\
+VT-02.2 & FR-02 & I & Element & Marius & Specified \\
+VT-03 & FR-03 & D + I & System & Simonas & Specified \\
+VT-04 & FR-04 & T & System & Marius & Blocked \\
+VT-05.1 & FR-05 & T & System & Simonas & Specified \\
+VT-05.2 & FR-05 & T & System & Aleksander & Specified \\
+VT-06 & FR-06 & T & System & Aleksander & Specified \\
+VT-07.1 & FR-07 & T & System & Simonas & Specified \\
+VT-07.2 & FR-07 & T & System & Aleksander & Specified \\
+VT-08.1 & FR-08 & D & System & Marius & Specified \\
+VT-08.2 & FR-08 & T & System & Antonio & Specified \\
+VT-08.3 & FR-08 & T & System & Marius & Specified \\
+VT-09 & FR-09 & T + I & System & Aleksander & Specified \\
+VT-10.1 & FR-10 & T & System & Marius & Specified \\
+VT-10.2 & FR-10 & T & System & Marius & Specified \\
+VT-10.3 & FR-10 & T & System & Aleksander & Specified \\
+VT-11.1 & FR-11 & T & System & Aleksander & Specified \\
+VT-11.2 & FR-11 & D & System & Aleksander & Specified \\
+VT-12 & FR-12 & T & System & Simonas & Specified \\
 \addlinespace[0.4em]
-VT-S01.1 & SEC-01 & Inspection + Test & System & Marius & Browser-to-cloud traffic authenticated and encrypted; plaintext access to protected endpoints refused & External \\
-VT-S01.2 & SEC-01 & Inspection + Test & System & Marius & Edge-to-cloud traffic authenticated and encrypted; untrusted peer and tampered payload rejected & External \\
-VT-S01.3 & SEC-01 & Inspection & Element & Aleksander & Edge HTTP client performs certificate verification; no call path disables it & Specified \\
-VT-S02 & SEC-02 & Test & Subsystem & Simonas & Valid edge credential accepted; absent, malformed and revoked credentials rejected in every case & Specified \\
-VT-S03.1 & SEC-03 & Test & System & Aleksander & Zero unauthorised successes across every protected endpoint $\times$ anonymous, operator, admin & Specified \\
-VT-S03.2 & SEC-03 & Test & System & Aleksander & Resources outside the user's assigned areas are refused without revealing their existence & Specified \\
-VT-S03.3 & SEC-03 & Test & System & Simonas & Under induced authorisation-dependency failure, zero protected responses are served & Specified \\
-VT-S04.1 & SEC-04 & Inspection + Test & System & Simonas & Stored camera URLs are ciphertext for every camera; plaintext search for known values returns zero hits & Specified \\
-VT-S04.2 & SEC-04 & Inspection + Test & System & Simonas & Passwords stored only as hashes of the configured algorithm; zero secrets in repository or logs & Specified \\
-VT-S05 & SEC-05 & Inspection + Test & System & Marius & Only required ports reachable between trusted segments; camera and edge services unreachable from outside & External \\
-VT-S06 & SEC-06 & Inspection + Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (drone-stream publication boundary) & Specified \\
-VT-S07.1 & SEC-07 & Test & System & Aleksander & Zero protected responses served without authentication or with an expired session & Specified \\
-VT-S07.2 & SEC-07 & Test & System & Simonas & Logout revokes server-side; reuse of a rotated refresh token ends all of that user's sessions & Specified \\
-VT-S08 & SEC-08 & Test & Subsystem & Aleksander & Every malformed, traversal and injection case refused with a client error; zero server errors; zero internal detail disclosed & Specified \\
-VT-S09 & SEC-09 & Test + Inspection & System & Simonas & All five security-relevant action classes recorded with actor, time and action; zero sensitive values in log content & Specified \\
+VT-S01.1 & SEC-01 & I + T & System & Marius & External \\
+VT-S01.2 & SEC-01 & I + T & System & Marius & External \\
+VT-S01.3 & SEC-01 & I & Element & Aleksander & Specified \\
+VT-S02 & SEC-02 & T & Subsystem & Simonas & Specified \\
+VT-S03.1 & SEC-03 & T & System & Aleksander & Specified \\
+VT-S03.2 & SEC-03 & T & System & Aleksander & Specified \\
+VT-S03.3 & SEC-03 & T & System & Simonas & Specified \\
+VT-S04.1 & SEC-04 & I + T & System & Simonas & Specified \\
+VT-S04.2 & SEC-04 & I + T & System & Simonas & Specified \\
+VT-S05 & SEC-05 & I + T & System & Marius & External \\
+VT-S06 & SEC-06 & I + T & System & Marius & Specified \\
+VT-S07.1 & SEC-07 & T & System & Aleksander & Specified \\
+VT-S07.2 & SEC-07 & T & System & Simonas & Specified \\
+VT-S08 & SEC-08 & T & Subsystem & Aleksander & Specified \\
+VT-S09 & SEC-09 & T + I & System & Simonas & Specified \\
 \addlinespace[0.4em]
-VT-Q01 & QR-01 & Test & Subsystem & Marius & As fixed in \autoref{sec:requirements:acceptance} (throughput and inter-frame gap), measured on the Jetson AGX Orin & Specified \\
-VT-Q02 & QR-02 & Test & System & Aleksander & As fixed in \autoref{sec:requirements:acceptance} (alert timeliness, eligibility and entry--alert matching) & Specified \\
-VT-Q03 & QR-03 & Test & System & Marius & As fixed in \autoref{sec:requirements:acceptance} (local storage exhaustion and event retention) & Specified \\
+VT-Q01 & QR-01 & T & Subsystem & Marius & Specified \\
+VT-Q02 & QR-02 & T & System & Aleksander & Specified \\
+VT-Q03 & QR-03 & T & System & Marius & Specified \\
 \end{longtable}
 \endgroup
 
