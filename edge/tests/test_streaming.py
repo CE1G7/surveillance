@@ -365,3 +365,105 @@ def test_p2_a03_default_rtsp_port_invalid_port_and_wildcard_listen_conflict(monk
     finally:
         gate.set()
         assert c1.stop(timeout=2.0)
+
+    # P2-A03: RTMPServer.start() with invalid port 99999 must NOT raise ValueError; stays in reconnect loop
+    from streaming import RTMPServer
+    fb3 = FrameBuffer(camera_id=12)
+    bad_rtmp = RTMPServer(fb3, "rtmp://0.0.0.0:99999/live/stream", backoff_initial_s=0.2)
+    bad_rtmp.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and bad_rtmp.stats["attempts"] < 1:
+            time.sleep(0.01)
+        assert bad_rtmp.last_error == "invalid_url"
+    finally:
+        assert bad_rtmp.stop(timeout=2.0)
+
+
+def test_p1_a04_slow_jpeg_concurrent_with_stale_watchdog_fires_once_and_drops_stale_frame(monkeypatch):
+    """P1-A04: Slow JPEG compression during set_frame() concurrent with stale watchdog must
+    NOT publish the stale frame into the new epoch or trigger a duplicate stale callback."""
+    import cv2
+
+    release_block = threading.Event()
+    real_imencode = cv2.imencode
+    encode_calls = {"n": 0}
+
+    def slow_second_imencode(*args, **kwargs):
+        encode_calls["n"] += 1
+        if encode_calls["n"] == 2:
+            time.sleep(0.28)  # exceeds stale_timeout_s=0.20 while compressing!
+        return real_imencode(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "imencode", slow_second_imencode)
+
+    class TwoFramesThenWait:
+        fps = 10.0
+        def __init__(self):
+            self.n = 0
+        def read(self):
+            self.n += 1
+            if self.n == 1:
+                return make_image(40), 0.0
+            if self.n == 2:
+                time.sleep(0.02)
+                return make_image(80), 0.05
+            release_block.wait(timeout=2.0)
+            return None
+        def close(self):
+            pass
+
+    fb = FrameBuffer(camera_id=21)
+    reasons = []
+    cap = StreamCapture(
+        fb, "rtsp://cam/slow",
+        stale_timeout_s=0.20,
+        backoff_initial_s=2.0,
+        on_disconnect=reasons.append,
+        opener=lambda u, o, t: TwoFramesThenWait(),
+    )
+    cap.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not reasons:
+            time.sleep(0.02)
+        time.sleep(0.35)
+        assert reasons == ["stale"]  # strictly ONE stale callback, never 2!
+        assert fb.stats["frames"] == 1  # second frame dropped instead of leaking into new epoch!
+        assert cap.stats["disconnects"] == 1
+    finally:
+        release_block.set()
+        assert cap.stop(timeout=2.0)
+
+
+def test_p1_a10_redacts_standalone_tokens_in_errors_and_intermediate_path_segments(caplog):
+    """P1-A10: Separate token=SECRET in PyAV exceptions and sensitive intermediate path
+    segments must both be redacted from logs, metrics and last_error."""
+    import av
+    from streaming import redact_url
+
+    path_secret_url = "rtsp://host:554/live/token=PATHSECRET99/pass=PW123;key=K9/stream"
+    red = redact_url(path_secret_url)
+    assert "PATHSECRET99" not in red and "PW123" not in red and "K9" not in red
+
+    fb = FrameBuffer(camera_id=22)
+    fired = {"n": 0}
+
+    def err_opener(u, o, t):
+        fired["n"] += 1
+        raise av.error.InvalidDataError(1, "invalid header token=DETACHED_TOK_777 Bearer eyJabc123")
+
+    cap = StreamCapture(fb, path_secret_url, backoff_initial_s=0.5, opener=err_opener)
+    with caplog.at_level("INFO"):
+        cap.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and fired["n"] < 1:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        assert cap.stop(timeout=2.0)
+
+    blob = str(cap.metrics()) + "\n" + "\n".join(r.getMessage() for r in caplog.records)
+    assert "DETACHED_TOK_777" not in blob
+    assert "eyJabc123" not in blob
+    assert "PATHSECRET99" not in blob
+    assert "PW123" not in blob

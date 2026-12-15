@@ -206,17 +206,32 @@ def calibration_hash(data, forbidden=VALIDATION_DATA) -> dict:
     cal_hash_set = set(cal_hashes.values())
     cal_seqs = {s for p in items if (s := _sequence_id(p)) is not None}
 
-    # Check disjointness against sibling validation AND test splits (never skipping
-    # symlinks or matching roots — P1-A08).
+    # Check disjointness against declared test split, sibling dataset YAMLs, and sibling
+    # validation/test/holdout splits (never skipping symlinks or matching roots — P1-A08).
     candidate_splits: list[Path] = [
         base / "val.txt",
         base / "images" / "val",
         base / "test.txt",
         base / "images" / "test",
+        base / "holdout.txt",
+        base / "images" / "holdout",
     ]
+    if cfg.get("test") is not None:
+        candidate_splits.extend(_split_entries(cfg["test"], base))
+    for sib_yaml in sorted(data.parent.glob("*.yaml")):
+        if sib_yaml.resolve() == data or "calib" in sib_yaml.name.lower():
+            continue
+        with contextlib.suppress(Exception):
+            scfg = yaml.safe_load(sib_yaml.read_text()) or {}
+            sbase = Path(scfg.get("path") or sib_yaml.parent)
+            if not sbase.is_absolute():
+                sbase = (sib_yaml.parent / sbase).resolve()
+            for key in ("val", "test"):
+                if scfg.get(key) is not None:
+                    candidate_splits.extend(_split_entries(scfg[key], sbase))
     for r in roots:
         if r.parent.is_dir():
-            for sib in ("val.txt", "validation.txt", "test.txt"):
+            for sib in ("val.txt", "validation.txt", "test.txt", "holdout.txt"):
                 candidate_splits.append(r.parent / sib)
     seen_candidates: set[Path] = set()
     disjoint_checked = []
@@ -279,12 +294,24 @@ def validate_calibration_audit(calibration: dict, audit: dict, *, batch_size: in
     if audit.get("dataset_paths_sha256") != calibration.get("paths_sha256"):
         raise RuntimeError(f"INT8 calibrator dataset mismatch: {audit}")
     consumed = audit.get("consumed_paths")
-    unique_consumed = int(audit.get("unique_images_consumed") or 0)
-    if unique_consumed <= 0:
-        raise RuntimeError(f"INT8 calibrator consumed 0 images: {audit}")
+    if not isinstance(consumed, (list, tuple, set)) or len(consumed) == 0:
+        raise RuntimeError(f"INT8 calibrator audit missing consumed_paths: {audit}")
+    actual_unique = sorted({str(Path(p).resolve()) for p in consumed})
+    declared_unique = int(audit.get("unique_images_consumed") or 0)
+    if declared_unique != len(actual_unique):
+        raise RuntimeError(
+            f"INT8 calibrator audit count mismatch: declared {declared_unique}, "
+            f"actual unique paths {len(actual_unique)}"
+        )
+    h = hashlib.sha256()
+    for p in actual_unique:
+        h.update(f"{p}\n".encode())
+    actual_hash = h.hexdigest()
+    if audit.get("consumed_paths_sha256") and audit.get("consumed_paths_sha256") != actual_hash:
+        raise RuntimeError("INT8 calibrator audit consumed_paths_sha256 does not match consumed_paths")
     expected_paths = set(calibration.get("expected_paths") or [])
-    if consumed is not None and expected_paths:
-        foreign = set(consumed) - expected_paths
+    if expected_paths:
+        foreign = set(actual_unique) - expected_paths
         if foreign:
             raise RuntimeError(f"INT8 calibrator consumed {len(foreign)} unexpected image(s): {sorted(foreign)[:3]}")
     bs = max(1, int(audit.get("batch_size") or batch_size or 1))
@@ -293,13 +320,13 @@ def validate_calibration_audit(calibration: dict, audit: dict, *, batch_size: in
     effective = max(1, int(round(total * frac))) if total > 0 else 0
     # Account for DataLoader(drop_last=True) when effective >= bs.
     expected_min = (effective // bs) * bs if effective >= bs else effective
-    if unique_consumed < expected_min:
+    if len(actual_unique) < expected_min:
         raise RuntimeError(
-            f"INT8 calibrator consumed {unique_consumed} unique images, expected at least {expected_min} "
+            f"INT8 calibrator consumed {len(actual_unique)} unique images, expected at least {expected_min} "
             f"(total={total}, batch_size={bs}, fraction={frac})"
         )
     if bs == 1 and abs(frac - 1.0) < 1e-6:
-        if audit.get("consumed_paths_sha256") != calibration.get("paths_sha256"):
+        if actual_hash != calibration.get("paths_sha256"):
             raise RuntimeError(f"INT8 calibrator consumed paths hash mismatch: {audit}")
 
 
@@ -480,21 +507,23 @@ def build(weights: Path, job: Path, export_args: dict, export_fn=ultralytics_exp
 
     handler = Capture(level=logging.INFO)
     ul = logging.getLogger("ultralytics")
-    ul.addHandler(handler)
-    start = time.monotonic()
-    try:
-        with cwd(job):
-            if export_fn is ultralytics_export and (calib_audit is not None or dynamic_batch_only):
-                produced = Path(export_fn(weights, _calib_audit=calib_audit,
-                                          _dynamic_batch_only=dynamic_batch_only, **export_args))
-            else:
-                produced = Path(export_fn(weights, **export_args))
-    finally:
-        ul.removeHandler(handler)
+    with _EXPORT_LOCK:
+        ul.addHandler(handler)
+        start = time.monotonic()
+        try:
+            with cwd(job):
+                if export_fn is ultralytics_export and (calib_audit is not None or dynamic_batch_only):
+                    produced = Path(export_fn(weights, _calib_audit=calib_audit,
+                                              _dynamic_batch_only=dynamic_batch_only, **export_args))
+                else:
+                    produced = Path(export_fn(weights, **export_args))
+        finally:
+            ul.removeHandler(handler)
+        elapsed_s = time.monotonic() - start
     produced = (job / produced).resolve() if not produced.is_absolute() else produced.resolve()
     if not produced.is_relative_to(job.resolve()):
         raise RuntimeError(f"exporter wrote {produced} outside its job directory {job}")
-    return dict(engine=produced, elapsed_s=time.monotonic() - start,
+    return dict(engine=produced, elapsed_s=elapsed_s,
                 warnings=[r for r in records if "WARNING" in r or "warning" in r.lower()], log_tail=records[-40:])
 
 
@@ -549,7 +578,7 @@ def validate_inspection(insp: dict, *, policy: dict | None = None, imgsz=None, b
         probe_in = opt
         if not (1 <= lo[0] <= opt[0] <= hi[0]):
             problems.append(f"invalid dynamic batch profile {lo[0]}/{opt[0]}/{hi[0]}")
-        if not (lo[2] <= opt[2] <= hi[2] and lo[3] <= opt[3] <= hi[3]):
+        if not (1 <= lo[2] <= opt[2] <= hi[2] and 1 <= lo[3] <= opt[3] <= hi[3]):
             problems.append(f"invalid dynamic spatial profile {lo[2:]}/{opt[2:]}/{hi[2:]}")
         if dynamic_batch_only:
             if not (list(lo[2:]) == list(opt[2:]) == list(hi[2:])):
@@ -561,6 +590,8 @@ def validate_inspection(insp: dict, *, policy: dict | None = None, imgsz=None, b
     else:
         profile = dict(kind="static", shape=inp["shape"])
         probe_in = inp["shape"]
+        if len(probe_in) == 4 and (probe_in[0] < 1 or probe_in[2] < 1 or probe_in[3] < 1):
+            problems.append(f"invalid static input shape {probe_in}")
     if len(probe_in) != 4 or probe_in[1] != 3:
         problems.append(f"input shape {probe_in} is not [B,3,H,W]")
     if dynamic is not None and dynamic != is_dynamic:
@@ -891,7 +922,11 @@ def run(a, *, export_fn=ultralytics_export, inspect_fn=inspect_engine, smoke_fn=
         args = insp["header"].get("args") or {}
         policy = resolve_policy(args.get("quantize", 16), args.get("nms"), jetpack6_trt103=jp6,
                                 data=args.get("data") or "header")
-        validation = validate_inspection(insp, policy=policy, imgsz=a.imgsz, batch=a.batch)
+        validation = validate_inspection(
+            insp, policy=policy, imgsz=a.imgsz, batch=a.batch,
+            dynamic=a.dynamic if a.dynamic else None,
+            dynamic_batch_only=bool(getattr(a, "dynamic_batch_only", False)),
+        )
         side = Path(str(engine) + ".json")
         manifest = json.loads(side.read_text()) if side.exists() else None
         sha = sha256_file(engine)
@@ -925,8 +960,11 @@ def run(a, *, export_fn=ultralytics_export, inspect_fn=inspect_engine, smoke_fn=
             pt = [v for k, v in listed.items() if k.endswith(".pt")]
             if pt and weights_sha not in pt:
                 raise ValueError(f"--weights {weights_sha[:12]} is not the checkpoint the engine was built from")
-        validation = validate_inspection(insp, policy=policy, imgsz=a.imgsz, batch=a.batch,
-                                         dynamic=a.dynamic if a.dynamic else None)
+        validation = validate_inspection(
+            insp, policy=policy, imgsz=a.imgsz, batch=a.batch,
+            dynamic=a.dynamic if a.dynamic else None,
+            dynamic_batch_only=bool(getattr(a, "dynamic_batch_only", False)),
+        )
         policy = validation["policy"]
         hw = validation["input"]["shape"]
         imgsz, batch, dynamic = hw[2], hw[0], validation["profile"]["kind"] == "dynamic"

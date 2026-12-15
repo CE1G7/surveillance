@@ -397,7 +397,11 @@ class _GstNVENCWriter:
     def _drain_appsink(self, timeout_ns=0) -> bool:
         pulled = False
         while True:
-            sample = self._sink.emit("try-pull-sample", timeout_ns)
+            rem = self._deadline - time.monotonic()
+            if rem <= 0:
+                raise BackendError(f"NVENC drain timed out after {self.timeout_s:.2f}s")
+            wait_ns = min(int(timeout_ns), max(0, int(rem * 1_000_000_000))) if timeout_ns else 0
+            sample = self._sink.emit("try-pull-sample", wait_ns)
             if sample is None:
                 break
             pulled = True
@@ -444,14 +448,19 @@ class _GstNVENCWriter:
             deadline = self._deadline
             if self._sink is not None:
                 while True:
-                    if self._drain_appsink(50_000_000):  # 50 ms
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise BackendError(f"NVENC EOS timed out after {self.timeout_s:.1f}s")
+                    poll_ns = min(50_000_000, max(1, int(rem * 1_000_000_000)))
+                    if self._drain_appsink(poll_ns):
                         continue
                     _gst_check_bus(Gst, self._bus, "eos")
                     if self._sink.get_property("eos"):
                         break
                     msg = self._bus.pop_filtered(Gst.MessageType.EOS)
                     if msg is not None:
-                        self._drain_appsink(0)
+                        if time.monotonic() < deadline:
+                            self._drain_appsink(0)
                         break
                     if time.monotonic() >= deadline:
                         raise BackendError(f"NVENC EOS timed out after {self.timeout_s:.1f}s")
@@ -483,12 +492,25 @@ class _GstNVENCWriter:
         self._closed = True
 
     def _teardown_pipe(self):
-        if self._pipe is not None:
+        pipe, self._pipe = self._pipe, None
+        if pipe is None:
+            return
+        # P1-A09: bound pipe.set_state(NULL) so a hung GStreamer teardown never blows the timeout budget.
+        done = threading.Event()
+
+        def _null():
             try:
-                self._pipe.set_state(self.Gst.State.NULL)
+                pipe.set_state(self.Gst.State.NULL)
             except Exception:
                 pass
-            self._pipe = None
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_null, name="nvenc-null", daemon=True)
+        th.start()
+        rem = self._deadline - time.monotonic()
+        wait = min(0.05, max(0.005, rem)) if rem > 0 else 0.005
+        done.wait(timeout=wait)
 
     def abort(self):
         self._teardown_pipe()

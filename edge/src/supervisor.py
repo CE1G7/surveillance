@@ -47,12 +47,14 @@ class CameraSupervisor:
         self.apply_timeout = apply_timeout
         self.workers = {}   # camera id -> worker
         self.draining = {}  # camera id -> fenced worker whose stop() did not finish yet
+        self._starting = set()  # workers mid-creation/start so fence_all() never misses them (P1-A03)
         self.sources = {}   # camera id -> source spec it was started with
         self.drone_id = None
         self.problems = []  # why something is not served (degraded state)
         self.applied_version = None
         self.closed = False
         self._closing = threading.Event()
+        self._fence_lock = threading.Lock()  # leaf lock ordering fence_all() with worker registration
         self._lock = threading.Lock()
 
     def desired(self, config: EdgeConfig) -> dict:
@@ -115,8 +117,17 @@ class CameraSupervisor:
                 if worker is None:
                     self.problems.append(f"camera {cid} not served")
                     continue
+                # P1-A03: register into _starting under _fence_lock before start(), aborting if
+                # fence_all()/stop_all() started concurrently while factory() was executing.
+                with self._fence_lock:
+                    if self._closing.is_set() or self.closed:
+                        self._fence_worker(cid, worker)
+                        break
+                    self._starting.add(worker)
+                started_ok = False
                 try:
                     worker.start()
+                    started_ok = True
                 except Exception:
                     log.exception("camera %s: worker could not be started", cid)
                     failed.append(cid)
@@ -126,7 +137,28 @@ class CameraSupervisor:
                     except Exception:
                         log.exception("camera %s: stopping the failed worker failed", cid)
                     continue
-                self.workers[cid], self.sources[cid] = worker, source
+                finally:
+                    if not started_ok:
+                        with self._fence_lock:
+                            self._starting.discard(worker)
+                with self._fence_lock:
+                    self._starting.discard(worker)
+                    if self._closing.is_set() or self.closed:
+                        self._fence_worker(cid, worker)
+                        self.draining[cid] = worker
+                        closing_now = True
+                    else:
+                        self.workers[cid], self.sources[cid] = worker, source
+                        closing_now = False
+                if closing_now:
+                    try:
+                        if worker.stop(timeout=min(0.2, self.stop_timeout)) is not False:
+                            with self._fence_lock:
+                                if self.draining.get(cid) is worker:
+                                    del self.draining[cid]
+                    except Exception:
+                        log.exception("camera %s: stopping worker created during shutdown failed", cid)
+                    break
                 if self.scheduler is not None:
                     self.scheduler.register(worker)
                 log.info("camera %s: worker started (%s, configuration v%s)", cid, source[0], config.version)
@@ -137,18 +169,28 @@ class CameraSupervisor:
             self.applied_version = config.version
             return True
 
+    @staticmethod
+    def _fence_worker(cid, worker):
+        fence = getattr(worker, "fence", None)
+        if fence is not None:
+            try:
+                fence()
+            except Exception:
+                log.exception("camera %s: fencing worker failed", cid)
+
     def fence_all(self):
-        """Immediately close admission across all active and draining workers without
-        blocking on ``_lock`` (called first on shutdown, P1-A03)."""
-        self._closing.set()
-        self.closed = True
-        for cid, worker in list(dict(self.workers).items()) + list(dict(self.draining).items()):
-            fence = getattr(worker, "fence", None)
-            if fence is not None:
-                try:
-                    fence()
-                except Exception:
-                    log.exception("camera %s: fencing worker failed", cid)
+        """Immediately close admission across all active, starting and draining workers
+        without blocking on ``_lock`` (called first on shutdown, P1-A03)."""
+        with self._fence_lock:
+            self._closing.set()
+            self.closed = True
+            targets = (
+                list(self.workers.items())
+                + list(self.draining.items())
+                + [(getattr(w, "camera_id", None), w) for w in self._starting]
+            )
+        for cid, worker in targets:
+            self._fence_worker(cid, worker)
 
     def _stop(self, cid, why):
         worker = self.workers.pop(cid)
@@ -202,33 +244,31 @@ class CameraSupervisor:
 
     def stop_all(self, timeout: float) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
-        # 1) Fence every worker immediately without waiting on _lock (P1-A01 / P1-A03).
+        # 1) Fence every active/starting/draining worker immediately without waiting on _lock.
         self.fence_all()
         ok = True
         rem = max(0.0, deadline - time.monotonic())
         acquired = self._lock.acquire(timeout=rem)
         if acquired:
             try:
-                self.closed = True
-                workers = list(self.workers.items()) + list(self.draining.items())
-                self.workers.clear()
-                self.sources.clear()
-                self.draining.clear()
+                with self._fence_lock:
+                    self.closed = True
+                    # Move all active workers into draining; remove ONLY after confirmed stopped (P1-A02).
+                    for cid, worker in list(self.workers.items()):
+                        self.draining[cid] = worker
+                    self.workers.clear()
+                    self.sources.clear()
+                    workers = list(self.draining.items())
                 self._publish()
             finally:
                 self._lock.release()
         else:
             ok = False
             log.warning("supervisor: config lock busy at shutdown (deadline exceeded); fencing snapshot")
-            workers = list(dict(self.workers).items()) + list(dict(self.draining).items())
-        # Fence any worker added right before the lock snapshot.
+            with self._fence_lock:
+                workers = list(self.workers.items()) + list(self.draining.items())
         for cid, worker in workers:
-            fence = getattr(worker, "fence", None)
-            if fence is not None:
-                try:
-                    fence()
-                except Exception:
-                    log.exception("camera %s: fencing worker failed", cid)
+            self._fence_worker(cid, worker)
         if not workers:
             return ok
         # 2) Unregister and stop ALL workers (even a single one) in parallel against one
@@ -252,6 +292,10 @@ class CameraSupervisor:
                 log.exception("camera %s: stopping the worker failed", c)
                 cam_ok = False
             results[c] = cam_ok
+            if cam_ok:
+                with self._fence_lock:
+                    if self.draining.get(c) is w:
+                        del self.draining[c]
 
         for cid, worker in workers:
             t = threading.Thread(target=_stop_one, args=(cid, worker), name=f"stop-cam-{cid}", daemon=True)

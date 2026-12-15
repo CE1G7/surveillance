@@ -44,6 +44,7 @@ import json
 import logging
 import math
 import os
+import stat
 import threading
 import time
 from collections import deque
@@ -463,24 +464,29 @@ def load_backend(path, device, half=False, batch_max=4):
 def _publish_read_lock(engine_path: Path, *, require_lock: bool = False, timeout_s: float = 5.0):
     """Acquire a bounded shared flock on ``<published_root>/.publish.lock`` so engine
     verification/load cannot race with an atomic publication (P2-06 / P2-A06).
-    Never silently skips locking when the lock file exists or is required."""
+    Never silently skips locking when the lock file exists, parent lstat fails, or lock is required."""
     lock_file = engine_path.resolve().parent.parent / ".publish.lock"
     try:
-        exists = os.path.lexists(lock_file)
-    except OSError as e:
-        raise IncompatibleModel(f"cannot inspect publish lock {lock_file}: {e}") from None
-    if not exists:
+        st_l = os.lstat(lock_file)
+    except FileNotFoundError:
         if require_lock:
-            raise IncompatibleModel(f"required publish lock {lock_file} is missing")
+            raise IncompatibleModel(f"required publish lock {lock_file} is missing") from None
         yield
         return
+    except OSError as e:
+        raise IncompatibleModel(f"cannot inspect publish lock {lock_file}: {e}") from None
+    if stat.S_ISFIFO(st_l.st_mode) or stat.S_ISSOCK(st_l.st_mode) or stat.S_ISDIR(st_l.st_mode):
+        raise IncompatibleModel(f"publish lock {lock_file} is not a regular file")
     try:
         import fcntl
-        fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC)
+        fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as e:
         raise IncompatibleModel(f"cannot open publish lock {lock_file}: {e}") from None
-    deadline = time.monotonic() + max(0.05, float(timeout_s))
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IncompatibleModel(f"publish lock {lock_file} is not a regular file")
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -488,7 +494,7 @@ def _publish_read_lock(engine_path: Path, *, require_lock: bool = False, timeout
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise IncompatibleModel(f"publish lock {lock_file} busy after {timeout_s:.1f}s") from None
-                time.sleep(0.02)
+                time.sleep(0.01)
             except OSError as e:
                 raise IncompatibleModel(f"cannot acquire publish lock {lock_file}: {e}") from None
         yield

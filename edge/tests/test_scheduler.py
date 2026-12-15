@@ -452,3 +452,86 @@ def test_p1_a07_result_expiring_during_tracking_is_discarded_before_alert():
     sched.step_once(mono())
     assert em.events == []
     assert w.stats["stale_results"] == 1
+
+
+def test_p1_a06_health_details_and_analysed_fps_never_block_on_tracker_lock():
+    """P1-A06: Heartbeat.health_details() and worker.analysed_fps must not block when a
+    slow tracker holds worker._lock."""
+    from heartbeat import Heartbeat
+
+    entered = threading.Event()
+    release = threading.Event()
+    em = RecordingEM()
+    det = FakeBatchDetector(batch_max=1)
+
+    class HoldLockTracker:
+        epoch = 0
+        stats = {}
+        def accepts(self, e, fid): return True
+        def update(self, *a, **k):
+            entered.set()
+            release.wait(timeout=5.0)
+            return None
+
+    fb = FrameBuffer(camera_id=1)
+    w = Worker(em, 1, framebuffer=fb, recognizer=det, tracker=HoldLockTracker(),
+               runtime=default_runtime(1, kind="fixed", min_frames=1, zones=FULL_ZONE),
+               external_inference=True)
+    sched = InferenceScheduler(det, async_post=True)
+    sched.register(w)
+    hb = Heartbeat(None, {1: fb}, scheduler=sched)
+    hb.workers = {1: w}
+    try:
+        fb.set_frame(make_image(150))
+        sched.step_once()
+        assert entered.wait(timeout=2.0)
+
+        t0 = time.monotonic()
+        details = hb.health_details()
+        fps = w.analysed_fps
+        dt = time.monotonic() - t0
+        assert dt < 0.15
+        assert "1" in details["cameras"] and fps >= 0.0
+    finally:
+        release.set()
+        sched.stop(timeout=2.0)
+
+
+def test_p1_a07_deadline_checked_at_eventmanager_admission_under_cv(tmp_path):
+    """P1-A07: If deadline expires while waiting on EventManager._cv, admission rejects
+    the stale alert atomically without enqueuing it."""
+    from eventbuffer import EventBuffer
+    from eventemitter import EdgeApi
+    from EventManager import EventManager
+    from heartbeat import Heartbeat
+
+    eb = EventBuffer(tmp_path / "ev")
+    hb = Heartbeat(EdgeApi("http://offline.local", "k"), {}, interval_s=30)
+    em = EventManager(eb, hb, post_empty_s=0.05, result_wait_s=0.05)
+
+    fb = FrameBuffer(camera_id=1)
+    det = FakeBatchDetector(batch_max=1)
+    w = Worker(em, 1, framebuffer=fb, recognizer=det,
+               runtime=default_runtime(1, kind="fixed", min_frames=1, zones=FULL_ZONE),
+               external_inference=True)
+    fb.set_frame(make_image(150))
+    frame = fb.get_frame(timeout=0)
+
+    # Hold EventManager._cv for 180 ms while consume_detections has a 100 ms deadline
+    held = threading.Event()
+
+    def hold_cv():
+        with em._cv:
+            held.set()
+            time.sleep(0.18)
+
+    th = threading.Thread(target=hold_cv, daemon=True)
+    th.start()
+    assert held.wait(timeout=1.0)
+    dl = time.monotonic() + 0.10
+    w.consume_detections(frame, Detections([BOX], [0.9], [0]), deadline=dl)
+    th.join(timeout=2.0)
+
+    assert w.stats["alerts"] == 0
+    assert w.stats["stale_results"] >= 1
+    assert eb.ids() == []

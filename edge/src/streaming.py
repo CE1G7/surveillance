@@ -14,6 +14,7 @@
 * ``streaming`` returns to ``True`` only after a fresh frame is decoded. Capture
   FPS is tracked separately from analysed FPS.
 """
+import inspect
 import logging
 import os
 import random
@@ -44,19 +45,36 @@ _DEFAULT_PORTS = {"rtsp": 554, "rtsps": 322, "rtmp": 1935, "rtmps": 443}
 _WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
 _CRED_RE = re.compile(r"(rtsp|rtsps|rtmp|rtmps|http|https)://[^/\s@]+@", re.IGNORECASE)
 _QUERY_RE = re.compile(r"\?[^\s'\"()]+")
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(token|access_token|auth|apikey|api_key|key|secret|pass|password|pwd|sig|signature|jwt)\s*([=:])\s*([^\s'\"&;,/)]+)"
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
 
 
 class ListenConflictError(RuntimeError):
     """Two standalone RTMP listeners tried to bind the same host:port."""
 
 
+def _redact_path(path: str) -> str:
+    """Strip inline params (;...) and sensitive key=val segments inside a URL path."""
+    if not path:
+        return ""
+    cleaned_segs = []
+    for seg in path.split("/"):
+        seg = seg.split(";", 1)[0]
+        seg = _SENSITIVE_KV_RE.sub(r"\1\2***", seg)
+        cleaned_segs.append(seg)
+    return "/".join(cleaned_segs)
+
+
 def redact_url(url: str) -> str:
-    """Remove credentials, query parameters and fragments from a stream URL (P1-A10)."""
+    """Remove credentials, query/path tokens, params and fragments from a stream URL (P1-A10)."""
     raw = str(url or "")
     try:
         parsed = urlparse(raw)
         if not parsed.scheme:
-            return _QUERY_RE.sub("", raw).split("#", 1)[0]
+            s = _QUERY_RE.sub("", raw).split("#", 1)[0]
+            return _SENSITIVE_KV_RE.sub(r"\1\2***", s)
         host = parsed.hostname or ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
@@ -65,10 +83,12 @@ def redact_url(url: str) -> str:
         except ValueError:
             port = None
         netloc = f"{host}:{port}" if port is not None else host
-        return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+        safe_path = _redact_path(parsed.path)
+        return urlunparse((parsed.scheme, netloc, safe_path, "", "", ""))
     except Exception:
         cleaned = _CRED_RE.sub(r"\1://", raw)
-        return _QUERY_RE.sub("", cleaned).split("#", 1)[0]
+        cleaned = _QUERY_RE.sub("", cleaned).split("#", 1)[0]
+        return _SENSITIVE_KV_RE.sub(r"\1\2***", cleaned)
 
 
 def _redact_text(text: str, raw_url: str = "") -> str:
@@ -77,6 +97,8 @@ def _redact_text(text: str, raw_url: str = "") -> str:
         s = s.replace(raw_url, redact_url(raw_url))
     s = _CRED_RE.sub(r"\1://", s)
     s = _QUERY_RE.sub("", s)
+    s = _SENSITIVE_KV_RE.sub(r"\1\2***", s)
+    s = _BEARER_RE.sub(r"\1 ***", s)
     return s
 
 
@@ -259,6 +281,8 @@ class StreamCapture:
         self._lock = threading.RLock()
         self._active_source = None
         self._listen_key = None
+        self._invalid_url = False
+        self._fb_supports_epoch = self._supports_expected_epoch(framebuffer)
         self._state = "idle"
         self._connected = False
         self._stale_triggered = False
@@ -307,10 +331,28 @@ class StreamCapture:
                 return 0.0
             return (len(self._frame_times) - 1) / span
 
+    @staticmethod
+    def _supports_expected_epoch(fb) -> bool:
+        fn = getattr(fb, "set_frame", None)
+        if fn is None:
+            return False
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "expected_epoch" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     def _acquire_listen_slot(self):
         if not self.listen:
             return
-        key = _endpoint_key(self.url)
+        try:
+            key = _endpoint_key(self.url)
+        except ValueError:
+            # P2-A03: invalid port/URL handled inside reconnection loop, never unhandled ValueError in start().
+            self._invalid_url = True
+            with self._lock:
+                self.last_error = "invalid_url"
+            return
         with _LISTEN_LOCK:
             for existing in _LISTEN_ENDPOINTS:
                 if _endpoints_conflict(key, existing):
@@ -439,6 +481,18 @@ class StreamCapture:
                 with self._lock:
                     self._state = "connecting"
                     self.stats["attempts"] += 1
+                if self._invalid_url:
+                    failures += 1
+                    self.server_reachable = False
+                    with self._lock:
+                        self.stats["server_unreachable"] += 1
+                        self.last_error = "invalid_url"
+                        self._state = "reconnecting"
+                    delay = self._next_backoff(failures)
+                    log.warning("camera %s: invalid stream URL (%s), retry in %.2fs",
+                                self.camera_id, self.safe_url, delay)
+                    self._stop.wait(delay)
+                    continue
                 if self._probe is not None:
                     server_ok, probe_err = self._probe(self.url, min(2.0, self.open_timeout_s))
                     self.server_reachable = server_ok
@@ -473,7 +527,7 @@ class StreamCapture:
                         if self.stats["connections"] > 1:
                             self.stats["reconnects"] += 1
                     # New connection starts a fresh stream epoch before publishing frames.
-                    self.framebuffer.new_epoch()
+                    conn_epoch = self.framebuffer.new_epoch()
                     while not self._stop.is_set():
                         item = source.read()
                         if self._stop.is_set():
@@ -488,14 +542,25 @@ class StreamCapture:
                         if frame is None:
                             disconnect_reason = "empty_frame"
                             break
-                        if self._stop.is_set():
+                        if self._stop.is_set() or self._stale_triggered:
+                            disconnect_reason = "stale" if self._stale_triggered else "stopped"
                             break
-                        self.framebuffer.set_frame(frame, self.fps, pts=pts)
+                        # P1-A04: guard against stale watchdog firing during slow JPEG encoding.
+                        if self._fb_supports_epoch:
+                            meta = self.framebuffer.set_frame(frame, self.fps, pts=pts, expected_epoch=conn_epoch)
+                            if meta is None:
+                                disconnect_reason = "stale"
+                                break
+                            conn_epoch = meta.stream_epoch
+                        else:
+                            self.framebuffer.set_frame(frame, self.fps, pts=pts)
                         now = self.monotonic()
                         with self._lock:
+                            if self._stale_triggered or self._stop.is_set():
+                                disconnect_reason = "stale" if self._stale_triggered else "stopped"
+                                break
                             was_down = not self._connected
                             self._connected = True
-                            self._stale_triggered = False
                             self._state = "connected"
                             self._last_frame_mono = now
                             self._frame_times.append(now)

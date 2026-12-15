@@ -124,6 +124,7 @@ class Worker:
         self.config_error = None     # why the last reconfiguration failed, if it did
         self._lock = threading.RLock()   # state machine: inference thread vs. stop()
         self._fence_lock = threading.Lock()  # leaf lock: orders _stop.set() with EventManager admission
+        self._stats_lock = threading.Lock()  # leaf lock for analysed_fps (never contends with tracker, P1-A06)
         self._has_candidate = threading.Event()  # lock-free burst indicator for InferenceScheduler (P0-A02)
         self._scheduler = None       # attached InferenceScheduler, if any (P1-A06)
         self.thread = threading.Thread(target=self._run, name=f"worker-{camera_id}", daemon=True)
@@ -175,7 +176,7 @@ class Worker:
 
     @property
     def analysed_fps(self) -> float:
-        with self._lock:
+        with self._stats_lock:
             if len(self._analysed_times) < 2:
                 return 0.0
             span = self._analysed_times[-1] - self._analysed_times[0]
@@ -393,8 +394,9 @@ class Worker:
             if not self._admissible(meta, epoch, frame_id, "tracking", deadline=deadline):
                 return
             self.stats["analysed"] += 1
-            self._analysed_times.append(now)
-            self._execute(self.machine.observe(frame, size, result.tracked, now))
+            with self._stats_lock:
+                self._analysed_times.append(now)
+            self._execute(self.machine.observe(frame, size, result.tracked, now), deadline=deadline)
             self._sync_candidate_flag()
         # The result belongs to exactly this capture. Reported after the decision,
         # so a recording never sees a hit before its episode does.
@@ -429,7 +431,7 @@ class Worker:
         live = getattr(fb, "epoch", epoch)
         return not isinstance(live, int) or live == epoch
 
-    def _execute(self, decisions):
+    def _execute(self, decisions, *, deadline: float | None = None):
         em = self.eventmanager
         for d in decisions:
             ep = d.episode
@@ -439,15 +441,23 @@ class Worker:
                     ep.session = _REFUSED
                     self.stats["fenced"] += 1
                     continue
+                if deadline is not None and self.monotonic() > deadline:
+                    ep.session = _REFUSED
+                    self.stats["stale_results"] += 1
+                    continue
                 kwargs = dict(zone_id=ep.zone_id, config_version=ep.version)
                 if self._confirm_admit:
-                    kwargs["admit"] = lambda: not self._stop.is_set()
+                    kwargs["admit"] = lambda dl=deadline: (
+                        (not self._stop.is_set()) and (dl is None or self.monotonic() <= dl)
+                    )
                     kwargs["admit_lock"] = self._fence_lock
                 session = self._call(em.confirm, self.camera_id, self.framebuffer, list(d.frames), **kwargs)
                 accepted = session is not None and not getattr(session, "rejected", False)
                 ep.session = session if accepted else _REFUSED
                 if not accepted and self._stop.is_set():
                     self.stats["fenced"] += 1
+                elif not accepted and deadline is not None and self.monotonic() > deadline:
+                    self.stats["stale_results"] += 1
                 else:
                     self.stats["alerts" if accepted else "refused"] += 1
             elif d.kind == "extend":
@@ -464,15 +474,23 @@ class Worker:
                 self._execute(self.machine.close(self.monotonic()))
                 self._sync_candidate_flag()
                 return True
-        rem = max(0.0, deadline - time.monotonic())
-        if not self._lock.acquire(timeout=rem):
-            return False
-        try:
-            self._execute(self.machine.close(self.monotonic()))
-            self._sync_candidate_flag()
-            return True
-        finally:
-            self._lock.release()
+        # P1-A01: bound BOTH _lock acquisition AND EventManager.finish() inside one deadline.
+        done = threading.Event()
+
+        def _do_close():
+            rem_lock = max(0.0, deadline - time.monotonic())
+            if not self._lock.acquire(timeout=rem_lock):
+                return
+            try:
+                self._execute(self.machine.close(self.monotonic()))
+                self._sync_candidate_flag()
+            finally:
+                self._lock.release()
+                done.set()
+
+        th = threading.Thread(target=_do_close, name=f"close-{self.camera_id}", daemon=True)
+        th.start()
+        return done.wait(timeout=max(0.0, deadline - time.monotonic()))
 
     @staticmethod
     def _supports_admit(em) -> bool:

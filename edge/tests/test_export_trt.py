@@ -695,10 +695,9 @@ def test_p1_a08_calibration_rejects_copies_hardlinks_symlinks_sequences_and_bad_
             "fraction": 1.0,
             "unique_images_consumed": 5,
             "consumed_paths": imgs[:4] + ["/tmp/foreign.jpg"],
-            "consumed_paths_sha256": cal["paths_sha256"],
         }, batch_size=1)
     # 0 images consumed -> rejected
-    with pytest.raises(RuntimeError, match="0 images"):
+    with pytest.raises(RuntimeError, match="missing consumed_paths"):
         ex.validate_calibration_audit(cal, {
             "dataset_paths_sha256": cal["paths_sha256"],
             "unique_images_consumed": 0,
@@ -781,3 +780,88 @@ def test_p2_a05_cli_and_inspection_reject_invalid_batch_and_dynamic_batch_only(t
     with pytest.raises(ValueError, match="locked spatial"):
         ex.validate_inspection(insp_var, policy=ex.resolve_policy(16, None), imgsz=1280,
                                batch=4, dynamic=True, dynamic_batch_only=True)
+
+    # P2-A05: minimum spatial height/width of 0 must be rejected
+    prof_zero = [[1, 3, 0, 1280], [2, 3, 1280, 1280], [4, 3, 1280, 1280]]
+    insp_zero = inspection((-1, 84, -1), in_shape=(-1, 3, -1, -1), dynamic=True, profile=prof_zero)
+    with pytest.raises(ValueError, match="invalid dynamic spatial"):
+        ex.validate_inspection(insp_zero, policy=ex.resolve_policy(16, None), batch=4, dynamic=True)
+
+    # P2-A05: --verify-only --dynamic --dynamic-batch-only rejects variable spatial profile
+    eng = tmp_path / "var.engine"
+    eng.write_bytes(b"eng")
+    a_ver = ex.cli(["--verify-only", str(eng), "--dynamic", "--dynamic-batch-only", "--imgsz", "1280", "--batch", "4"])
+    with pytest.raises(ValueError, match="locked spatial"):
+        ex.run(a_ver, inspect_fn=lambda e: insp_var, smoke_fn=lambda *a: {}, info=JP6)
+
+
+def test_p1_a08_rejects_custom_test_holdout_and_forged_audit_counts(tmp_path):
+    """P1-A08: Custom `test: holdout.txt` with byte-identical copy and audits claiming more
+    unique images than in consumed_paths must be rejected."""
+    d = tmp_path / "holdout_case"
+    (d / "images" / "calibration").mkdir(parents=True)
+    (d / "images" / "holdout").mkdir(parents=True)
+    c = d / "images" / "calibration" / "c1.jpg"
+    h = d / "images" / "holdout" / "h1.jpg"
+    c.write_bytes(b"same-holdout-image-bytes")
+    h.write_bytes(b"same-holdout-image-bytes")
+    (d / "holdout.txt").write_text(f"{h}\n")
+    (d / "calibration.yaml").write_text(
+        f"path: {d}\ntrain: images/calibration\nval: images/calibration\ntest: holdout.txt\n"
+    )
+    with pytest.raises(ex.PolicyError, match="byte-identical"):
+        ex.calibration_hash(d / "calibration.yaml", forbidden=())
+
+    # Audit claiming 4 images with 0 or 1 paths in consumed_paths -> rejected
+    d2 = tmp_path / "forged_audit"
+    (d2 / "images" / "calibration").mkdir(parents=True)
+    imgs = []
+    for i in range(4):
+        p = d2 / "images" / "calibration" / f"i{i}.jpg"
+        p.write_bytes(f"img-{i}".encode())
+        imgs.append(str(p.resolve()))
+    (d2 / "calibration.yaml").write_text(f"path: {d2}\ntrain: images/calibration\nval: images/calibration\n")
+    cal = ex.calibration_hash(d2 / "calibration.yaml", forbidden=())
+    with pytest.raises(RuntimeError, match="missing consumed_paths"):
+        ex.validate_calibration_audit(cal, {
+            "dataset_paths_sha256": cal["paths_sha256"],
+            "unique_images_consumed": 4,
+            "consumed_paths": [],
+        }, batch_size=1)
+    with pytest.raises(RuntimeError, match="count mismatch"):
+        ex.validate_calibration_audit(cal, {
+            "dataset_paths_sha256": cal["paths_sha256"],
+            "unique_images_consumed": 4,
+            "consumed_paths": [imgs[0]],
+        }, batch_size=1)
+
+
+def test_concurrent_build_log_handlers_are_isolated(tmp_path):
+    """Bonus audit finding: concurrent build() calls must not leak ultralytics log warnings
+    across each other's reports."""
+    import logging
+    import time
+
+    w = source_weights(tmp_path)
+    j1, c1 = ex.make_job(tmp_path / "w1", w, "t1")
+    j2, c2 = ex.make_job(tmp_path / "w2", w, "t2")
+    ul = logging.getLogger("ultralytics")
+    results = {}
+
+    def exp(tag):
+        def _fn(weights, **kw):
+            ul.warning(f"WARNING only-{tag}")
+            time.sleep(0.05)
+            out = Path(weights).with_suffix(".engine")
+            out.write_bytes(tag.encode())
+            return out.name
+        return _fn
+
+    t1 = threading.Thread(target=lambda: results.__setitem__("1", ex.build(c1, j1, {}, export_fn=exp("one"))))
+    t2 = threading.Thread(target=lambda: results.__setitem__("2", ex.build(c2, j2, {}, export_fn=exp("two"))))
+    t1.start(); t2.start()
+    t1.join(5); t2.join(5)
+    assert any("only-one" in w for w in results["1"]["warnings"])
+    assert not any("only-two" in w for w in results["1"]["warnings"])
+    assert any("only-two" in w for w in results["2"]["warnings"])
+    assert not any("only-one" in w for w in results["2"]["warnings"])

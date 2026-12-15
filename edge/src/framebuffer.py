@@ -85,8 +85,9 @@ class FrameBuffer:
             self._size = None
             return self.epoch
 
-    def set_frame(self, frame_in: np.ndarray, fps=None, *, pts=None) -> FrameMeta:
-        """Publish the newest capture. Returns its metadata."""
+    def set_frame(self, frame_in: np.ndarray, fps=None, *, pts=None, expected_epoch: int | None = None) -> FrameMeta | None:
+        """Publish the newest capture. Returns its metadata, or None if ``expected_epoch``
+        was invalidated (e.g. stale/disconnect epoch bump) while compressing JPEG (P1-A04)."""
         mono, utc = self.monotonic(), self.clock()
         h, w = frame_in.shape[:2]
         data = None
@@ -97,6 +98,9 @@ class FrameBuffer:
         except cv2.error as e:
             log.warning("camera %s: JPEG compression failed (%s)", self.camera_id, e)
         with self.lock:
+            if expected_epoch is not None and self.epoch != expected_epoch:
+                self.stats["stale_results"] += 1
+                return None
             if fps and MIN_FPS <= fps <= MAX_FPS:
                 self.fps = float(fps)
             if self._size is not None and self._size != (w, h):

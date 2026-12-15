@@ -142,13 +142,17 @@ class Heartbeat:
             cid = row["camera_id"]
             cm = cam_map.get(cid, {})
             worker = dict(self.workers).get(cid)
+            if "achieved_fps" in cm:
+                analysed_fps = cm["achieved_fps"]
+            else:
+                analysed_fps = round(getattr(worker, "analysed_fps", 0.0), 2)
             cameras[str(cid)] = {
                 "streaming": row["streaming"],
                 "healthy": bool(getattr(worker, "healthy", True)) and (
                     True if sched is None else sched.camera_healthy(cid)
                 ),
                 "degraded": bool(cm.get("degraded", False)),
-                "analysed_fps": cm.get("achieved_fps", round(getattr(worker, "analysed_fps", 0.0), 2)),
+                "analysed_fps": analysed_fps,
                 "target_fps": cm.get("target_fps"),
             }
         consumer_healthy = True if sched is None else bool(getattr(sched, "consumer_healthy", True))

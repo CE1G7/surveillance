@@ -434,3 +434,67 @@ def test_p2_a02_validate_mp4_rejects_truncated_tail(tmp_path):
         validate_mp4(trunc, expect_frames=10)
     with pytest.raises(EncodeError):
         validate_mp4(trunc)
+
+
+def test_p1_a09_slow_teardown_and_continuous_appsink_drain_respect_timeout(tmp_path):
+    """P1-A09: A hanging pipe.set_state(NULL) and a continuous appsink sample stream
+    during close() must both respect timeout_s and fall back promptly to libx264."""
+    import time
+
+    frames = _jpeg_frames(tmp_path, count=2, w=160, h=120)
+
+    # 1) Slow set_state(NULL) (0.3s) during timeout teardown -> completes well under 0.2s
+    gst1 = make_fake_gst({"appsrc", "nvvidconv", "nvv4l2h264enc", "appsink", "capsfilter"}, eos_ready=False)
+    orig_new = gst1.Pipeline.new
+
+    def slow_null_new(name):
+        p = orig_new(name)
+        orig_set = p.set_state
+
+        def slow_set(state):
+            if state == FakeGst.State.NULL:
+                time.sleep(0.30)
+            return orig_set(state)
+
+        p.set_state = slow_set
+        return p
+
+    gst1.Pipeline.new = slow_null_new
+    hw1 = GStreamerNVENCBackend(mode="remux", timeout_s=0.05, gst_loader=lambda: gst1)
+    t0 = time.monotonic()
+    res1 = encode_clip(frames, tmp_path / "slow_null.mp4", fps=10, backends=[hw1, PyAVBackend()])
+    dt1 = time.monotonic() - t0
+    assert res1.backend == SOFTWARE and res1.fallback_from == (HARDWARE,)
+    assert dt1 < 0.25
+
+    # 2) Continuous appsink samples never hitting EOS -> aborts promptly at timeout_s
+    class _InfSample:
+        def get_buffer(self):
+            class _B:
+                def map(self, _f):
+                    return True, SimpleNamespace(data=b"\x00\x00\x00\x01")
+                def unmap(self, _i):
+                    pass
+            return _B()
+
+    gst2 = make_fake_gst({"appsrc", "nvvidconv", "nvv4l2h264enc", "appsink", "capsfilter"}, eos_ready=False)
+    orig_make2 = gst2.ElementFactory.make
+
+    def endless_make(factory, name=None):
+        e = orig_make2(factory, name)
+        if factory == "appsink" and e is not None:
+            def endless_emit(sig, *a):
+                if sig == "try-pull-sample":
+                    time.sleep(0.01)
+                    return _InfSample()
+                return None
+            e.emit = endless_emit
+        return e
+
+    gst2.ElementFactory.make = endless_make
+    hw2 = GStreamerNVENCBackend(mode="remux", timeout_s=0.06, gst_loader=lambda: gst2)
+    t1 = time.monotonic()
+    res2 = encode_clip(frames, tmp_path / "endless_drain.mp4", fps=10, backends=[hw2, PyAVBackend()])
+    dt2 = time.monotonic() - t1
+    assert res2.backend == SOFTWARE and res2.fallback_from == (HARDWARE,)
+    assert dt2 < 0.25

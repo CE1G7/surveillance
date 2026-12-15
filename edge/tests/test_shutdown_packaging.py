@@ -553,6 +553,167 @@ def test_p2_a06_publish_lock_permission_missing_and_timeout_trigger_fallback(tmp
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
+    # 4) P2-A06: lstat PermissionError on unreadable lock dir -> explicit fallback (never skipped!)
+    real_lstat = os.lstat
+
+    def deny_lstat(p, *a, **k):
+        if Path(p) == lock_path:
+            raise PermissionError("dir unreadable")
+        return real_lstat(p, *a, **k)
+
+    monkeypatch.setattr(os, "lstat", deny_lstat)
+    det4 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
+                    loader=lambda *a: FakeBackend(),
+                    environ={"EDGE_REQUIRE_PUBLISH_LOCK": "0"})
+    assert det4.fallback is not None and "publish lock" in det4.fallback["reason"]
+    monkeypatch.undo()
+
+    # 5) P2-A06: FIFO at .publish.lock must NOT block past timeout -> fails promptly & falls back
+    lock_path.unlink()
+    os.mkfifo(lock_path)
+    t0 = time.monotonic()
+    det5 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
+                    loader=lambda *a: FakeBackend(),
+                    environ={"EDGE_PUBLISH_LOCK_TIMEOUT_S": "0.05"})
+    dt = time.monotonic() - t0
+    assert dt < 0.25
+    assert det5.fallback is not None and "regular file" in det5.fallback["reason"]
+
+
+def test_p1_a01_worker_stop_bounded_when_eventmanager_cv_is_blocked(tmp_path):
+    """P1-A01: Even when EventManager._cv is held busy during _close(), Worker.stop(0.04)
+    returns False promptly within its deadline."""
+    eb = EventBuffer(tmp_path / "ev")
+    hb = Heartbeat(EdgeApi("http://offline.local", KEY), {}, interval_s=30)
+    em = EventManager(eb, hb, post_empty_s=0.05, result_wait_s=0.05)
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+        def recognize(self, im):
+            return Detections([[10, 10, 40, 40]], [0.9], [0])
+
+    fb = FrameBuffer(camera_id=1)
+    w = Worker(em, 1, framebuffer=fb, recognizer=_Det(),
+               runtime=default_runtime(1, min_frames=1), external_inference=True)
+    fb.set_frame(make_image(50))
+    w.consume_detections(fb.get_frame(timeout=0), Detections([[10, 10, 40, 40]], [0.9], [0]))
+    assert w.stats["alerts"] == 1
+
+    # Hold EventManager._cv in another thread so em.finish() blocks during Worker._close()
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_cv():
+        with em._cv:
+            held.set()
+            release.wait(timeout=2.0)
+
+    th = threading.Thread(target=hold_cv, daemon=True)
+    th.start()
+    assert held.wait(timeout=1.0)
+    try:
+        t0 = time.monotonic()
+        ok = w.stop(timeout=0.04)
+        dt = time.monotonic() - t0
+    finally:
+        release.set()
+        th.join(timeout=2.0)
+    assert ok is False
+    assert dt < 0.15
+
+
+def test_p1_a02_stop_all_keeps_draining_across_repeated_calls_until_stopped():
+    """P1-A02: stop_all() must keep unfinished workers in draining so a second stop_all()
+    while capture is still blocked continues returning False until it truly finishes."""
+    unblock = threading.Event()
+    fb = FrameBuffer(camera_id=1)
+    cap = BlockedCapture(unblock)
+
+    class _EM:
+        def confirm(self, *a, **k): return object()
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+
+    w = Worker(_EM(), 1, capture=cap, framebuffer=fb, recognizer=_Det(),
+               runtime=default_runtime(1, min_frames=1), external_inference=True)
+    sup = CameraSupervisor(lambda rt, src: None, None)
+    sup.workers = {1: w}
+    sup.sources = {1: ("rtsp", "fixed", "rtsp://1")}
+
+    assert sup.stop_all(timeout=0.05) is False
+    assert 1 in sup.draining
+    # Second call while capture is STILL blocked must STILL return False!
+    assert sup.stop_all(timeout=0.05) is False
+    assert 1 in sup.draining
+
+    unblock.set()
+    assert sup.stop_all(timeout=1.0) is True
+    assert sup.draining == {}
+
+
+def test_p1_a03_worker_created_concurrently_with_fence_all_is_fenced_and_cannot_alert():
+    """P1-A03: A worker mid-creation inside factory() when fence_all() runs concurrently
+    must be fenced immediately and never register unfenced or confirm an alert."""
+    from config import parse_config
+
+    in_factory = threading.Event()
+    release_factory = threading.Event()
+    alerts = []
+    created = []
+
+    class _EM:
+        def confirm(self, cid, fb, frames, *, admit=None, admit_lock=None, **kw):
+            if admit is not None and not admit():
+                return None
+            alerts.append(cid)
+            return object()
+        def extend(self, *a): pass
+        def finish(self, *a): pass
+
+    class _Det:
+        profile = Profile.dynamic(1, 1, 1)
+
+    def slow_factory(rt, src):
+        fb = FrameBuffer(camera_id=rt.camera.id)
+        w = Worker(_EM(), rt.camera.id, framebuffer=fb, recognizer=_Det(),
+                   runtime=rt, external_inference=True)
+        created.append(w)
+        in_factory.set()
+        release_factory.wait(timeout=3.0)
+        return w
+
+    sup = CameraSupervisor(slow_factory, None, serve_fixed=True)
+    cfg = parse_config({
+        "version": 1,
+        "cameras": [{"id": 1, "name": "C1", "kind": "fixed", "area_id": 1, "enabled": True,
+                     "rtsp_url": "rtsp://host/a", "stream_path": "camera-1",
+                     "zones": [{"id": "z1", "name": "Z", "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]]}]}],
+        "detection": {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 1},
+        "retention_days": 90,
+    })
+    done = threading.Event()
+    threading.Thread(target=lambda: (sup.apply(cfg), done.set()), daemon=True).start()
+    assert in_factory.wait(timeout=2.0)
+
+    # Global fence fires while factory() is still running
+    sup.fence_all()
+    release_factory.set()
+    assert done.wait(timeout=2.0)
+
+    assert len(created) == 1
+    assert created[0].fenced is True
+    assert sup.workers == {}
+    # Even if a frame were fed to the worker, it cannot confirm an alert
+    created[0].framebuffer.set_frame(make_image(50))
+    created[0].consume_detections(
+        created[0].framebuffer.get_frame(timeout=0),
+        Detections([[10, 10, 40, 40]], [0.9], [0]),
+    )
+    assert alerts == []
+
     compose = (REPO / "deploy" / "docker-compose.edge.yml").read_text()
     assert "bluenviron/mediamtx:1@sha256:" in compose
     assert "Dockerfile.jetson" in compose
