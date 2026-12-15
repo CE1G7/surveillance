@@ -138,3 +138,30 @@ test("cursor helpers: monotonic, empty area has a cursor, bounded backoff", () =
   assert.equal(backoffMs(0), 1000);
   assert.equal(backoffMs(50), 15_000);
 });
+
+test("the first live alert after an empty baseline survives a reconnect", async () => {
+  const { readSse } = await import("../src/utils/sse.ts");
+  const first = ev("first", 3);
+  const bytes = new TextEncoder().encode(`id: 3\r\nevent: event\r\ndata: ${JSON.stringify(first)}\r\n\r\n`);
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, 4));
+      controller.enqueue(bytes.slice(4));
+      controller.close();
+    },
+  });
+  const cursors = [];
+  let store = { recent: new Map(), opened: null };
+  const { ctrl, deps } = harness({ lists: [[], []], streams: [] });
+  await syncEvents({
+    ...deps,
+    merge(items) { store = mergeEvents(store, items); },
+    async openStream(headers) {
+      cursors.push(headers["Last-Event-ID"]);
+      if (cursors.length > 1) ctrl.abort();
+      return readSse(body);
+    },
+  });
+  assert.deepEqual(cursors, ["0", "3"]);
+  assert.deepEqual([...store.recent.values()], [first]);
+});

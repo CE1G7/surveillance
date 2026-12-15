@@ -106,5 +106,7 @@ export function useEventSearch(filters: Filters, live: ApiEvent[]) {
     setAttempt((value) => value + 1);
   }
 
-  return { items, total: result?.total ?? 0, loading, error, retry };
+  // The first matching SSE alert can arrive after an empty search response.
+  const total = Math.max(result?.total ?? 0, items.length);
+  return { items, total, loading, error, retry };
 }
