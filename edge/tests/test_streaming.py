@@ -445,6 +445,8 @@ def test_p1_a10_redacts_standalone_tokens_in_errors_and_intermediate_path_segmen
     path_secret_url = "rtsp://host:554/live/token=ABC/DEF==/stream"
     red = redact_url(path_secret_url)
     assert "ABC" not in red and "DEF==" not in red and red == "rtsp://host:554/live/token=***"
+    assert redact_url("rtsp://host:554/live;token=ABC/DEF==/stream") == "rtsp://host:554/live"
+    assert redact_url("rtsp://host:554/live/token=/DEFAA==/stream") == "rtsp://host:554/live/token=***"
     path_secret_url2 = "rtsp://host:554/live/token=PATHSECRET99/pass=PW123;key=K9/stream"
     red2 = redact_url(path_secret_url2)
     assert "PATHSECRET99" not in red2 and "PW123" not in red2 and "K9" not in red2

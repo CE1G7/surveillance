@@ -45,9 +45,8 @@ _DEFAULT_PORTS = {"rtsp": 554, "rtsps": 322, "rtmp": 1935, "rtmps": 443}
 _WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
 _CRED_RE = re.compile(r"(rtsp|rtsps|rtmp|rtmps|http|https)://[^/\s@]+@", re.IGNORECASE)
 _QUERY_RE = re.compile(r"\?[^\s'\"()]+")
-_SENSITIVE_PATH_KV_RE = re.compile(
-    r"(?i)\b(token|access_token|auth|apikey|api_key|key|secret|pass|password|pwd|sig|signature|jwt)"
-    r"\s*([=:])\s*(?:\"[^\"]*\"|'[^']*'|[^\s'\"&;,/)]+)"
+_SENSITIVE_PATH_KEY_RE = re.compile(
+    r"(?i)(?:^|[/;])(token|access_token|auth|apikey|api_key|key|secret|pass|password|pwd|sig|signature|jwt)\s*([=:])"
 )
 _SENSITIVE_TEXT_KV_RE = re.compile(
     r"(?i)\b(token|access_token|auth|apikey|api_key|key|secret|pass|password|pwd|sig|signature|jwt)"
@@ -61,20 +60,16 @@ class ListenConflictError(RuntimeError):
 
 
 def _redact_path(path: str) -> str:
-    """Strip inline params (;...) and any sensitive key=val segment through the rest of
-    the path so base64/slash-bearing tokens like /token=ABC/DEF==/stream never leak (P1-A10)."""
+    """Truncate from any sensitive key=/key: in the URL path (including after ';' or with
+    an empty value before '/') through the end of the path, then strip remaining ';params'."""
     if not path:
         return ""
-    # Strip ;params on each segment first
-    segs = [seg.split(";", 1)[0] for seg in path.split("/")]
-    cleaned = []
-    for seg in segs:
-        m = _SENSITIVE_PATH_KV_RE.search(seg)
-        if m:
-            cleaned.append(seg[:m.start()] + f"{m.group(1)}{m.group(2)}***")
-            break
-        cleaned.append(seg)
-    return "/".join(cleaned)
+    m = _SENSITIVE_PATH_KEY_RE.search(path)
+    if m:
+        prefix = path[:m.start()]
+        sep = path[m.start()] if path[m.start()] in ("/", ";") else ""
+        path = prefix if sep == ";" else f"{prefix}{sep}{m.group(1)}{m.group(2)}***"
+    return "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
 
 
 def redact_url(url: str) -> str:
