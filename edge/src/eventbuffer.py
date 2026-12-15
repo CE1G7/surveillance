@@ -473,12 +473,16 @@ class EventBuffer:
             return False  # alerts took the margin meanwhile: publishing would overrun the budget
         return size <= credit or self._room(size - credit)
 
+    @staticmethod
+    def _evictable(state):
+        return (state["alert"] == "confirmed" and not state["leases"] and state["recording"] != "open"
+                and state["upload"] not in ("confirmed", "terminal_failure"))
+
     def _evict(self):
         """Free one entry for a new alert: the oldest confirmed alert whose clip is
         still pending. Its evidence goes to the bounded archive, counted, never silently."""
         for path, state in self._ordered():
-            if (state["alert"] == "confirmed" and not state["leases"] and state["recording"] != "open"
-                    and state["upload"] not in ("confirmed", "terminal_failure")):
+            if self._evictable(state):
                 state = copy.deepcopy(state)
                 state["upload"] = "terminal_failure"
                 state["errors"]["upload"] = "evicted: event buffer full"
@@ -489,6 +493,23 @@ class EventBuffer:
         return False
 
     # --- recording ------------------------------------------------------------
+
+    def begin_when_available(self, *args, timeout, stopping, **kwargs):
+        """Give an in-flight delivery or a confirmed recording time to free a slot.
+
+        The condition releases the store lock while waiting. Recheck admission
+        under the same lock so an encoder lease cannot take the last candidate.
+        Offline buffers with only undelivered alerts still fail immediately.
+        """
+        def can_try():
+            return (stopping.is_set() or len(self._index) + self._deferred_entry_count() < self.max_events
+                    or self._has_unmeasured_deferred()
+                    or any(self._evictable(s) for s in self._index.values())
+                    or not any(s["alert"] in ("confirmed", "in_flight") for s in self._index.values()))
+
+        with self._changed:
+            self._changed.wait_for(can_try, timeout)
+            return self.begin(*args, **kwargs)
 
     def begin(self, uid: UUID, body: dict, snapshot: bytes | None = None, *, created=None, fps=24.0):
         """Accept an alert on disk: manifest and snapshot, before any network I/O.

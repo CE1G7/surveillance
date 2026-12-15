@@ -241,6 +241,141 @@ def wait_until(predicate, timeout=5):
         threading.Event().wait(0.005)
 
 
+@pytest.mark.parametrize("reject_second", [False, True])
+def test_slow_alert_does_not_hold_closed_sessions_at_admission_limit(buffer, monkeypatch, reject_second):
+    entered, release = threading.Event(), threading.Event()
+    begin = buffer.begin_when_available
+
+    def blocked_begin(uid, *args, **kwargs):
+        if uid == second.uid:
+            entered.set()
+            release.wait(5)
+            if reject_second:
+                raise BufferError("event capacity exceeded")
+        return begin(uid, *args, **kwargs)
+
+    monkeypatch.setattr(buffer, "begin_when_available", blocked_begin)
+    encoder = GatedEncoder()
+    manager = EventManager(buffer, None, max_pending_sessions=2, encoder=encoder)
+    hit = Frame(0, make_image(), [_box()], ts=time.time())
+    first = manager.confirm(1, None, [hit])
+    manager.finish(first)
+    second = manager.confirm(2, None, [hit])
+    manager.finish(second)
+    manager.start()
+    try:
+        assert entered.wait(2)
+        wait_until(lambda: manager.metrics()["pending_sessions"] == 1, timeout=2)
+        assert buffer.state(first.uid)["frames"] == 1
+        assert not second.accepted.is_set() and manager.metrics()["queued_frames"] == 1
+        third = manager.confirm(3, None, [hit])
+        manager.finish(third)
+        assert not third.rejected and manager.metrics()["pending_sessions"] == 2
+        release.set()
+        wait_until(lambda: manager.metrics()["pending_sessions"] == 0)
+        assert manager.metrics()["peak_pending_sessions"] == 2
+        assert second.rejected == reject_second
+        expected = [first, third] if reject_second else [first, second, third]
+        assert set(buffer.ids()) == {session.uid for session in expected}
+        for session in expected:
+            assert session.accepted.is_set() and buffer.state(session.uid)["frames"] == 1
+        assert manager.stats["lost_alerts"] == int(reject_second)
+        assert manager.stats["dropped_frames"] == 0
+    finally:
+        release.set()
+        encoder.release.set()
+        assert manager.stop(timeout=5)
+
+
+def test_full_store_can_close_an_older_recording_behind_a_waiting_alert(tmp_path, monkeypatch):
+    buffer = EventBuffer(tmp_path, max_events=1)
+    manager = EventManager(buffer, None)
+    hit = Frame(0, make_image(), [_box()], ts=time.time())
+    waiting = threading.Event()
+    begin = buffer.begin_when_available
+
+    def observe_begin(*args, **kwargs):
+        waiting.set()
+        return begin(*args, **kwargs)
+
+    manager.start()
+    try:
+        first = manager.confirm(1, None, [hit])
+        assert first.accepted.wait(2)
+        assert buffer.complete(buffer.reserve("post"), event_ack(str(first.uid), has_clip=True))
+        monkeypatch.setattr(buffer, "begin_when_available", observe_begin)
+        second = manager.confirm(2, None, [hit])
+        assert waiting.wait(2)
+        # The second frame is queued before the first close. Waiting for its
+        # begin in the evidence writer would prevent that close freeing a slot.
+        manager.finish(first)
+        assert second.accepted.wait(3)
+        assert buffer.ids() == [second.uid]
+        assert buffer.stats["rejected_alerts"] == manager.stats["lost_alerts"] == 0
+        assert buffer.stats["evicted"] == 0
+    finally:
+        assert manager.stop(timeout=5)
+
+
+def test_slow_evidence_write_does_not_block_alert_commit(buffer, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    append = buffer.append
+
+    def blocked_append(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(buffer, "append", blocked_append)
+    manager = EventManager(buffer, None)
+    hit = Frame(0, make_image(), [_box()], ts=time.time())
+    manager.start()
+    try:
+        first = manager.confirm(1, None, [hit])
+        assert entered.wait(2) and first.accepted.is_set()
+        second = manager.confirm(2, None, [hit])
+        assert second.accepted.wait(2)
+        assert buffer.state(second.uid)["alert"] == "pending"
+    finally:
+        release.set()
+        assert manager.stop(timeout=5)
+
+
+def test_shutdown_while_evidence_waits_for_begin_releases_pins(buffer, monkeypatch):
+    from framebuffer import FrameBuffer
+
+    entered, release = threading.Event(), threading.Event()
+    begin = buffer.begin_when_available
+
+    def blocked_begin(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return begin(*args, **kwargs)
+
+    monkeypatch.setattr(buffer, "begin_when_available", blocked_begin)
+    manager = EventManager(buffer, None)
+    fb = FrameBuffer(10, 5, camera_id=1)
+    meta = fb.set_frame(make_image())
+    frame = fb.get_frame(timeout=1)
+    hit = Frame(frame.id, None, [_box()], frame.ts, meta=meta)
+    fb.annotate(meta, hit.objs)
+    first, second = [manager.confirm(1, fb, [hit]) for _ in range(2)]
+    manager.start()
+    try:
+        assert entered.wait(2)
+        assert not manager.stop(timeout=0.1)
+        wait_until(lambda: second.rejected)
+        assert not first.accepted.is_set() and manager.stats["lost_alerts"] == 1
+    finally:
+        release.set()
+        for thread in manager._threads:
+            thread.join(5)
+            assert not thread.is_alive()
+    assert first.accepted.is_set() and buffer.ids() == [first.uid]
+    assert manager.metrics()["queued_bytes"] == manager.metrics()["pending_sessions"] == 0
+    assert fb.metrics()["pinned_refs"] == 0
+
+
 def test_blocked_put_encoder_and_retries_do_not_delay_another_alert(http, tmp_path, mp4):
     buffer = EventBuffer(tmp_path)
     blocked_put, encoding, retrying = UID, uuid.uuid4(), uuid.uuid4()
