@@ -176,6 +176,12 @@ def declared_final(metadata: dict) -> bool | None:
 
 
 def _nms_boxes(boxes, scores, iou):
+    try:
+        import torchvision
+        if boxes.device.type != "xpu":
+            return torchvision.ops.nms(boxes, scores, iou)
+    except ImportError:
+        pass
     from ultralytics.utils.nms import nms_boxes
     return nms_boxes(boxes, scores, iou)
 
@@ -538,6 +544,13 @@ class Detector:
                 if self.manifest is not None and self.manifest.get("output", {}).get("layout") not in (None, self.layout):
                     raise IncompatibleModel(f"manifest declares a {self.manifest['output']['layout']} output, "
                                             f"the engine produces {self.layout}")
+                if self.layout == RAW and hasattr(out, "device"):
+                    try:
+                        import torch
+                        _nms_boxes(torch.tensor([[0.0, 0.0, 10.0, 10.0]], device=out.device),
+                                   torch.tensor([0.9], device=out.device), float(self.settings["iou"]))
+                    except Exception:
+                        pass
         backend.synchronize()
         log.info("inference: %s loaded (%s, %s output, input %s, profile %s, conf %.2f, classes %s)%s",
                  path, getattr(backend, "format", "?"), self.layout, list(self.imgsz), profile.to_dict(),

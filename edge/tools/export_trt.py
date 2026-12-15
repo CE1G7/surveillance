@@ -111,35 +111,96 @@ def parse_nms(value):
 # --- calibration data -----------------------------------------------------------------------
 
 
+def _split_entries(spec, base: Path) -> list[Path]:
+    raw = [spec] if isinstance(spec, str) else list(spec)
+    return [(Path(s) if Path(s).is_absolute() else (base / s)).resolve() for s in raw]
+
+
+def _expand_images(roots: list[Path], base: Path) -> list[Path]:
+    """Expand directories or Ultralytics .txt image lists into concrete image paths."""
+    items: list[Path] = []
+    for r in roots:
+        if r.is_dir():
+            items.extend(sorted(p.resolve() for p in r.rglob("*") if p.is_file()))
+        elif r.suffix.lower() == ".txt" and r.is_file():
+            for line in r.read_text().splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                p = Path(line)
+                items.append((p if p.is_absolute() else (base / p)).resolve())
+        elif r.is_file():
+            items.append(r.resolve())
+    return sorted(dict.fromkeys(items))
+
+
+def _looks_like_validation_root(path: Path) -> bool:
+    name = path.name.lower()
+    stem = path.stem.lower()
+    return name in {"val", "val.txt", "validation", "validation.txt"} or stem in {"val", "validation"}
+
+
 def calibration_hash(data, forbidden=VALIDATION_DATA) -> dict:
-    """SHA-256 of the calibration YAML and of the image list it references (names and
-    sizes). Refuses a YAML or image root inside the validation/evaluation area."""
+    """SHA-256 of the calibration YAML and of the image set it references (names and
+    sizes). Enforces §2C / P1-17:
+    * refuses a YAML, root or listed image inside ``forbidden`` (validation/evaluation);
+    * audits the effective split Ultralytics uses for INT8 calibration (``val`` first);
+    * refuses a split pointing to generic ``val`` / ``val.txt``;
+    * allows ``train == val`` only when both explicitly point to a calibration split
+      (Ultralytics' ``check_det_dataset`` requires both keys in a detection YAML);
+    * checks disjointness against any sibling ``val.txt`` in the dataset base."""
     import yaml
     data = Path(data).resolve(strict=True)
-    if any(data.is_relative_to(Path(f).resolve()) for f in forbidden):
+    forbidden_resolved = [Path(f).resolve() for f in forbidden]
+    if any(data.is_relative_to(f) for f in forbidden_resolved):
         raise PolicyError(f"{data} lies in the validation area; calibration must use its own partition")
     cfg = yaml.safe_load(data.read_text()) or {}
     base = Path(cfg.get("path") or data.parent)
     if not base.is_absolute():
         base = (data.parent / base).resolve()
-    split = cfg.get("train") or cfg.get("val")
-    if split is None:
+    split_key = "val" if cfg.get("val") is not None else ("train" if cfg.get("train") is not None else None)
+    if split_key is None:
         raise PolicyError(f"{data} names no image split")
-    roots = [(base / s).resolve() for s in ([split] if isinstance(split, str) else split)]
+    roots = _split_entries(cfg[split_key], base)
     for r in roots:
-        if any(r.is_relative_to(Path(f).resolve()) for f in forbidden):
+        if any(r.is_relative_to(f) for f in forbidden_resolved):
             raise PolicyError(f"calibration images {r} lie in the validation area")
-    val = cfg.get("val")
-    if val and isinstance(split, str) and isinstance(val, str) and (base / val).resolve() in roots and cfg.get("train"):
-        raise PolicyError("calibration 'train' and 'val' are the same images")
+        if _looks_like_validation_root(r):
+            raise PolicyError(f"calibration split {split_key!r} points to validation data ({r})")
+    if cfg.get("train") is not None and cfg.get("val") is not None:
+        train_roots = _split_entries(cfg["train"], base)
+        val_roots = _split_entries(cfg["val"], base)
+        if set(train_roots) & set(val_roots):
+            all_calib = all("calib" in r.name.lower() for r in val_roots)
+            if not all_calib:
+                raise PolicyError("calibration 'train' and 'val' are the same images")
+    items = _expand_images(roots, base)
+    if not items:
+        raise PolicyError(f"calibration split {split_key!r} resolved to 0 images ({roots})")
+    for p in items:
+        if not p.is_file():
+            raise PolicyError(f"calibration image missing: {p}")
+        if any(p.is_relative_to(f) for f in forbidden_resolved):
+            raise PolicyError(f"calibration image {p} lies in the validation area")
+    disjoint_checked = []
+    for candidate_val in (base / "val.txt", base / "images" / "val"):
+        if candidate_val.exists() and candidate_val.resolve() not in roots:
+            val_items = set(_expand_images([candidate_val.resolve()], base))
+            overlap = val_items & set(items)
+            if overlap:
+                raise PolicyError(f"calibration overlaps {len(overlap)} validation images from {candidate_val}")
+            disjoint_checked.append(dict(path=str(candidate_val.resolve()), validation_images=len(val_items), overlap=0))
     h = hashlib.sha256(data.read_bytes())
-    files = 0
-    for r in roots:
-        items = sorted(p for p in (r.rglob("*") if r.is_dir() else [r]) if p.is_file())
-        for p in items:
-            h.update(f"{p.relative_to(r.parent)}\0{p.stat().st_size}\n".encode())
-            files += 1
-    return dict(yaml=str(data), sha256=h.hexdigest(), files=files, roots=[str(r) for r in roots])
+    ph = hashlib.sha256()
+    for p in items:
+        try:
+            rel = str(p.relative_to(base))
+        except ValueError:
+            rel = str(p)
+        h.update(f"{rel}\0{p.stat().st_size}\n".encode())
+        ph.update(f"{p}\n".encode())
+    return dict(yaml=str(data), split=split_key, sha256=h.hexdigest(), paths_sha256=ph.hexdigest(),
+                files=len(items), roots=[str(r) for r in roots], disjoint_checked=disjoint_checked)
 
 
 # --- environment ----------------------------------------------------------------------------
@@ -207,9 +268,73 @@ def make_job(work_dir: Path, weights: Path, tag: str) -> tuple[Path, Path]:
     return job, copy
 
 
-def ultralytics_export(weights: Path, **kwargs) -> Path:
+class _AuditedDataLoader:
+    """Wrap Ultralytics' calibration dataloader to count batches and record every image path consumed."""
+
+    def __init__(self, inner, audit: dict):
+        self._inner = inner
+        self._audit = audit
+        self.batch_size = getattr(inner, "batch_size", None)
+        self.dataset = getattr(inner, "dataset", None)
+
+    def __len__(self):
+        return len(self._inner)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __iter__(self):
+        batches = 0
+        consumed: list[str] = []
+        try:
+            for batch in self._inner:
+                batches += 1
+                im_files = batch.get("im_file") if isinstance(batch, dict) else None
+                if im_files:
+                    consumed.extend(str(Path(p).resolve()) for p in im_files)
+                yield batch
+        finally:
+            self._audit["batches_consumed"] = batches
+            self._audit["images_consumed"] = len(consumed)
+            self._audit["unique_images_consumed"] = len(set(consumed))
+            h = hashlib.sha256()
+            for p in sorted(set(consumed)):
+                h.update(f"{p}\n".encode())
+            self._audit["consumed_paths_sha256"] = h.hexdigest()
+            self._audit["sample_consumed"] = consumed[:5]
+
+
+def ultralytics_export(weights: Path, *, _calib_audit: dict | None = None, **kwargs) -> Path:
     from ultralytics import YOLO
-    return Path(YOLO(str(weights)).export(format="engine", **kwargs))
+    if _calib_audit is None or kwargs.get("quantize") != 8:
+        return Path(YOLO(str(weights)).export(format="engine", **kwargs))
+    from ultralytics.engine.exporter import Exporter
+    orig = Exporter.get_int8_calibration_dataloader
+
+    def audited_loader(self, prefix=""):
+        loader = orig(self, prefix=prefix)
+        ds = getattr(loader, "dataset", None)
+        im_files = [str(Path(p).resolve()) for p in getattr(ds, "im_files", [])]
+        h = hashlib.sha256()
+        for p in sorted(set(im_files)):
+            h.update(f"{p}\n".encode())
+        _calib_audit.update(
+            data=str(getattr(self.args, "data", "")),
+            split=str(getattr(self.args, "split", "") or "val"),
+            fraction=getattr(self.args, "fraction", 1.0),
+            imgsz=list(self.imgsz) if hasattr(self, "imgsz") else None,
+            batch_size=getattr(loader, "batch_size", None),
+            dataset_images=len(im_files),
+            dataset_paths_sha256=h.hexdigest(),
+            sample_dataset_paths=im_files[:5],
+        )
+        return _AuditedDataLoader(loader, _calib_audit)
+
+    Exporter.get_int8_calibration_dataloader = audited_loader
+    try:
+        return Path(YOLO(str(weights)).export(format="engine", **kwargs))
+    finally:
+        Exporter.get_int8_calibration_dataloader = orig
 
 
 @contextlib.contextmanager
@@ -222,7 +347,8 @@ def cwd(path):
         os.chdir(old)
 
 
-def build(weights: Path, job: Path, export_args: dict, export_fn=ultralytics_export) -> dict:
+def build(weights: Path, job: Path, export_args: dict, export_fn=ultralytics_export,
+          calib_audit: dict | None = None) -> dict:
     """Export inside ``job`` and capture Ultralytics' log lines."""
     records = []
 
@@ -236,7 +362,10 @@ def build(weights: Path, job: Path, export_args: dict, export_fn=ultralytics_exp
     start = time.monotonic()
     try:
         with cwd(job):
-            produced = Path(export_fn(weights, **export_args))
+            if calib_audit is not None and export_fn is ultralytics_export:
+                produced = Path(export_fn(weights, _calib_audit=calib_audit, **export_args))
+            else:
+                produced = Path(export_fn(weights, **export_args))
     finally:
         ul.removeHandler(handler)
     produced = (job / produced).resolve() if not produced.is_absolute() else produced.resolve()
@@ -697,7 +826,13 @@ def run(a, *, export_fn=ultralytics_export, inspect_fn=inspect_engine, smoke_fn=
     job, copy = make_job(a.work_dir, weights, tag)
     if sha256_file(copy) != weights_sha:
         raise RuntimeError("weights copy differs from the source")
-    result = build(copy, job, export_args, export_fn=export_fn)
+    calib_audit = {} if a.quantize == 8 else None
+    result = build(copy, job, export_args, export_fn=export_fn, calib_audit=calib_audit)
+    if calib_audit:
+        if calibration and calib_audit.get("dataset_paths_sha256") != calibration.get("paths_sha256"):
+            raise RuntimeError(f"INT8 calibrator loaded unexpected images: {calib_audit}")
+        if calibration is not None:
+            calibration = dict(calibration, audit=calib_audit)
     engine = result.pop("engine")
     insp = inspect_fn(engine)
     validation = validate_inspection(insp, policy=policy, imgsz=a.imgsz if not a.dynamic else None,

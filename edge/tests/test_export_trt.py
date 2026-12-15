@@ -368,6 +368,41 @@ def test_calibration_hash_and_separation(tmp_path):
         ex.calibration_hash(same, forbidden=[tmp_path / "eval"])
 
 
+def test_p1_17_calibration_txt_list_and_val_disjointness(tmp_path):
+    ds = tmp_path / "aerial" / "1class"
+    imgs = ds / "images"
+    imgs.mkdir(parents=True)
+    for name in ("c0.jpg", "c1.jpg", "v0.jpg"):
+        (imgs / name).write_bytes(b"img-" + name.encode())
+    (ds / "calibration.txt").write_text("images/c0.jpg\nimages/c1.jpg\n")
+    (ds / "val.txt").write_text("images/v0.jpg\n")
+    cal_yaml = tmp_path / "aerial" / "calibration_1class.yaml"
+    cal_yaml.write_text(f"path: {ds}\nnames:\n- person\ntrain: calibration.txt\nval: calibration.txt\n")
+    info = ex.calibration_hash(cal_yaml, forbidden=[tmp_path / "eval"])
+    assert info["files"] == 2 and info["split"] == "val" and len(info["paths_sha256"]) == 64
+    assert info["disjoint_checked"] == [dict(path=str((ds / "val.txt").resolve()), validation_images=1, overlap=0)]
+    # Passing a dataset YAML whose val split is val.txt is refused
+    val_yaml = tmp_path / "aerial" / "dataset.yaml"
+    val_yaml.write_text(f"path: {ds}\ntrain: calibration.txt\nval: val.txt\n")
+    with pytest.raises(ex.PolicyError, match="validation data"):
+        ex.calibration_hash(val_yaml, forbidden=[tmp_path / "eval"])
+    # Overlap between calibration.txt and val.txt is refused
+    (ds / "calibration.txt").write_text("images/c0.jpg\nimages/v0.jpg\n")
+    with pytest.raises(ex.PolicyError, match="overlaps 1 validation"):
+        ex.calibration_hash(cal_yaml, forbidden=[tmp_path / "eval"])
+
+
+def test_p1_17_audited_dataloader_records_consumed_paths(tmp_path):
+    p0, p1 = (tmp_path / "a.jpg").resolve(), (tmp_path / "b.jpg").resolve()
+    audit = {}
+    loader = ex._AuditedDataLoader([{"im_file": [str(p0)]}, {"im_file": [str(p1)]}], audit)
+    it = iter(loader)
+    assert next(it)["im_file"] == [str(p0)]
+    it.close()  # partial iteration still records consumed paths
+    assert audit["batches_consumed"] == 1 and audit["unique_images_consumed"] == 1
+    assert audit["sample_consumed"] == [str(p0)]
+
+
 # --- P1 #18 (audit): idempotence checks the real bytes; --force never leaves the target missing ---
 
 
