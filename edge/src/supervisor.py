@@ -22,6 +22,7 @@
 """
 import logging
 import threading
+import time
 
 from config import ConfigError, EdgeConfig, select_drone
 from worker import runtime_for
@@ -167,6 +168,7 @@ class CameraSupervisor:
             self.heartbeat.workers = dict(self.workers)
 
     def stop_all(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._lock:
             self.closed = True
             workers = list(self.workers.items()) + list(self.draining.items())
@@ -174,19 +176,52 @@ class CameraSupervisor:
             self.sources.clear()
             self.draining.clear()
             self._publish()
+        # 1) Fence every worker synchronously so zero new alerts can confirm.
+        for cid, worker in workers:
+            fence = getattr(worker, "fence", None)
+            if fence is not None:
+                try:
+                    fence()
+                except Exception:
+                    log.exception("camera %s: fencing worker failed", cid)
         ok = True
         if self.scheduler is not None:
             for cid, _ in workers:
                 try:
-                    ok &= bool(self.scheduler.unregister(cid, timeout=min(1.0, timeout)))
+                    rem = max(0.05, min(0.5, deadline - time.monotonic()))
+                    ok &= bool(self.scheduler.unregister(cid, timeout=rem))
                 except Exception:
                     log.exception("camera %s: unregistering from scheduler failed", cid)
                     ok = False
-        share = timeout / max(1, len(workers))
-        for cid, worker in workers:
+        if not workers:
+            return ok
+        # 2) Stop all workers in parallel against one shared deadline (P2-04).
+        if len(workers) == 1:
+            cid, worker = workers[0]
             try:
-                ok &= bool(worker.stop(timeout=share))
+                ok &= bool(worker.stop(timeout=max(0.0, deadline - time.monotonic())))
             except Exception:
                 log.exception("camera %s: stopping the worker failed", cid)
                 ok = False
+            return ok
+        results = {}
+        threads = []
+
+        def _stop_one(c, w):
+            try:
+                results[c] = bool(w.stop(timeout=max(0.0, deadline - time.monotonic())))
+            except Exception:
+                log.exception("camera %s: stopping the worker failed", c)
+                results[c] = False
+
+        for cid, worker in workers:
+            t = threading.Thread(target=_stop_one, args=(cid, worker), name=f"stop-cam-{cid}", daemon=True)
+            t.start()
+            threads.append((cid, t))
+        for cid, t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+            if t.is_alive():
+                ok = False
+            else:
+                ok &= bool(results.get(cid, False))
         return ok

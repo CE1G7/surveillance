@@ -1,0 +1,26 @@
+# Minimal MediaMTX configuration for edge ingest (3B / 3D).
+# Drone publishes RTMP to :1935/live/stream; edge pulls RTSP/TCP internally from mediamtx:8554/live/stream.
+# HLS, WebRTC/WHEP and SRT are intentionally disabled (outside Phase 3 scope).
+logLevel: info
+logDestinations: [stdout]
+
+rtmp: yes
+rtmpAddress: :1935
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp]
+
+hls: no
+webrtc: no
+srt: no
+moq: no
+api: no
+metrics: no
+pprof: no
+
+paths:
+  live/stream:
+    source: publisher
+  all_others:
+    source: publisher

@@ -50,6 +50,11 @@ class EdgeApi:
         self.timeout = timeout
         self.retries = retries
         self.backoff_s = backoff_s
+        self._stop = threading.Event()
+
+    def cancel(self):
+        """Interrupt any retry backoff sleep during graceful shutdown (P2-04)."""
+        self._stop.set()
 
     def _url(self, path: str) -> str:
         if not path.startswith("/") or path.startswith("//"):
@@ -81,11 +86,12 @@ class EdgeApi:
                 raise  # 4xx: retrying will not help
             except requests.RequestException as e:
                 error = e
-            if attempt == self.retries:
+            if attempt == self.retries or self._stop.is_set():
                 raise error
             delay = self.backoff_s * 2 ** attempt
             log.warning("%s %s failed (%s), retry in %.0fs", method, path, type(error).__name__, delay)
-            time.sleep(delay)
+            if self._stop.wait(delay):
+                raise error
         raise AssertionError("unreachable")
 
     def get_config(self, version: int | None = None) -> dict | None:

@@ -171,13 +171,17 @@ class Worker:
         """Stopping: no new alert may be confirmed any more."""
         return self._stop.is_set()
 
+    def fence(self):
+        """Immediately forbid new alert confirmations (ordered with EventManager admission)."""
+        with self._fence_lock:
+            self._stop.set()
+
     def stop(self, timeout: float = 5.0) -> bool:
         """Stop within ``timeout``: confirmed episodes are sealed (their alerts are
         already on disk), candidates are never promoted. The worker is fenced at once:
         a frame still being analysed raises no alert, even when this returns False."""
         deadline = time.monotonic() + max(0.0, timeout)
-        with self._fence_lock:
-            self._stop.set()
+        self.fence()
         cap = self.rtmp_server if self.rtmp_server is not None else self.capture
         if cap is not None:
             cap.stop(timeout=timeout)

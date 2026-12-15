@@ -1,0 +1,64 @@
+# Jetson AGX Orin production runtime image (L4T R36.5.2 / JetPack 6 / CUDA 12.6 / TensorRT 10.3).
+# Keeps training, ONNX/TensorRT export and test dependencies out of the runtime container (§3D, P1-14).
+# Pre-built TensorRT engines live outside Git and are mounted read-only at /engines.
+FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0
+
+ARG JETSON_TORCH_INDEX=https://pypi.jetson-ai-lab.dev/jp6/cu126
+ARG TORCH_SPEC=torch==2.11.0
+ARG TORCHVISION_SPEC=torchvision
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    YOLO_AUTOINSTALL=False \
+    YOLO_OFFLINE=true \
+    ENCODER_BACKENDS=nvv4l2h264enc,libx264 \
+    ENCODER_GST_MUX=auto \
+    EDGE_SCHEDULER_ENABLED=1 \
+    EDGE_SERVE_FIXED=1 \
+    EDGE_RTMP_LISTEN=0 \
+    EDGE_STOP_TIMEOUT_S=8 \
+    EDGE_HEALTH_FILE=/tmp/edge_health.json
+
+# GStreamer NVENC + h264parse (plugins-bad) + qtmux (plugins-good) + PyGObject bindings.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-pip \
+    python3-gi \
+    gir1.2-gstreamer-1.0 \
+    gstreamer1.0-tools \
+    gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /usr/src/app
+
+# 1) Install Jetson CUDA PyTorch/torchvision first so Ultralytics never pulls CPU-only PyPI torch (P1-14).
+# 2) Install pure-runtime edge dependencies; install ultralytics==8.4.210 with --no-deps to protect CUDA torch/ABI.
+COPY requirements.txt ./
+RUN pip3 install --no-cache-dir --index-url "${JETSON_TORCH_INDEX}" "${TORCH_SPEC}" "${TORCHVISION_SPEC}" \
+    && pip3 install --no-cache-dir \
+        "numpy>=2.0,<2.3" \
+        "opencv-python-headless" \
+        "av==17.1.0" \
+        "scipy==1.15.3" \
+        "requests" \
+        "pyyaml" \
+        "psutil" \
+        "pillow" \
+        "matplotlib" \
+        "python-dotenv==1.2.1" \
+        "lap==0.5.12" \
+    && pip3 install --no-cache-dir --no-deps "ultralytics==8.4.210" \
+    && python3 -c "import torch, torchvision, cv2, av, lap, gi, ultralytics; assert torch.version.cuda, 'CPU torch installed'"
+
+COPY src/ ./src/
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python3 -c "import json,os,time,sys; d=json.load(open(os.environ.get('EDGE_HEALTH_FILE','/tmp/edge_health.json'))); os.kill(int(d['pid']),0); sys.exit(0 if time.time()-float(d['ts'])<60 else 1)"
+
+CMD ["python3", "./src/main.py"]

@@ -38,6 +38,7 @@ Environment: ``EDGE_MODEL_PATH``, ``EDGE_DEVICE``, ``EDGE_IMGSZ``, ``EDGE_CONF_L
 ``EDGE_NMS_IOU`` (0.5), ``EDGE_MAX_DET`` (300), ``EDGE_BATCH_MAX`` (4),
 ``EDGE_RECT`` (auto|0) and ``EDGE_REQUIRE_MANIFEST`` (1).
 """
+import contextlib
 import hashlib
 import json
 import logging
@@ -414,6 +415,30 @@ def load_backend(path, device, half=False, batch_max=4):
     return UltralyticsBackend(path, device, half=half, batch_max=batch_max)
 
 
+@contextlib.contextmanager
+def _publish_read_lock(engine_path: Path):
+    """Acquire a shared flock on ``<published_root>/.publish.lock`` when present so
+    engine verification/load cannot race with an atomic publication (P2-06)."""
+    lock_file = engine_path.resolve().parent.parent / ".publish.lock"
+    if not lock_file.exists():
+        yield
+        return
+    try:
+        import fcntl
+        fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def verify_manifest(path, require=True) -> dict | None:
     """The sidecar manifest of a published engine, checked against the file (corruption,
     substitution, failed validation). None when absent and not required."""
@@ -498,9 +523,11 @@ class Detector:
         if not path.exists():
             raise IncompatibleModel(f"{path} does not exist")
         manifest = None
-        if path.suffix == ".engine":
-            manifest = verify_manifest(path, require=self.settings["require_manifest"])
-        backend = self._loader(path, device, half, self.settings["batch_max"])
+        lock_ctx = _publish_read_lock(path) if path.suffix == ".engine" else contextlib.nullcontext()
+        with lock_ctx:
+            if path.suffix == ".engine":
+                manifest = verify_manifest(path, require=self.settings["require_manifest"])
+            backend = self._loader(path, device, half, self.settings["batch_max"])
         names = {int(k): v for k, v in dict(backend.names).items()}
         if getattr(backend, "task", "detect") not in (None, "detect"):
             raise IncompatibleModel(f"task {backend.task!r} is not detection")

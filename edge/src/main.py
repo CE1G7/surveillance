@@ -8,9 +8,11 @@ from dotenv import load_dotenv
 load_dotenv(os.environ.get("EDGE_ENV_FILE") or Path(__file__).resolve().parent.parent / ".env")
 os.environ["YOLO_AUTOINSTALL"] = "False"  # never pip-install from inside the service
 
+import json  # noqa: E402
 import logging  # noqa: E402
 import signal  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
 
 from config import ConfigError, ConfigStore, DEFAULT_CACHE, heartbeat_seconds, parse_override  # noqa: E402
 from eventbuffer import EventBuffer  # noqa: E402
@@ -31,6 +33,18 @@ EDGE_RTMP_LISTEN = os.environ.get("EDGE_RTMP_LISTEN", "0").strip().lower() in ("
 EDGE_SCHEDULER_ENABLED = os.environ.get("EDGE_SCHEDULER_ENABLED", "1").strip().lower() not in ("0", "false", "no")
 RTMP_URL = os.environ.get("RTMP_URL", "rtmp://0.0.0.0:1935/live/stream")
 DRONE_STREAM_URL = os.environ.get("DRONE_STREAM_URL", "rtsp://mediamtx:8554/live/stream")
+HEALTH_FILE = os.environ.get("EDGE_HEALTH_FILE", "").strip()
+
+
+def write_health(path: str | Path, payload: dict) -> None:
+    """Atomically write liveness/status JSON for Docker HEALTHCHECK."""
+    if not path:
+        return
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
+    tmp.replace(p)
 
 
 def main():
@@ -96,25 +110,62 @@ def main():
     stopping = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())
-    stopping.wait()
-    shutdown(supervisor, event_manager, event_emitter, STOP_TIMEOUT_S, heartbeat, scheduler=scheduler)
+
+    def _health_payload():
+        return {
+            "pid": os.getpid(),
+            "ts": time.time(),
+            "model": info["model"],
+            "fallback": bool(info["fallback"]),
+            "degraded": heartbeat.degraded,
+            "applied_config_version": heartbeat.applied_config_version,
+            "cameras": len(supervisor.workers),
+        }
+
+    while not stopping.is_set():
+        if HEALTH_FILE:
+            try:
+                write_health(HEALTH_FILE, _health_payload())
+            except OSError:
+                log.warning("could not update health file %s", HEALTH_FILE)
+        stopping.wait(10.0)
+    shutdown(supervisor, event_manager, event_emitter, STOP_TIMEOUT_S, heartbeat,
+             scheduler=scheduler, api=api)
 
 
-def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None, scheduler=None):
+def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None,
+             scheduler=None, api=None) -> bool:
     """Stop configuration changes, scheduling, admission and capture, seal open episodes,
-    persist what is queued and drain encoder and network within ``timeout``.
-    The rest resumes on restart."""
-    parts = 5 if scheduler is not None else 4
-    budget = timeout / parts
+    persist what is queued and drain encoder and network strictly within ``timeout``.
+    The rest resumes on restart (even offline)."""
+    deadline = time.monotonic() + max(0.1, float(timeout))
     log.info("stopping (budget %.1fs)", timeout)
+    ok = True
+    if api is not None and hasattr(api, "cancel"):
+        api.cancel()
     if heartbeat is not None:
-        heartbeat.stop(timeout=min(1.0, budget))
+        ok &= bool(heartbeat.stop(timeout=min(1.0, max(0.05, deadline - time.monotonic()))))
+    stages = []
     if scheduler is not None:
-        scheduler.stop(timeout=budget)
-    supervisor.stop_all(timeout=budget)
-    event_manager.stop(timeout=budget)
-    event_emitter.stop(timeout=budget)
-    log.info("stopped")
+        stages.append(("scheduler", scheduler.stop))
+    stages.extend([
+        ("supervisor", supervisor.stop_all),
+        ("event_manager", event_manager.stop),
+        ("event_emitter", event_emitter.stop),
+    ])
+    for idx, (name, fn) in enumerate(stages):
+        left = max(0.0, deadline - time.monotonic())
+        share = left / max(1, len(stages) - idx)
+        try:
+            res = fn(timeout=share)
+            if res is False:
+                ok = False
+                log.warning("shutdown: %s did not finish within %.2fs", name, share)
+        except Exception:
+            ok = False
+            log.exception("shutdown: %s failed", name)
+    log.info("stopped (clean=%s, elapsed=%.2fs)", ok, max(0.0, float(timeout) - max(0.0, deadline - time.monotonic())))
+    return ok
 
 
 if __name__ == "__main__":

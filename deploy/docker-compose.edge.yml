@@ -1,0 +1,51 @@
+# Jetson AGX Orin edge stack (3B / 3D): MediaMTX ingest + GPU/NVENC edge inference service.
+# Pre-built TensorRT engines live outside Git (mounted read-only at /engines).
+# Secrets stay in ../edge/.env (never baked into images).
+services:
+  mediamtx:
+    # Pinned to verified local MediaMTX v1.21.3 scratch image (no shell inside container).
+    # Edge StreamCapture handles TCP reachability probing, retries and backoff natively (3B/P1-13).
+    image: bluenviron/mediamtx:1@sha256:59e43552f3be43695b70c19424dc2a42fcec18075f88d91561a24ac5d70a586c
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      # Only expose drone RTMP ingest to the LAN; RTSP (:8554) stays internal to the Compose network.
+      - "1935:1935"
+    restart: unless-stopped
+
+  edge:
+    build:
+      context: ../edge
+      dockerfile: Dockerfile.jetson
+    runtime: nvidia
+    env_file:
+      - "${EDGE_ENV_FILE:-../edge/.env}"
+    environment:
+      YOLO_AUTOINSTALL: "False"
+      YOLO_OFFLINE: "true"
+      EDGE_RTMP_LISTEN: "0"
+      DRONE_STREAM_URL: "rtsp://mediamtx:8554/live/stream"
+      RTSP_TRANSPORT: "tcp"
+      EDGE_SERVE_FIXED: "1"
+      EDGE_SCHEDULER_ENABLED: "1"
+      ENCODER_BACKENDS: "nvv4l2h264enc,libx264"
+      ENCODER_GST_MUX: "auto"
+      EDGE_MODEL_PATH: "${EDGE_MODEL_PATH:-/engines/best_fp16_1280_b4_dyn_nmsext_01317160b402/model.engine}"
+      EDGE_REQUIRE_MANIFEST: "1"
+      EVENT_BUFFER_DIR: "/state/event_buffer"
+      EDGE_CONFIG_CACHE: "/state/config/config.json"
+      EDGE_STOP_TIMEOUT_S: "8"
+      EDGE_HEALTH_FILE: "/tmp/edge_health.json"
+    volumes:
+      - edge_events:/state/event_buffer
+      - edge_config:/state/config
+      - "${EDGE_ENGINES_DIR:-/mnt/data/surveillance_yolo/engines/published}:/engines:ro"
+    depends_on:
+      mediamtx:
+        condition: service_started
+    stop_grace_period: 12s
+    restart: unless-stopped
+
+volumes:
+  edge_events:
+  edge_config:
