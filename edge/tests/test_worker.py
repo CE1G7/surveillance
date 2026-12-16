@@ -84,8 +84,8 @@ class FakeRtmpServer:
 
 
 def make_worker(recognizer, fb, em, get_config=None):
-    worker = Worker(em, camera_id=2, rtmp_url="rtmp://test", recognizer=recognizer, framebuffer=fb, get_config=get_config)
-    worker.rtmp_server = FakeRtmpServer()  # never started, so the real one could not be stopped
+    worker = Worker(em, camera_id=2, rtsp_url=None, recognizer=recognizer, framebuffer=fb, get_config=get_config)
+    worker.source = FakeRtmpServer()  # never started, so the real one could not be stopped
     return worker
 
 

@@ -1,8 +1,7 @@
 import logging
 import os
-import sys
 
-from worker import Worker
+from camera_workers import CameraWorkers
 from eventbuffer import EventBuffer
 from eventemitter import EdgeApi, EventEmitter
 from heartbeat import Heartbeat
@@ -18,15 +17,13 @@ def main():
     event_emitter = EventEmitter(edgeApi, event_buffer)
     event_emitter.start()
     event_manager = EventManager(event_emitter,heartbeat)
-    drone_worker = Worker(eventmanager=event_manager, camera_id=2, rtmp_url="rtmp://0.0.0.0:1935/live/stream",
-                          get_config=lambda: heartbeat.config)
-    #camera1_worker = Worker(eventmanager=event_manager, camera_id="cam1")
-    #camera2_worker = Worker(eventmanager=event_manager, camera_id="cam2")
-    workers = [drone_worker]
-    heartbeat.cameras = {w.camera_id: w.framebuffer for w in workers}
-    heartbeat.start()
-    for w in workers:
-        w.start()
+    workers = CameraWorkers(event_manager)
+    heartbeat.apply_cameras = workers.apply
+    try:
+        heartbeat.run()
+    finally:
+        workers.stop()
+
 
 if __name__ == "__main__":
     main()
