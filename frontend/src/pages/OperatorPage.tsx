@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ApiEvent, User } from "../api/types";
+import { EdgeStatus } from "../components/common/EdgeStatus";
 import { PageHeader, type PageLink } from "../components/common/PageHeader";
 import { CameraGrid } from "../components/operator/CameraGrid";
-import { EdgeStatus } from "../components/operator/EdgeStatus";
 import { EventList } from "../components/operator/EventList";
 import { EventDetail } from "../components/operator/EventDetail";
+import { useEdgeStatus } from "../hooks/useEdgeStatus";
 import { useAreas } from "../hooks/useAreas";
 import { useAreaStatus } from "../hooks/useAreaStatus";
 import { useCameras } from "../hooks/useCameras";
@@ -56,12 +57,12 @@ export function OperatorPage({ user, adminLink, onSignOut, minConfidence, onConf
   const allAreas = useAreas();
   const [opened, setOpened] = useState<ApiEvent | null>(null);
 
+
   // Replaced, not pushed: a filtered view can be reloaded or shared without
   // filling the history with one entry per keystroke.
   useEffect(() => { history.replaceState(null, "", filtersUrl(filters)); }, [filters]);
 
-  const areaIds = useMemo(() => [...new Set(cameras?.map((camera) => camera.area_id))], [cameras]);
-  const { areas, failed } = useAreaStatus(areaIds);
+  const { status, failed } = useEdgeStatus();
   const cameraNames = useMemo(() => new Map(cameras?.map((camera) => [camera.id, camera.name])), [cameras]);
   const currentEvent = opened && (events.find((event) => event.id === opened.id)
     ?? search.items.find((event) => event.id === opened.id) ?? opened);
@@ -76,10 +77,10 @@ export function OperatorPage({ user, adminLink, onSignOut, minConfidence, onConf
       </PageHeader>
 
       <main className="operator-layout">
-        <CameraGrid cameras={cameras} error={error} retry={retry} events={events} areas={areas}
+        <CameraGrid cameras={cameras} error={error} retry={retry} events={events} cameraStatuses={status?.cameras}
                     showZones={showZones} onOpen={setOpened} />
         <aside className="operator-sidebar" aria-label="Edge status and events">
-          <EdgeStatus areas={areas} failed={failed} noCameras={cameras?.length === 0} />
+          <EdgeStatus status={status} failed={failed} />
           <EventList events={search.items} total={search.total} unacknowledged={unacknowledged}
                      loading={search.loading} error={search.error} retry={search.retry}
                      filters={filters} onFilters={setFilters} cameras={cameras} areas={allAreas}

@@ -57,9 +57,24 @@ export interface ApiEvent {
 
 export interface Page<T> { items: T[]; total: number; page: number; limit: number }
 
-export interface AreaStatus {
-  area_id: number;
-  edge_online: boolean;
+export interface EdgeConfigStatus {
+  server_version: number;
+  device_version: number | null;
+  updated_at: string;
+  sync_status: "in_sync" | "pending" | "offline" | "unknown";
+}
+
+export interface EdgeStatus {
+  online: boolean;
   last_heartbeat: string | null;
-  cameras: { camera_id: number; name: string; streaming: boolean | null }[];
+  uptime_seconds: number | null;
+  cameras: EdgeCameraStatus[];
+  configuration?: EdgeConfigStatus;
+}
+
+export interface EdgeCameraStatus {
+  camera_id: number;
+  area_id: number;
+  name: string;
+  streaming: boolean | null;
 }

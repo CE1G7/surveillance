@@ -4,14 +4,16 @@ import { deleteEntry, listAreas, listCameras, listUsers, saveArea, saveCamera, s
 import type { Area, Camera, User } from "../api/types";
 import { AreaForm } from "../components/admin/AreaForm";
 import { CameraForm } from "../components/admin/CameraForm";
+import { EdgeSettings } from "../components/admin/EdgeSettings";
 import { UserForm } from "../components/admin/UserForm";
 import { PageHeader, type PageLink } from "../components/common/PageHeader";
 import { messageOf } from "../utils/formatting";
 import "../styles/admin.css";
 
-const sections = { users: "Users", areas: "Areas", cameras: "Cameras" };
+const sections = { users: "Users", areas: "Areas", cameras: "Cameras", edge: "Edge settings" };
 const entity = { users: "user", areas: "area", cameras: "camera" };
-const sectionKeys: Section[] = ["users", "areas", "cameras"];
+type AdminSection = Section | "edge";
+const sectionKeys: AdminSection[] = ["users", "areas", "cameras", "edge"];
 type Catalog = { users: User[]; areas: Area[]; cameras: Camera[] };
 type Selection = number | "new";
 type Mutation = (selection: Selection) => Promise<{ id: Selection | null; update: (catalog: Catalog) => Catalog }>;
@@ -22,7 +24,7 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
   onSignOut: () => void;
   onDirtyChange: (dirty: boolean) => void;
 }) {
-  const [section, setSection] = useState<Section>("users");
+  const [section, setSection] = useState<AdminSection>("users");
   const [selection, setSelection] = useState<Selection | null>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -71,7 +73,7 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
     setFormVersion((value) => value + 1);
   }
 
-  function navigate(nextSection: Section, nextSelection: Selection | null) {
+  function navigate(nextSection: AdminSection, nextSelection: Selection | null) {
     if (busy || (section === nextSection && selection === nextSelection)) return;
     if (dirty && !window.confirm("Discard your unsaved changes?")) return;
     setSection(nextSection);
@@ -96,12 +98,12 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
     }
   }
 
-  const items = catalog?.[section];
+  const items = section === "edge" ? undefined : catalog?.[section];
   const selected = items?.find((item) => item.id === selection);
   const editable = { busy: busy || confirmDelete, onDirty: () => setDirty(true) };
 
   function remove() {
-    if (!selected) return;
+    if (!selected || section === "edge") return;
     const id = selected.id;
     void mutate(async () => {
       await deleteEntry(section, id);
@@ -124,15 +126,16 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
                     onClick={() => navigate(key, null)}>{sections[key]}</button>
           ))}
         </nav>
-        {notice && <p className="ok" role="status">{notice}</p>}
-        {loadError && (
+        {section === "edge" && <EdgeSettings busy={busy} onBusyChange={setBusy} onDirtyChange={setDirty} />}
+        {section !== "edge" && notice && <p className="ok" role="status">{notice}</p>}
+        {section !== "edge" && loadError && (
           <div className="admin-actions">
             <p className="error" role="alert">Could not load administration data: {loadError}</p>
             <button type="button" onClick={() => { setLoadError(""); setAttempt((value) => value + 1); }}>Retry</button>
           </div>
         )}
-        {!catalog && !loadError && <p role="status">Loading administration data…</p>}
-        {catalog && items && (
+        {section !== "edge" && !catalog && !loadError && <p role="status">Loading administration data…</p>}
+        {section !== "edge" && catalog && items && (
           <div className="admin-grid">
             <section className="admin-panel" aria-label={sections[section]}>
               <div className="admin-title">

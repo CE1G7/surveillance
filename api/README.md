@@ -50,7 +50,7 @@ temporary schema and removes it when finished.
 
 ### Authorization
 - Enforced on the server for every request. The user is loaded from the database each time, so a deleted user, a changed role or changed area assignments take effect at once.
-- Two roles: **operator** (view alerts, streams and clips) and **admin** (also manage users, areas, cameras and read audit logs).
+- Two roles: **operator** (view alerts, streams and clips) and **admin** (also manage users, areas, cameras, and edge detection settings, and read audit logs).
 - Users only see data from the **areas they are assigned to**. Resources outside them return 404, so their existence isn't revealed.
 - Admins can't delete themselves or remove their own admin role.
 
@@ -137,6 +137,31 @@ temporary schema and removes it when finished.
 | `GET` | `/api/v1/media/snapshots/{id}` |
 
 ## Edge
+
+### Shared status
+
+`GET /api/v1/edge-status` returns the edge's online state, last heartbeat, reported uptime,
+and per-camera streaming status. Operators see only cameras in their assigned areas.
+Administrators also get a `configuration` object with the server and device versions, the
+last configuration update, and `sync_status` (`in_sync`, `pending`, `offline`, or `unknown`).
+Uptime and streaming values are `null` when the edge is offline. The area-specific status
+endpoint remains available.
+
+### Admin detection settings
+
+| Method | Endpoint | Notes |
+| --- | --- | --- |
+| `GET` | `/api/v1/admin/edge-config` | Read editable detection settings, `version`, and `updated_at` |
+| `PATCH` | `/api/v1/admin/edge-config` | Update one or more detection settings |
+
+Both routes require an administrator access token. To change only the confidence threshold, send
+`{"detection":{"confidence_threshold":0.65}}`. Omitted fields keep their current values.
+`confidence_threshold` is between `0` and `1`, `cooldown_seconds` is a nonnegative integer, and
+`min_frames` is a positive integer. An actual change bumps the configuration version and records
+an `edge_config_updated` audit entry. The edge sees the new version through its heartbeat and
+fetches it from `/api/v1/edge/config`. Camera credentials and media retention are outside this admin endpoint.
+
+### Edge device API
 
 | Method | Endpoint |
 | --- | --- |

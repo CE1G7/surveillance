@@ -6,7 +6,7 @@ export function request(path: string, init?: RequestInit) {
   return fetch(`${API_URL}/api/v1${path}`, init);
 }
 
-export function jsonBody(method: "POST" | "PUT", body: object): RequestInit {
+export function jsonBody(method: "POST" | "PUT" | "PATCH", body: object): RequestInit {
   return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 

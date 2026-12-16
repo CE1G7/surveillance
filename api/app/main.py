@@ -8,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import database_url, get_settings
 from app.db import dispose_engine, init_engine, migration_config
-from app.routers import areas, auth, cameras, edge, events, media, users, root
+from app.routers import admin, areas, auth, cameras, edge, edge_status, events, media, users, root
 
 
 def upgrade_database() -> None:
@@ -41,5 +41,5 @@ async def invalid_request(_request: Request, error: RequestValidationError):
 
 app.include_router(root.router)
 
-for module in (auth, users, areas, cameras, events, edge, media):
+for module in (auth, users, areas, cameras, events, edge, edge_status, media, admin):
     app.include_router(module.router, prefix=get_settings().api_prefix)

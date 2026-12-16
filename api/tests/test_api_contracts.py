@@ -151,6 +151,130 @@ class ApiContracts(unittest.TestCase):
         self.assertEqual(users["responses"]["200"]["content"]["application/json"]["schema"]["type"], "array")
         self.assertIn("has_clip", {p["name"] for p in schema["paths"]["/api/v1/events"]["get"]["parameters"]})
 
+    def test_admin_edge_config_permissions_validation_and_sync(self):
+        from sqlalchemy import select
+
+        from app.db import SessionLocal
+        from app.models import AuditLog
+
+        path = "/admin/edge-config"
+        operator, operator_auth = self.create_operator(self.create_area()["id"])
+        self.request("GET", path, 401, headers=self.edge)
+        self.request("GET", path, 403, headers=operator_auth)
+        self.request("PATCH", path, 403, headers=operator_auth, json={"detection": {"confidence_threshold": 0.7}})
+        initial = self.request("GET", path).json()
+        self.assertEqual(set(initial), {"version", "detection", "updated_at"})
+        for invalid in (
+            {"retention_days": 10},
+            {"detection": {"confidence_threshold": 1.01}},
+            {"detection": {"confidence_threshold": None}},
+            {"detection": {"cooldown_seconds": -1}},
+            {"detection": {"min_frames": 0}},
+            {"detection": {"min_frames": 1.5}},
+        ):
+            self.request("PATCH", path, 422, json=invalid)
+        self.assertEqual(self.request("PATCH", path, json={}).json(), initial)
+
+        old_edge = self.request("GET", "/edge/config", headers=self.edge)
+        update = {"detection": {"confidence_threshold": 0.73}}
+        saved = self.request("PATCH", path, json=update).json()
+        self.assertEqual(saved["version"], initial["version"] + 1)
+        self.assertEqual(saved["detection"], initial["detection"] | update["detection"])
+        self.assertNotEqual(saved["updated_at"], initial["updated_at"])
+        self.assertEqual(self.request("PATCH", path, json=update).json(), saved)
+        changed_heartbeat = self.request("POST", "/edge/heartbeat", headers=self.edge, json={
+            "config_version": initial["version"],
+        }).json()
+        self.assertTrue(changed_heartbeat["config_changed"])
+        self.assertEqual(changed_heartbeat["latest_config_version"], saved["version"])
+        edge = self.request("GET", "/edge/config", headers={**self.edge, "If-None-Match": old_edge.headers["etag"]})
+        self.assertEqual(edge.json()["detection"], saved["detection"])
+        self.request("GET", "/edge/config", 304, headers={**self.edge, "If-None-Match": edge.headers["etag"]})
+        with SessionLocal() as session:
+            audit = list(session.scalars(select(AuditLog).where(
+                AuditLog.action == "edge_config_updated", AuditLog.user_id == self.admin_id,
+            )))
+            self.assertEqual(len(audit), 1)
+            self.assertIn("confidence_threshold", audit[0].detail)
+        self.request("DELETE", f"/users/{operator['id']}", 204)
+
+    def test_parallel_edge_config_patches_preserve_other_fields(self):
+        path = "/admin/edge-config"
+        initial = self.request("GET", path).json()
+        updates = [{"cooldown_seconds": 9}, {"min_frames": 5}]
+
+        def patch_detection(update):
+            return self.request("PATCH", path, json={"detection": update}).json()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(patch_detection, updates))
+        self.assertEqual(sorted(result["version"] for result in results), [initial["version"] + 1, initial["version"] + 2])
+        self.assertEqual(self.request("GET", path).json()["detection"], initial["detection"] | updates[0] | updates[1])
+
+    def test_shared_edge_status_visibility_and_sync(self):
+        from datetime import timedelta
+
+        from app.config import get_settings
+        from app.db import SessionLocal
+        from app.models import EdgeHeartbeat
+        from app.util import utcnow
+
+        path = "/edge-status"
+        with SessionLocal.begin() as session:
+            heartbeat = session.get(EdgeHeartbeat, 1)
+            if heartbeat is not None:
+                session.delete(heartbeat)
+        area = self.create_area()
+        other_area = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        _, operator = self.create_operator(area["id"])
+        self.request("GET", path, 401, headers=self.edge)
+        empty = self.request("GET", path, headers=operator).json()
+        self.assertEqual(empty, {"online": False, "last_heartbeat": None, "uptime_seconds": None, "cameras": []})
+        initial = self.request("GET", path).json()
+        version = initial["configuration"]["server_version"]
+        self.assertEqual(initial["configuration"]["sync_status"], "unknown")
+        self.assertIsNone(initial["configuration"]["device_version"])
+        camera = self.create_camera(area["id"])
+        other_camera = self.create_camera(other_area["id"])
+        version += 2
+        camera_flags = [{"camera_id": row["id"], "streaming": True} for row in (camera, other_camera)]
+
+        def beat(config_version, uptime=None):
+            self.request("POST", "/edge/heartbeat", headers=self.edge, json={
+                "config_version": config_version, "uptime_seconds": uptime, "cameras": camera_flags,
+            })
+            return self.request("GET", path).json()
+
+        missing_version = beat(None)
+        self.assertTrue(missing_version["online"])
+        self.assertIsNone(missing_version["uptime_seconds"])
+        self.assertEqual(missing_version["configuration"]["sync_status"], "unknown")
+        self.assertEqual(beat(0)["configuration"]["sync_status"], "unknown")
+        pending = beat(version - 1, 120)
+        self.assertEqual(pending["configuration"]["sync_status"], "pending")
+        self.assertEqual(pending["configuration"]["device_version"], version - 1)
+        self.assertEqual(pending["uptime_seconds"], 120)
+        synced = beat(version, 150)
+        self.assertEqual(synced["configuration"]["sync_status"], "in_sync")
+        self.assertTrue({camera["id"], other_camera["id"]} <= {row["camera_id"] for row in synced["cameras"]})
+        visible = self.request("GET", path, headers=operator).json()
+        self.assertNotIn("configuration", visible)
+        self.assertEqual(visible["cameras"], [{
+            "camera_id": camera["id"], "area_id": area["id"], "name": camera["name"], "streaming": True,
+        }])
+        self.assertTrue(self.request("GET", f"/areas/{area['id']}/status", headers=operator).json()["edge_online"])
+
+        with SessionLocal.begin() as session:
+            session.get(EdgeHeartbeat, 1).received_at = utcnow() - timedelta(
+                seconds=get_settings().edge_offline_after_seconds + 1,
+            )
+        offline = self.request("GET", path).json()
+        self.assertFalse(offline["online"])
+        self.assertIsNone(offline["uptime_seconds"])
+        self.assertIsNotNone(offline["last_heartbeat"])
+        self.assertTrue(all(row["streaming"] is None for row in offline["cameras"]))
+        self.assertEqual(offline["configuration"]["sync_status"], "offline")
+
     def test_clip_filter_and_concurrent_media_retries(self):
         area = self.create_area()
         camera = self.create_camera(area["id"])
