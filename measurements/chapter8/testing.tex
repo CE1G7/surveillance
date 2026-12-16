@@ -1,15 +1,19 @@
 \chapter{Testing}\label{ch:testing}
 
 This chapter specifies how each mandatory requirement of \autoref{ch:system-requirements} will be verified.
-Every verification case is defined completely, giving its method, level, preconditions, stimulus, procedure, measurand, pass criterion and evidence artefact, whereas no case is executed here and no result is reported.
-Execution follows once the prototype build is stable on the target hardware, so each case carries the status \emph{specified}, \emph{blocked} or \emph{external}, and no requirement is recorded as satisfied.
+Each case is defined in full: method, level, preconditions, stimulus, procedure, measurand, pass criterion and evidence artefact.
+None of them has been run.
+Execution waits on a prototype build that is stable on the target hardware, so every case carries one of three statuses, \emph{specified}, \emph{blocked} or \emph{external}, and no requirement appears here as satisfied.
 
-Verification checks whether the system was built to its stated requirements, whereas validation assesses whether it is the right system for the stakeholders' need, following the distinction drawn in \autoref{sec:verification-validation}.
-This chapter addresses verification alone.
-Quantitative proof-of-concept measurements taken during design are reported in \autoref{sec:poc-results}; they informed the design and are cited here only as the basis of a pass criterion or as a recorded risk, never as verification evidence against the final build.
+Verification asks whether the system was built to its stated requirements.
+Validation asks the different question of whether it is the right system for the stakeholders' need, and \autoref{sec:verification-validation} draws that line.
+Only the first question belongs here.
+The proof-of-concept measurements taken during design sit in \autoref{sec:poc-results}; they shaped the design, and this chapter draws on them in two ways only, as the basis of a pass criterion or as a risk worth recording.
+They are not evidence against the final build.
 
-Acceptance criteria for the five core verification areas are already fixed in \autoref{sec:requirements:acceptance}.
-Where a case falls within one of those areas, this chapter cites that section instead of restating or refining its criteria, so that each criterion is governed by a single statement.
+Five core verification areas already have their acceptance criteria fixed in \autoref{sec:requirements:acceptance}.
+A case falling inside one of them cites that section instead of restating or refining what it says.
+One criterion, one place.
 
 \section{Method Vocabulary, Levels and Conventions}\label{sec:testing:conventions}
 
@@ -80,9 +84,10 @@ Three statuses are used:
 
 \section{Verification Matrix}\label{sec:testing:matrix}
 
-Methods are abbreviated in \autoref{tab:testing:matrix} as \textbf{I} for inspection, \textbf{A} for analysis, \textbf{D} for demonstration and \textbf{T} for test.
-A composite entry such as \textbf{D + I} requires both activities.
-The matrix carries traceability alone: the pass criterion, preconditions, stimulus, procedure, measurand and evidence artefact for every case are given in \autoref{sec:testing:functional}, \autoref{sec:testing:security} and \autoref{sec:testing:quality}, and are not repeated here, so that no abbreviated copy can drift out of step with the specification it summarises.
+\autoref{tab:testing:matrix} abbreviates the methods: \textbf{I} for inspection, \textbf{A} for analysis, \textbf{D} for demonstration, \textbf{T} for test.
+A composite entry such as \textbf{D + I} calls for both activities, not either one of them.
+The matrix carries traceability and nothing else.
+Preconditions, stimulus, procedure, measurand, pass criterion and evidence artefact live in \autoref{sec:testing:functional}, \autoref{sec:testing:security} and \autoref{sec:testing:quality}, and are deliberately not repeated here: a summary kept in two places drifts apart sooner or later.
 
 \begingroup
 \small
@@ -162,8 +167,8 @@ presences of at least five seconds that produce at least one event, and the numb
 in annotated person-free intervals. \emph{Pass criterion:} every annotated presence of at least five
 seconds on each camera produces at least one event, and no camera worker is inactive for longer than
 1.5\,s. \emph{Evidence:} ground-truth annotation file, event export and pipeline log.
-Detections during person-free intervals are reported as the false-positive rate in
-\autoref{sec:testing:detection-evaluation} and are not a pass gate here.
+Detections falling in person-free intervals count towards the false-positive rate in
+\autoref{sec:testing:detection-evaluation}. They are not a pass gate here.
 
 \item[VT-02.1 (FR-02): Continuity of local recording.]
 \emph{Method:} Test, subsystem level. \emph{Preconditions:} both cameras enabled; local storage below
@@ -174,9 +179,9 @@ wall-clock coverage against the run interval. \emph{Measurand:} seconds of missi
 camera and the longest single gap. \emph{Pass criterion:} zero seconds missing, apart from a
 segment-rollover tolerance agreed by the group and documented with the result. \emph{Evidence:}
 segment inventory with timestamps and durations, and the coverage calculation.
-The requirement states continuity without stating a tolerance, so the tolerance is a group decision
-rather than a figure derived from the requirement; this is recorded in
-\autoref{sec:testing:unverifiable}.
+The requirement asks for continuity and names no tolerance, which makes the tolerance a group
+decision and not something derivable from the requirement itself.
+\autoref{sec:testing:unverifiable} records that.
 
 \item[VT-02.2 (FR-02): Recording quality.]
 \emph{Method:} Inspection, element level. Execution is unnecessary: the recorded files and the
@@ -214,9 +219,9 @@ presences entirely outside the area, and entries inside the area producing no ev
 \emph{Pass criterion:} zero events from presences entirely outside the restricted area, and at least
 one event for every annotated entry of at least five seconds inside it. \emph{Evidence:} annotation
 file, event export with zone attribution and the matching table.
-The case cannot be executed against the current build: the edge device emits every event with a null
-zone and performs no zone test, so no event can be attributed to a restricted area. FR-04 is
-therefore not implemented rather than merely unverified; see \autoref{sec:testing:unverifiable}.
+Against the current build this case cannot run at all. The edge device emits every event with a null
+zone and performs no zone test, which leaves nothing to attribute to a restricted area. FR-04 is not
+merely unverified; it is not implemented. \autoref{sec:testing:unverifiable} takes this up.
 
 \item[VT-05.1 (FR-05): Event identity and record completeness.]
 \emph{Method:} Test, system level. \emph{Preconditions:} a populated event store holding at least two
@@ -262,9 +267,9 @@ signed-URL lifetime has elapsed, and again after twenty-four hours, hashing each
 \emph{Measurand:} resolution success and file hash at each of the three times. \emph{Pass criterion:}
 the media resolve successfully at all three times with identical hashes. \emph{Evidence:} resolution
 log and hash table.
-Evidence is served through deliberately short-lived signed URLs, so a stable media reference is
-interpreted as a stable event-to-media association that can be re-resolved, not as a stable URL
-string. The interpretation is recorded in \autoref{sec:testing:unverifiable}.
+Signed URLs for evidence are short-lived on purpose. A stable media reference is therefore read here
+as a stable event-to-media association that can be resolved again, not as a URL string that keeps
+working. \autoref{sec:testing:unverifiable} records the reading and why it was needed.
 
 \item[VT-08.1 (FR-08): Mode transition and restoration.]
 \emph{Method:} Demonstration, system level. Qualitative conformance is sufficient here; the
@@ -273,7 +278,7 @@ the phone-relayed drone stream. \emph{Procedure:} observe the pipeline's operati
 continuity of both fixed-camera workers across each transition. \emph{Pass criterion:} drone-priority
 mode engages on stream start and normal mode is restored on stream stop, with neither fixed-camera
 worker stopping. \emph{Evidence:} screen or log recording of both transitions.
-Continuous flight is not required; replayed drone video is acceptable and is recorded as such.
+Continuous flight is not required. Replayed drone video will do, and the result says which was used.
 
 \item[VT-08.2 (FR-08): Person detection in drone footage.]
 \emph{Method:} Test, system level. \emph{Preconditions:} detector weights, confidence threshold and
@@ -299,8 +304,8 @@ identifiers. \emph{Measurand:} events present in the cloud; snapshot and clip ha
 objects with no corresponding event. \emph{Pass criterion:} every edge event is present in the cloud
 with matching snapshot and clip hashes, and no orphaned media objects exist. \emph{Evidence:} hash
 tables from both sides and the reconciliation output.
-The protection of this transfer is verified by VT-S01.2; this case verifies delivery and association
-only. The overlap is deliberate and is recorded in \autoref{sec:testing:coverage}.
+Protection of the transfer belongs to VT-S01.2. This case asks only whether the data arrived and
+stayed associated. The overlap is deliberate; \autoref{sec:testing:coverage} says why it was kept.
 
 \item[VT-10.1 (FR-10): Offline indication.]
 \emph{Method:} Test, system level, by fault injection. \emph{Stimulus:} disconnect the edge device's
@@ -308,7 +313,7 @@ internet access. \emph{Measurand:} elapsed time from disconnection until the das
 the site edge device is offline. \emph{Pass criterion:} as fixed in
 \autoref{sec:requirements:acceptance}. \emph{Evidence:} timestamped dashboard capture and the outage
 log.
-The timing of this indication is bounded by configuration rather than by the test; see
+What bounds the timing of this indication is the configuration, not the test. See
 \autoref{sec:testing:unverifiable}.
 
 \item[VT-10.2 (FR-10): Local continuity during disconnection.]
@@ -562,35 +567,40 @@ reconciliation table.
 
 \section{Requirements Not Verifiable as Written}\label{sec:testing:unverifiable}
 
-Specifying the verification activities exposed six requirements that no test can currently decide, alongside one configured bound that constrains a requirement outside the coverage of this chapter.
-Identifying them is itself a result of this work, so each is recorded below rather than resolved by inventing a threshold or by weakening a criterion:
+Writing the cases out turned up six requirements that no test can currently decide, plus one configured bound that constrains a requirement this chapter does not otherwise cover.
+That is a result in its own right.
+Each is recorded below as it stands; none has been patched over by inventing a threshold or softening a criterion:
 
 \begin{itemize}
-    \item \textbf{FR-04 is not implemented.} The edge application emits every event with a null zone and performs no zone test, as its own source comment states.
-    No event can therefore be attributed to a restricted area, and the claim that intrusion events arise only from persons inside one cannot be satisfied by any configuration of VT-04.
-    This is an implementation gap rather than a verification gap, so VT-04 is specified in full and held in \emph{blocked} status, ready to be executed unchanged once zone evaluation exists.
+    \item \textbf{FR-04 is not implemented.} The edge application emits every event with a null zone and runs no zone test at all; its own source comment says as much.
+    Nothing can therefore be attributed to a restricted area, and no configuration of VT-04 will make the claim come out true that intrusion events arise only from persons inside one.
+    The gap is in the implementation, not in the verification.
+    VT-04 is specified in full and parked at \emph{blocked}, ready to run unchanged the day zone evaluation exists.
 
-    \item \textbf{FR-03 is verifiable only in part.} Configuring a restricted area and delivering it to the edge device are verifiable today and are covered by VT-03.
-    The further claim that detection uses the updated area depends on the same missing zone evaluation, and is therefore blocked alongside FR-04.
+    \item \textbf{FR-03 is verifiable only in part.} Configuring a restricted area and getting it to the edge device can both be checked today, and VT-03 does exactly that.
+    What cannot be checked is the further claim that detection then uses the updated area: it rests on the same missing zone evaluation, and is blocked alongside FR-04.
 
     \item \textbf{FR-05 requires a model identifier that the event schema does not carry.} The stored event record carries a configuration version, which identifies the delivered edge configuration rather than the detector weights that produced the detection.
-    Two runs with different weights under one configuration version are consequently indistinguishable in the record.
-    Either the requirement or the schema must change; until then, VT-05.1 verifies the fields that do exist and reports this one as absent.
+    Two runs with different weights under one configuration version therefore look identical in the record.
+    Either the requirement moves or the schema does.
+    Until that is settled, VT-05.1 verifies the fields that exist and reports this one as absent.
 
-    \item \textbf{FR-07 does not define a stable media reference.} Evidence is served through deliberately short-lived signed URLs, so no URL is stable by design.
-    VT-07.2 therefore adopts the interpretation that the event-to-media association must remain re-resolvable, which is falsifiable, whereas the group should confirm that this is what the requirement intends.
+    \item \textbf{FR-07 does not define a stable media reference.} Evidence is served through signed URLs that are deliberately short-lived, so by design no URL stays valid.
+    VT-07.2 reads the requirement as demanding that the event-to-media association stay re-resolvable, which at least is falsifiable.
+    The group should confirm that this is what was meant.
 
-    \item \textbf{FR-02 states continuity without a tolerance.} Taken literally, any segment boundary fails the requirement.
-    VT-02.1 accordingly sets the criterion at zero missing seconds apart from a rollover tolerance to be agreed, rather than selecting a figure here.
+    \item \textbf{FR-02 states continuity without a tolerance.} Read literally, every segment boundary fails it.
+    VT-02.1 sets the criterion at zero missing seconds apart from a rollover tolerance still to be agreed, instead of picking a convenient figure here.
 
     \item \textbf{SEC-01 cannot be verified from a development machine.} Local development runs over plain HTTP on the loopback interface, so any transport protection exists only on the deployed instances.
-    The method is therefore inspection of the deployed configuration, and the owner is whoever holds that access, which is why VT-S01.1 and VT-S01.2 are held in \emph{external} status.
-    VT-S01.3, which inspects the edge client's certificate verification, can be performed from the repository and is specified in the normal way.
+    That makes the method an inspection of the deployed configuration, carried out by whoever holds that access, and it is why VT-S01.1 and VT-S01.2 sit at \emph{external}.
+    VT-S01.3 is the exception: it inspects the edge client's certificate verification, can be done from the repository, and is specified in the normal way.
 
     \item \textbf{The timeliness of the offline indication is bounded by configuration rather than by the test.} The edge device emits a heartbeat every 30\,s, the backend treats the device as offline only after 90\,s without one, and the dashboard polls area status every 5\,s.
-    A disconnection occurring immediately after a heartbeat is therefore not shown for approximately 95\,s in the worst case.
-    This figure is a property of the configured values, obtained by inspection of the source rather than by measurement, and it determines in advance whether any requirement placing a bound below it can pass.
-    VT-10.1 will measure the interval actually achieved, whereas the configuration, rather than the test, is what would have to change.
+    Add those up and a disconnection landing just after a heartbeat stays hidden for roughly 95\,s in the worst case.
+    The figure comes from the configured values, read off the source rather than measured, and it settles in advance whether any requirement with a tighter bound can pass.
+    VT-10.1 will measure what is actually achieved.
+    If the number disappoints, it is the configuration that has to move, not the test.
 \end{itemize}
 
 \section{Coverage and Known Gaps}\label{sec:testing:coverage}
@@ -598,20 +608,21 @@ Identifying them is itself a result of this work, so each is recorded below rath
 Thirty-eight cases cover the twelve functional, nine security and three quality requirements specified in this chapter.
 Requirements consolidated from several entries of the earlier candidate register are decomposed so that each case carries exactly one pass criterion: FR-02, FR-05, FR-07 and FR-11 into two cases each, FR-08, FR-10, SEC-01 and SEC-03 into three each, and SEC-07 into two.
 
-Two overlaps between cases are deliberate and are recorded rather than removed.
-The protection of edge-to-cloud delivery is verified by VT-S01.2 under SEC-01, whereas VT-09 under FR-09 verifies delivery and association alone.
-Clock synchronisation is verified by VT-05.2 under FR-05 and is additionally a precondition of VT-Q02 under QR-02.
+Two overlaps are deliberate, and are recorded here instead of being tidied away.
+VT-S01.2 under SEC-01 verifies that edge-to-cloud delivery is protected; VT-09 under FR-09 verifies only that the delivery happens and that the association holds.
+The second overlap is clock synchronisation: VT-05.2 verifies it under FR-05, and VT-Q02 leans on it as a precondition under QR-02.
 
-Five quality requirements added to the register after the structure of this chapter was fixed, QR-04 to QR-08, are not yet covered.
-They restate in quantified form claims that FR-08 and FR-10 already carry, so whether they take their own cases or are verified through the existing ones, with traceability recorded to both, is a scoping decision for the group.
-Until that decision is taken, their coverage remains open and is reported here as such.
+QR-04 to QR-08 are not covered.
+These five quality requirements reached the register after the structure of this chapter was fixed, and they restate in quantified form claims that FR-08 and FR-10 already carry.
+Whether they take cases of their own or are verified through the existing ones, with traceability recorded both ways, is a scoping decision for the group.
+It has not been taken, so their coverage stays open and is reported as open.
 
 \section{Detection Performance Evaluation}\label{sec:testing:detection-evaluation}
 
 % Retains the evaluation commitment from original register ID QR-10.
-Detection performance is reported separately for fixed-camera and drone footage, including false positives and missed detections.
-Precision and recall are recorded together with the input footage, scenario conditions, confidence threshold and operating mode, following \autoref{ch:methodology}.
-Measurements are repeated across runs, and observed results are distinguished throughout from the provisional targets against which they are compared.
+Detection performance is reported separately for fixed-camera and for drone footage, false positives and missed detections included.
+Precision and recall go down together with the input footage, the scenario conditions, the confidence threshold and the operating mode, following \autoref{ch:methodology}.
+Runs are repeated, and observed results are kept distinct throughout from the provisional targets against which they are compared.
 
-This evaluation characterises detector performance rather than deciding a single requirement.
-It is therefore reported here alongside the verification cases that depend on it, namely VT-01, VT-04 and VT-08.2, rather than as a row of \autoref{tab:testing:matrix}.
+None of this decides a single requirement; it characterises the detector.
+That is why it sits here, next to the three cases that depend on it, VT-01, VT-04 and VT-08.2, and not as a row of \autoref{tab:testing:matrix}.
