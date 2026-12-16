@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { mediaUrl } from "../../api/client";
 import { getEvent } from "../../api/events";
 import type { ApiEvent } from "../../api/types";
+import { useConfirm } from "../../hooks/useConfirm";
 import { DELIVERY_BUDGET_SECONDS, deliverySeconds, messageOf } from "../../utils/formatting";
 import { DetailRow } from "../common/Panel";
 import { Snapshot } from "../common/Snapshot";
@@ -13,6 +14,7 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge }: {
   onAcknowledge: (id: string, acknowledged: boolean) => Promise<ApiEvent>;
 }) {
   const { id } = event;
+  const confirm = useConfirm();
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const downloadRequest = useRef<AbortController>();
@@ -86,6 +88,11 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge }: {
   }
 
   async function toggle() {
+    if (current.starred && !await confirm({
+      title: "Mark event as new?",
+      message: `This event from ${cameraName} will appear as unacknowledged for all operators.`,
+      confirmLabel: "Mark as new",
+    })) return;
     setBusy(true);
     setActionError("");
     try {

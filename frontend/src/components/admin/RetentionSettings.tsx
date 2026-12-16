@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { getRetention, updateRetention } from "../../api/retention";
+import { useConfirm } from "../../hooks/useConfirm";
 import { messageOf } from "../../utils/formatting";
 
 export function RetentionSettings({ busy, onBusyChange, onDirtyChange }: {
@@ -12,6 +13,7 @@ export function RetentionSettings({ busy, onBusyChange, onDirtyChange }: {
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const confirm = useConfirm();
 
   useEffect(() => {
     const request = new AbortController();
@@ -36,10 +38,13 @@ export function RetentionSettings({ busy, onBusyChange, onDirtyChange }: {
     event.preventDefault();
     const days = Number(draft);
     if (busy || saved === undefined || days === saved) return;
-    if (days < saved && !window.confirm(
-      `Reduce retention from ${saved} to ${days} days? The next cleanup will permanently delete evidence ` +
-      `at least ${days} day${days === 1 ? "" : "s"} old, including starred events. This cannot be undone.`
-    )) return;
+    if (days < saved && !await confirm({
+      title: "Reduce retention period?",
+      message: `Reducing retention from ${saved} to ${days} day${days === 1 ? "" : "s"} will permanently delete ` +
+        "expired evidence at the next cleanup, including acknowledged events.",
+      confirmLabel: "Reduce retention",
+      variant: "danger",
+    })) return;
     onBusyChange(true);
     setError("");
     try {
@@ -67,7 +72,7 @@ export function RetentionSettings({ busy, onBusyChange, onDirtyChange }: {
               <span className="muted">Enter 1–365 days, measured from detection. The default is 7 days.</span>
             </label>
             <div>Hourly cleanup permanently deletes expired event records, snapshots and clips across all cameras.
-              This includes existing and starred events.</div>
+              This includes existing and acknowledged events.</div>
             <div className="admin-actions">
               <button type="button" disabled={Number(draft) === saved} onClick={() => edit(String(saved))}>Reset</button>
               <button type="submit" className="primary" disabled={Number(draft) === saved}>

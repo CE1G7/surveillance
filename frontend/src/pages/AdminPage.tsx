@@ -9,6 +9,7 @@ import { EdgeSettings } from "../components/admin/EdgeSettings";
 import { RetentionSettings } from "../components/admin/RetentionSettings";
 import { UserForm } from "../components/admin/UserForm";
 import { PageHeader, type PageLink } from "../components/common/PageHeader";
+import { discardChanges, useConfirm } from "../hooks/useConfirm";
 import { messageOf } from "../utils/formatting";
 import "../styles/admin.css";
 
@@ -37,7 +38,7 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const confirm = useConfirm();
   const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
@@ -73,13 +74,12 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
     setDirty(false);
     setActionError("");
     setNotice("");
-    setConfirmDelete(false);
     setFormVersion((value) => value + 1);
   }
 
-  function navigate(nextSection: AdminSection, nextSelection: Selection | null) {
+  async function navigate(nextSection: AdminSection, nextSelection: Selection | null) {
     if (busy || (section === nextSection && selection === nextSelection)) return;
-    if (dirty && !window.confirm("Discard your unsaved changes?")) return;
+    if (dirty && !await confirm(discardChanges)) return;
     setSection(nextSection);
     select(nextSelection);
   }
@@ -98,7 +98,6 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
       setActionError(messageOf(failure));
     } finally {
       setBusy(false);
-      setConfirmDelete(false);
     }
   }
 
@@ -106,10 +105,18 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
   const isCatalog = needsCatalog && section !== "audit";
   const items = isCatalog ? catalog?.[section] : undefined;
   const selected = items?.find((item) => item.id === selection);
-  const editable = { busy: busy || confirmDelete, onDirty: () => setDirty(true) };
+  const editable = { busy, onDirty: () => setDirty(true) };
 
-  function remove() {
+  async function remove() {
     if (!selected || !isCatalog) return;
+    const label = `Delete ${entity[section]}`;
+    const account = "email" in selected ? ` (${selected.email})` : "";
+    if (!await confirm({
+      title: `${label}?`,
+      message: `Delete “${selected.name}”${account}? This cannot be undone.`,
+      confirmLabel: label,
+      variant: "danger",
+    })) return;
     const id = selected.id;
     void mutate(async () => {
       await deleteEntry(section, id);
@@ -203,21 +210,9 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
                   {actionError && <p className="error" role="alert">{actionError}</p>}
                   {selected && !(section === "users" && selected.id === user.id) && (
                     <div className="admin-delete">
-                      {confirmDelete ? (
-                        <>
-                          <p>Delete {selected.name}? This cannot be undone.</p>
-                          <div className="admin-actions">
-                            <button type="button" className="danger" disabled={busy} onClick={remove}>
-                              {busy ? "Deleting…" : "Confirm delete"}
-                            </button>
-                            <button type="button" disabled={busy} onClick={() => setConfirmDelete(false)}>Cancel</button>
-                          </div>
-                        </>
-                      ) : (
-                        <button type="button" className="danger" disabled={busy} onClick={() => setConfirmDelete(true)}>
-                          Delete {entity[section]}
-                        </button>
-                      )}
+                      <button type="button" className="danger" disabled={busy} onClick={remove}>
+                        Delete {entity[section]}
+                      </button>
                     </div>
                   )}
                 </>

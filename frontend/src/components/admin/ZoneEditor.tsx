@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { getLatestClip } from "../../api/events";
 import { mediaUrl } from "../../api/client";
 import type { ApiEvent, Zone } from "../../api/types";
+import { useConfirm } from "../../hooks/useConfirm";
 import { messageOf } from "../../utils/formatting";
 
 type Point = Zone["polygon"][number];
@@ -34,6 +35,7 @@ export function ZoneEditor({ cameraId, zones, onChange, disabled }: {
   const [imageStatus, setImageStatus] = useState<"loading" | "ready" | "error">("loading");
   const frame = useRef<HTMLDivElement>(null);
   const zone = zones[selected];
+  const confirm = useConfirm();
 
   useEffect(() => {
     if (cameraId === undefined) return;
@@ -73,7 +75,13 @@ export function ZoneEditor({ cameraId, zones, onChange, disabled }: {
     selectZone(zones.length);
   }
 
-  function removeZone() {
+  async function removeZone() {
+    if (!await confirm({
+      title: "Remove detection zone?",
+      message: `Remove “${zone.name.trim() || "Untitled zone"}” and all its points? Save the camera to apply this change.`,
+      confirmLabel: "Remove zone",
+      variant: "danger",
+    })) return;
     onChange(zones.filter((_, index) => index !== selected));
     selectZone(Math.max(0, Math.min(selected, zones.length - 2)));
   }
