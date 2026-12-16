@@ -137,8 +137,12 @@ without changing the status creates no additional entry.
 | Method | Endpoint |
 | --- | --- |
 | `GET` | `/api/v1/media/streams/{id}` | Returns `404` for disabled cameras; recorded media remains available |
-| `GET` | `/api/v1/media/clips/{id}` |
+| `GET` | `/api/v1/media/clips/{id}?token=…` |
 | `GET` | `/api/v1/media/snapshots/{id}` |
+
+Append `&download=true` to the signed clip URL to download the original MP4 as
+`camera-{camera_id}_YYYY-MM-DD_HH-MM-SS.mp4` (UTC detection time). The audit log
+records the download request as `clip_downloaded` instead of `clip_viewed`.
 
 ## Edge
 

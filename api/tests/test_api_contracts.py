@@ -326,6 +326,45 @@ class ApiContracts(unittest.TestCase):
                          str(newer_id))
         self.request("DELETE", f"/cameras/{camera['id']}", 409)
 
+    def test_clip_download(self):
+        from app.serializers import media_url
+
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, auth = self.create_operator(area["id"])
+        event_id = uuid4()
+        self.ingest(event_id, camera["id"])
+        clip = b"original clip"
+        self.request("PUT", f"/edge/events/{event_id}/clip", content=clip,
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        url = self.request("GET", f"/events/{event_id}", headers=auth).json()["clip_url"]
+        download = f"{url}&download=true"
+        response = self.client.get(download)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, clip)
+        self.assertEqual(response.headers["content-disposition"],
+                         f'attachment; filename="camera-{camera["id"]}_2026-12-01_10-00-00.mp4"')
+        resumed = self.client.get(download, headers={"Range": "bytes=3-"})
+        self.assertEqual(resumed.status_code, 206)
+        self.assertEqual(resumed.content, clip[3:])
+        playback = self.client.get(url)
+        self.assertEqual(playback.content, clip)
+        self.assertNotIn("content-disposition", playback.headers)
+
+        other = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        hidden = uuid4()
+        self.ingest(hidden, self.create_camera(other["id"])["id"])
+        self.request("PUT", f"/edge/events/{hidden}/clip", content=clip,
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        forbidden = media_url("clip", hidden, operator["id"])
+        self.assertEqual(self.client.get(f"{forbidden}&download=true").status_code, 404)
+        self.request("GET", f"/media/clips/{event_id}?download=true", 401)
+
+        logs = self.request("GET", "/admin/audit-logs", params={"user_id": operator["id"]}).json()["items"]
+        self.assertEqual([entry["action"] for entry in logs], ["clip_viewed", "clip_downloaded"])
+        self.assertEqual(logs[1]["area_id"], area["id"])
+        self.assertEqual(logs[1]["detail"], f"event {event_id}, camera {camera['id']}")
+
     def test_event_acknowledgement_audit(self):
         area = self.create_area()
         camera = self.create_camera(area["id"])

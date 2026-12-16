@@ -15,6 +15,9 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge }: {
   const { id } = event;
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
+  const downloadRequest = useRef<AbortController>();
+  const [preparingDownload, setPreparingDownload] = useState(false);
+  const [downloadError, setDownloadError] = useState("");
   const [fresh, setFresh] = useState<ApiEvent>();
   const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -30,6 +33,7 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge }: {
     element.showModal();
     closeButton.current?.focus();
     return () => {
+      downloadRequest.current?.abort();
       element.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
     };
@@ -56,6 +60,29 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge }: {
     setFailedVideo(undefined);
     setLoading(true);
     setAttempt((value) => value + 1);
+  }
+
+  async function downloadClip() {
+    const request = new AbortController();
+    downloadRequest.current = request;
+    setPreparingDownload(true);
+    setDownloadError("");
+    try {
+      // Refresh the signed link without replacing the video currently playing.
+      const { clip_url } = await getEvent(id, request.signal);
+      if (request.signal.aborted) return;
+      if (!clip_url) throw new Error("The clip is no longer available.");
+      const url = new URL(mediaUrl(clip_url), window.location.href);
+      url.searchParams.set("download", "true");
+      const link = document.createElement("a");
+      link.href = url.href;
+      link.download = "";
+      link.click();
+    } catch (failure) {
+      if (!request.signal.aborted) setDownloadError(messageOf(failure));
+    } finally {
+      if (!request.signal.aborted) setPreparingDownload(false);
+    }
   }
 
   async function toggle() {
@@ -101,6 +128,12 @@ export function EventDetail({ event, cameraName, onClose, onAcknowledge }: {
             {current.starred ? "Mark as new" : "Acknowledge"}
           </button>
           {actionError && <p className="error" role="alert">{actionError}</p>}
+          {current.clip_url && (
+            <button type="button" disabled={preparingDownload} onClick={downloadClip}>
+              {preparingDownload ? "Preparing download…" : "Download clip"}
+            </button>
+          )}
+          {downloadError && <p className="error" role="alert">Could not start download: {downloadError}</p>}
           {(loadError || (failedVideo && failedVideo === current.clip_url)) && (
             <p className="error" role="alert">{loadError || "The clip could not be played."}</p>
           )}
