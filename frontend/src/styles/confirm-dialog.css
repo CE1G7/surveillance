@@ -1,0 +1,18 @@
+.confirm-dialog {
+  box-sizing: border-box;
+  width: min(30rem, calc(100% - 2 * var(--gutter)));
+  padding: 0;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 40%);
+}
+
+.confirm-dialog::backdrop { background: rgb(5 8 12 / 72%); }
+.confirm-content { padding: 20px; overflow-wrap: anywhere; }
+.confirm-content h2 { font-size: 1.15rem; }
+.confirm-content p { margin: 8px 0 20px; color: var(--muted); }
+.confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.confirm-actions .danger { color: white; border-color: #db6565; background: #a52e38; }
+.confirm-actions .danger:hover:not(:disabled) { background: #bd3641; }

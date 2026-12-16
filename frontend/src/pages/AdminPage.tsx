@@ -6,15 +6,19 @@ import { AreaForm } from "../components/admin/AreaForm";
 import { AuditLog } from "../components/admin/AuditLog";
 import { CameraForm } from "../components/admin/CameraForm";
 import { EdgeSettings } from "../components/admin/EdgeSettings";
+import { RetentionSettings } from "../components/admin/RetentionSettings";
 import { UserForm } from "../components/admin/UserForm";
 import { PageHeader, type PageLink } from "../components/common/PageHeader";
+import { discardChanges, useConfirm } from "../hooks/useConfirm";
 import { messageOf } from "../utils/formatting";
 import "../styles/admin.css";
 
-const sections = { users: "Users", areas: "Areas", cameras: "Cameras", edge: "Edge settings", audit: "Audit logs" };
+const sections = {
+  users: "Users", areas: "Areas", cameras: "Cameras", edge: "Edge settings", retention: "Retention", audit: "Audit logs",
+};
 const entity = { users: "user", areas: "area", cameras: "camera" };
-type AdminSection = Section | "edge" | "audit";
-const sectionKeys: AdminSection[] = ["users", "areas", "cameras", "edge", "audit"];
+type AdminSection = keyof typeof sections;
+const sectionKeys = Object.keys(sections) as AdminSection[];
 type Catalog = { users: User[]; areas: Area[]; cameras: Camera[] };
 type Selection = number | "new";
 type Mutation = (selection: Selection) => Promise<{ id: Selection | null; update: (catalog: Catalog) => Catalog }>;
@@ -34,7 +38,7 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const confirm = useConfirm();
   const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
@@ -70,13 +74,12 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
     setDirty(false);
     setActionError("");
     setNotice("");
-    setConfirmDelete(false);
     setFormVersion((value) => value + 1);
   }
 
-  function navigate(nextSection: AdminSection, nextSelection: Selection | null) {
+  async function navigate(nextSection: AdminSection, nextSelection: Selection | null) {
     if (busy || (section === nextSection && selection === nextSelection)) return;
-    if (dirty && !window.confirm("Discard your unsaved changes?")) return;
+    if (dirty && !await confirm(discardChanges)) return;
     setSection(nextSection);
     select(nextSelection);
   }
@@ -95,17 +98,25 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
       setActionError(messageOf(failure));
     } finally {
       setBusy(false);
-      setConfirmDelete(false);
     }
   }
 
-  const isCatalog = section !== "edge" && section !== "audit";
+  const needsCatalog = section !== "edge" && section !== "retention";
+  const isCatalog = needsCatalog && section !== "audit";
   const items = isCatalog ? catalog?.[section] : undefined;
   const selected = items?.find((item) => item.id === selection);
-  const editable = { busy: busy || confirmDelete, onDirty: () => setDirty(true) };
+  const editable = { busy, onDirty: () => setDirty(true) };
 
-  function remove() {
+  async function remove() {
     if (!selected || !isCatalog) return;
+    const label = `Delete ${entity[section]}`;
+    const account = "email" in selected ? ` (${selected.email})` : "";
+    if (!await confirm({
+      title: `${label}?`,
+      message: `Delete “${selected.name}”${account}? This cannot be undone.`,
+      confirmLabel: label,
+      variant: "danger",
+    })) return;
     const id = selected.id;
     void mutate(async () => {
       await deleteEntry(section, id);
@@ -129,14 +140,15 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
           ))}
         </nav>
         {section === "edge" && <EdgeSettings busy={busy} onBusyChange={setBusy} onDirtyChange={setDirty} />}
-        {section !== "edge" && notice && <p className="ok" role="status">{notice}</p>}
-        {section !== "edge" && loadError && (
+        {section === "retention" && <RetentionSettings busy={busy} onBusyChange={setBusy} onDirtyChange={setDirty} />}
+        {needsCatalog && notice && <p className="ok" role="status">{notice}</p>}
+        {needsCatalog && loadError && (
           <div className="admin-actions">
             <p className="error" role="alert">Could not load administration data: {loadError}</p>
             <button type="button" onClick={() => { setLoadError(""); setAttempt((value) => value + 1); }}>Retry</button>
           </div>
         )}
-        {section !== "edge" && !catalog && !loadError && <p role="status">Loading administration data…</p>}
+        {needsCatalog && !catalog && !loadError && <p role="status">Loading administration data…</p>}
         {section === "audit" && catalog && <AuditLog users={catalog.users} areas={catalog.areas} />}
         {isCatalog && catalog && items && (
           <div className="admin-grid">
@@ -198,21 +210,9 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
                   {actionError && <p className="error" role="alert">{actionError}</p>}
                   {selected && !(section === "users" && selected.id === user.id) && (
                     <div className="admin-delete">
-                      {confirmDelete ? (
-                        <>
-                          <p>Delete {selected.name}? This cannot be undone.</p>
-                          <div className="admin-actions">
-                            <button type="button" className="danger" disabled={busy} onClick={remove}>
-                              {busy ? "Deleting…" : "Confirm delete"}
-                            </button>
-                            <button type="button" disabled={busy} onClick={() => setConfirmDelete(false)}>Cancel</button>
-                          </div>
-                        </>
-                      ) : (
-                        <button type="button" className="danger" disabled={busy} onClick={() => setConfirmDelete(true)}>
-                          Delete {entity[section]}
-                        </button>
-                      )}
+                      <button type="button" className="danger" disabled={busy} onClick={remove}>
+                        Delete {entity[section]}
+                      </button>
                     </div>
                   )}
                 </>

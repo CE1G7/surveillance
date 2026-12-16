@@ -61,10 +61,12 @@ class LocalStorage:
             raise
         return key, size
 
-    def delete(self, key: str) -> None:
+    def delete(self, key: str, *, raise_on_error: bool = False) -> None:
         try:
             self.path(key).unlink(missing_ok=True)
         except OSError:
+            if raise_on_error:
+                raise
             logger.exception("Could not remove unused media file %s", key)
 
 

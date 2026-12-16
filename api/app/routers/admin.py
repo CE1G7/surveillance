@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from app.deps import AdminUser, AuditDep, EdgeDep, LimitQ, PageQ, SessionDep
-from app.schemas import AdminEdgeConfig, AuditLogOut, EdgeConfigPatch, Page
+from app.schemas import AdminEdgeConfig, AuditLogOut, EdgeConfigPatch, Page, RetentionSettings
 from app.util import page_of
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -32,6 +32,23 @@ def audit_logs(
         user_id=user_id, action=action, since=from_, until=to,
     )
     return page_of(AuditLogOut, items, total, page, limit)
+
+
+@router.get("/retention", response_model=RetentionSettings)
+def get_retention(_: AdminUser, edge: EdgeDep):
+    return edge.get_config()
+
+
+@router.patch("/retention", response_model=RetentionSettings)
+def update_retention(body: RetentionSettings, admin: AdminUser, edge: EdgeDep, audit: AuditDep, session: SessionDep):
+    config = edge.get_config(lock="write")
+    previous = config.retention_days
+    if previous != body.retention_days:
+        config.retention_days = body.retention_days
+        config.version += 1
+        audit.record("retention_updated", user_id=admin.id, detail=f"{previous} to {config.retention_days} days")
+    session.commit()
+    return config
 
 
 @router.get("/edge-config", response_model=AdminEdgeConfig)

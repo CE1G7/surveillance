@@ -3,6 +3,7 @@ import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -98,6 +99,80 @@ class ApiContracts(unittest.TestCase):
             "camera_id": camera_id, "detected_at": "2026-12-01T10:00:00Z", "confidence": 0.8,
             "config_version": 0, "snapshot_base64": snapshot, **overrides,
         }).json()
+
+    def test_admin_retention(self):
+        path = "/admin/retention"
+        initial = self.request("GET", path).json()
+        self.assertEqual(initial, {"retention_days": 7})
+        _, operator = self.create_operator(self.create_area()["id"])
+        self.request("GET", path, 403, headers=operator)
+        self.request("PATCH", path, 403, headers=operator, json=initial)
+        for bad in (0, 366, 1.5, True, "7", None):
+            self.request("PATCH", path, 422, json={"retention_days": bad})
+        version = self.request("GET", "/admin/edge-config").json()["version"]
+        update = {"retention_days": 365}
+        self.addCleanup(self.request, "PATCH", path, json=initial)
+        for _ in range(2):
+            self.assertEqual(self.request("PATCH", path, json=update).json(), update)
+        self.assertEqual(self.request("GET", path).json(), update)
+        edge = self.request("GET", "/edge/config", headers=self.edge).json()
+        self.assertEqual(edge["retention_days"], 365)
+        self.assertEqual(edge["version"], version + 1)
+        logs = self.request("GET", "/admin/audit-logs", params={
+            "action": "retention_updated", "user_id": self.admin_id,
+        }).json()
+        self.assertEqual(logs["total"], 1)
+        self.assertIn("7 to 365", logs["items"][0]["detail"])
+
+    def test_retention_cleanup(self):
+        from sqlalchemy import func, select
+
+        from app.db import SessionLocal
+        from app.models import Event
+        from app.retention import RETENTION_LOCK, purge_batch
+        from app.storage import get_storage
+
+        now = datetime(2020, 1, 10, tzinfo=timezone.utc)
+        camera = self.create_camera(self.create_area()["id"])
+        expired, boundary, recent = uuid4(), uuid4(), uuid4()
+        for event_id, days in ((expired, 8), (boundary, 7), (recent, 6)):
+            self.ingest(event_id, camera["id"], detected_at=(now - timedelta(days=days)).isoformat(),
+                        snapshot=None if event_id == boundary else "Zmlyc3Q=")
+        self.request("PUT", f"/edge/events/{expired}/clip", content=b"clip",
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        storage = get_storage()
+        with SessionLocal.begin() as session:
+            old = session.get(Event, expired)
+            old.starred = True
+            files = [storage.path(old.snapshot_path), storage.path(old.clip_path)]
+            shared = session.get(Event, recent).snapshot_path
+            session.get(Event, boundary).snapshot_path = shared
+            session.scalar(select(func.pg_advisory_xact_lock(RETENTION_LOCK)))
+            self.assertIsNone(purge_batch(now))
+            self.assertTrue(all(path.exists() for path in files))
+
+        with patch("app.retention.BATCH_SIZE", 1), patch.object(Path, "unlink", side_effect=PermissionError), \
+                self.assertLogs("app.retention", level="ERROR"):
+            cursor = purge_batch(now)
+            self.assertIsNotNone(cursor)
+            purge_batch(now, cursor)
+        self.request("GET", f"/events/{expired}")
+        self.request("GET", f"/events/{boundary}", 404)
+        self.assertTrue(storage.path(shared).exists())
+        self.assertTrue(self.request("GET", "/admin/audit-logs?action=retention_cleanup_failed").json()["total"])
+
+        files[0].unlink()  # A retry must tolerate an already missing file.
+        purge_batch(now)
+        purge_batch(now)
+        self.request("GET", f"/events/{expired}", 404)
+        self.assertFalse(any(path.exists() for path in files))
+        self.request("GET", f"/events/{recent}")
+        self.addCleanup(self.request, "PATCH", "/admin/retention", json={"retention_days": 7})
+        self.request("PATCH", "/admin/retention", json={"retention_days": 1})
+        purge_batch(now)
+        self.request("GET", f"/events/{recent}", 404)
+        self.assertFalse(storage.path(shared).exists())
+        self.assertTrue(self.request("GET", "/admin/audit-logs?action=retention_cleanup").json()["total"])
 
     def test_admin_audit_log(self):
         area = self.create_area()

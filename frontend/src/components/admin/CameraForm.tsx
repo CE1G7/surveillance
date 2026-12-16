@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { CameraInput } from "../../api/catalog";
 import type { Area, Camera, Zone } from "../../api/types";
+import { useConfirm } from "../../hooks/useConfirm";
 import { validPolygon } from "../../utils/geometry";
 import { EditorForm, field, type EditorProps } from "./EditorForm";
 import { ZoneEditor } from "./ZoneEditor";
@@ -13,19 +14,28 @@ export function CameraForm({ entry, areas, busy, onSave, onDirty }: EditorProps<
   const [zones, setZones] = useState<Zone[]>(entry?.zones ?? []);
   const [zoneError, setZoneError] = useState("");
 
-  function submit(data: FormData) {
+  const confirm = useConfirm();
+
+  async function submit(data: FormData) {
     const invalid = zones.find((zone) => !zone.name.trim() || !validPolygon(zone.polygon));
     if (invalid) {
       setZoneError(`“${invalid.name.trim() || "Untitled zone"}” needs a name and a polygon with at least three distinct points and a nonzero area.`);
       return;
     }
     setZoneError("");
+    const enabled = data.has("enabled");
+    if (entry?.enabled && !enabled && !await confirm({
+      title: "Disable camera?",
+      message: `Saving these changes will stop monitoring from “${entry.name}” until the camera is enabled again.`,
+      confirmLabel: "Disable camera",
+      variant: "danger",
+    })) return;
     onSave({
       name: field(data, "name").trim(),
       kind,
       area_id: Number(field(data, "area")),
       rtsp_url: field(data, "rtsp_url").trim() || null,
-      enabled: data.has("enabled"),
+      enabled,
       zones,
     });
   }
