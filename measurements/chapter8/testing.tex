@@ -1,7 +1,7 @@
 \chapter{Testing}\label{ch:testing}
 
 This chapter specifies how each mandatory requirement of \autoref{ch:system-requirements} will be verified.
-Every verification case is defined completely, giving its method, level, owner, preconditions, stimulus, procedure, measurand, pass criterion and evidence artefact, whereas no case is executed here and no result is reported.
+Every verification case is defined completely, giving its method, level, preconditions, stimulus, procedure, measurand, pass criterion and evidence artefact, whereas no case is executed here and no result is reported.
 Execution follows once the prototype build is stable on the target hardware, so each case carries the status \emph{specified}, \emph{blocked} or \emph{external}, and no requirement is recorded as satisfied.
 
 Verification checks whether the system was built to its stated requirements, whereas validation assesses whether it is the right system for the stakeholders' need, following the distinction drawn in \autoref{sec:verification-validation}.
@@ -63,13 +63,13 @@ Each case is assigned to one of three levels, so that the matrix records what wa
     \item \textbf{Element:} a single module, configuration file or interface within a subsystem.
 \end{itemize}
 
-\subsection{Case Identifiers, Owners and Status}
+\subsection{Case Identifiers and Status}
 
 Verification cases are numbered VT-nn for functional requirements, VT-Snn for security requirements and VT-Qnn for quality and performance requirements.
 A requirement consolidated from several entries of the earlier candidate register may carry more than one verifiable claim.
 Such a requirement is decomposed into sub-cases, numbered VT-nn.1, VT-nn.2 and so on, so that every case holds exactly one pass criterion and can be passed or failed on its own.
 
-Owners are recorded as the responsible role rather than by name, following the division of work agreed within the group, and remain subject to confirmation.
+Each case is assigned to a group member in the group's own work plan, which is kept outside this report and remains subject to confirmation; the matrix therefore records what is to be verified and in what state it stands, not who is to do it.
 Three statuses are used:
 
 \begin{itemize}
@@ -88,62 +88,62 @@ The matrix carries traceability alone: the pass criterion, preconditions, stimul
 \small
 \setlength{\tabcolsep}{5pt}
 \renewcommand{\arraystretch}{1.12}
-\begin{longtable}{@{}>{\raggedright\arraybackslash\bfseries}p{0.16\linewidth}>{\raggedright\arraybackslash}p{\dimexpr0.14\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.14\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.18\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.20\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.18\linewidth-2\tabcolsep\relax}@{}}
+\begin{longtable}{@{}>{\raggedright\arraybackslash\bfseries}p{0.20\linewidth}>{\raggedright\arraybackslash}p{\dimexpr0.17\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.17\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.23\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.23\linewidth-2\tabcolsep\relax}@{}}
 \caption{Verification matrix. No case has been executed.}\label{tab:testing:matrix}\\
 \toprule
-\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Status} \\
+\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Status} \\
 \midrule
 \endfirsthead
-\multicolumn{6}{@{}l@{}}{\small\tablename~\thetable: Verification matrix\ (continued)} \\
+\multicolumn{5}{@{}l@{}}{\small\tablename~\thetable: Verification matrix\ (continued)} \\
 \toprule
-\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Status} \\
+\textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Status} \\
 \midrule
 \endhead
 \midrule
-\multicolumn{6}{@{}r@{}}{\small\emph{Continued on next page}} \\
+\multicolumn{5}{@{}r@{}}{\small\emph{Continued on next page}} \\
 \endfoot
 \bottomrule
 \endlastfoot
-VT-01 & FR-01 & T & System & Edge & Specified \\
-VT-02.1 & FR-02 & T & Subsystem & Edge & Specified \\
-VT-02.2 & FR-02 & I & Element & Edge & Specified \\
-VT-03 & FR-03 & D + I & System & Backend & Specified \\
-VT-04 & FR-04 & T & System & Edge & Blocked \\
-VT-05.1 & FR-05 & T & System & Backend & Specified \\
-VT-05.2 & FR-05 & T & System & Test & Specified \\
-VT-06 & FR-06 & T & System & Test & Specified \\
-VT-07.1 & FR-07 & T & System & Backend & Specified \\
-VT-07.2 & FR-07 & T & System & Test & Specified \\
-VT-08.1 & FR-08 & D & System & Edge & Specified \\
-VT-08.2 & FR-08 & T & System & Detection & Specified \\
-VT-08.3 & FR-08 & T & System & Edge & Specified \\
-VT-09 & FR-09 & T + I & System & Test & Specified \\
-VT-10.1 & FR-10 & T & System & Edge & Specified \\
-VT-10.2 & FR-10 & T & System & Edge & Specified \\
-VT-10.3 & FR-10 & T & System & Test & Specified \\
-VT-11.1 & FR-11 & T & System & Test & Specified \\
-VT-11.2 & FR-11 & D & System & Test & Specified \\
-VT-12 & FR-12 & T & System & Backend & Specified \\
+VT-01 & FR-01 & T & System & Specified \\
+VT-02.1 & FR-02 & T & Subsystem & Specified \\
+VT-02.2 & FR-02 & I & Element & Specified \\
+VT-03 & FR-03 & D + I & System & Specified \\
+VT-04 & FR-04 & T & System & Blocked \\
+VT-05.1 & FR-05 & T & System & Specified \\
+VT-05.2 & FR-05 & T & System & Specified \\
+VT-06 & FR-06 & T & System & Specified \\
+VT-07.1 & FR-07 & T & System & Specified \\
+VT-07.2 & FR-07 & T & System & Specified \\
+VT-08.1 & FR-08 & D & System & Specified \\
+VT-08.2 & FR-08 & T & System & Specified \\
+VT-08.3 & FR-08 & T & System & Specified \\
+VT-09 & FR-09 & T + I & System & Specified \\
+VT-10.1 & FR-10 & T & System & Specified \\
+VT-10.2 & FR-10 & T & System & Specified \\
+VT-10.3 & FR-10 & T & System & Specified \\
+VT-11.1 & FR-11 & T & System & Specified \\
+VT-11.2 & FR-11 & D & System & Specified \\
+VT-12 & FR-12 & T & System & Specified \\
 \addlinespace[0.3em]
-VT-S01.1 & SEC-01 & I + T & System & Edge & External \\
-VT-S01.2 & SEC-01 & I + T & System & Edge & External \\
-VT-S01.3 & SEC-01 & I & Element & Test & Specified \\
-VT-S02 & SEC-02 & T & Subsystem & Backend & Specified \\
-VT-S03.1 & SEC-03 & T & System & Test & Specified \\
-VT-S03.2 & SEC-03 & T & System & Test & Specified \\
-VT-S03.3 & SEC-03 & T & System & Backend & Specified \\
-VT-S04.1 & SEC-04 & I + T & System & Backend & Specified \\
-VT-S04.2 & SEC-04 & I + T & System & Backend & Specified \\
-VT-S05 & SEC-05 & I + T & System & Edge & External \\
-VT-S06 & SEC-06 & I + T & System & Edge & Specified \\
-VT-S07.1 & SEC-07 & T & System & Test & Specified \\
-VT-S07.2 & SEC-07 & T & System & Backend & Specified \\
-VT-S08 & SEC-08 & T & Subsystem & Test & Specified \\
-VT-S09 & SEC-09 & T + I & System & Backend & Specified \\
+VT-S01.1 & SEC-01 & I + T & System & External \\
+VT-S01.2 & SEC-01 & I + T & System & External \\
+VT-S01.3 & SEC-01 & I & Element & Specified \\
+VT-S02 & SEC-02 & T & Subsystem & Specified \\
+VT-S03.1 & SEC-03 & T & System & Specified \\
+VT-S03.2 & SEC-03 & T & System & Specified \\
+VT-S03.3 & SEC-03 & T & System & Specified \\
+VT-S04.1 & SEC-04 & I + T & System & Specified \\
+VT-S04.2 & SEC-04 & I + T & System & Specified \\
+VT-S05 & SEC-05 & I + T & System & External \\
+VT-S06 & SEC-06 & I + T & System & Specified \\
+VT-S07.1 & SEC-07 & T & System & Specified \\
+VT-S07.2 & SEC-07 & T & System & Specified \\
+VT-S08 & SEC-08 & T & Subsystem & Specified \\
+VT-S09 & SEC-09 & T + I & System & Specified \\
 \addlinespace[0.3em]
-VT-Q01 & QR-01 & T & Subsystem & Edge & Specified \\
-VT-Q02 & QR-02 & T & System & Test & Specified \\
-VT-Q03 & QR-03 & T & System & Edge & Specified \\
+VT-Q01 & QR-01 & T & Subsystem & Specified \\
+VT-Q02 & QR-02 & T & System & Specified \\
+VT-Q03 & QR-03 & T & System & Specified \\
 \end{longtable}
 \endgroup
 
