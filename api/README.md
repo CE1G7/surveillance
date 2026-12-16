@@ -121,10 +121,14 @@ temporary schema and removes it when finished.
 | --- | --- | --- |
 | `GET` | `/api/v1/events?from&to&area_id` | Filter by time range, area, `camera_id`, `starred`, or `has_clip`; newest detections first |
 | `GET` | `/api/v1/events/{id}` |  |
-| `PUT` | `/api/v1/events/{id}/star` | Add star status |
-| `DELETE` | `/api/v1/events/{id}/star` | Remove star status |
+| `PUT` | `/api/v1/events/{id}/star` | Acknowledge the event (`starred=true`) |
+| `DELETE` | `/api/v1/events/{id}/star` | Mark the event as new (`starred=false`) |
 | `GET` | `/api/v1/events/stream` | Server-Sent Events (SSE) |
 | `GET` | `/api/v1/events/latest-per-camera` | Latest visible event per camera, by detection time then sequence |
+
+Each status change records `event_acknowledged` or `event_unacknowledged` in the audit
+log with the acting user, timestamp, area, event ID, and camera ID. Repeating a request
+without changing the status creates no additional entry.
 
 ## Media
 

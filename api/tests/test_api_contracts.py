@@ -326,6 +326,29 @@ class ApiContracts(unittest.TestCase):
                          str(newer_id))
         self.request("DELETE", f"/cameras/{camera['id']}", 409)
 
+    def test_event_acknowledgement_audit(self):
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, auth = self.create_operator(area["id"])
+        event_id = uuid4()
+        self.ingest(event_id, camera["id"])
+        path = f"/events/{event_id}/star"
+        for method, headers, expected in (("PUT", auth, True), ("DELETE", self.admin, False)):
+            for _ in range(2):
+                self.assertEqual(self.request(method, path, headers=headers).json()["starred"], expected)
+
+        other = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        hidden = uuid4()
+        self.ingest(hidden, self.create_camera(other["id"])["id"])
+        self.request("PUT", f"/events/{hidden}/star", 404, headers=auth)
+
+        for action, actor in (("event_acknowledged", operator["id"]), ("event_unacknowledged", self.admin_id)):
+            logs = self.request("GET", "/admin/audit-logs", params={"action": action, "user_id": actor}).json()
+            self.assertEqual(logs["total"], 1)
+            entry = logs["items"][0]
+            self.assertEqual(entry["area_id"], area["id"])
+            self.assertEqual(entry["detail"], f"event {event_id}, camera {camera['id']}")
+
     def test_latest_per_camera(self):
         area = self.create_area()
         _, operator = self.create_operator(area["id"])
