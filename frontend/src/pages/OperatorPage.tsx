@@ -7,7 +7,6 @@ import { EventList } from "../components/operator/EventList";
 import { EventDetail } from "../components/operator/EventDetail";
 import { useEdgeStatus } from "../hooks/useEdgeStatus";
 import { useAreas } from "../hooks/useAreas";
-import { useAreaStatus } from "../hooks/useAreaStatus";
 import { useCameras } from "../hooks/useCameras";
 import { useEvents } from "../hooks/useEvents";
 import { useEventSearch, type Filters } from "../hooks/useEventSearch";
