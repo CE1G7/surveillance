@@ -31,11 +31,11 @@ Where this chapter applies a method other than the one the register names, the d
 
 \begingroup
 \small
-\begin{table}[h]
+\begin{table}[htbp]
   \centering
   \caption{Mapping from the register's verification labels to the four standard methods}
   \label{tab:testing:method-map}
-  \begin{tabular}{@{}ll@{}}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr0.44\linewidth-\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.56\linewidth-\tabcolsep\relax}@{}}
     \toprule
     \textbf{Register label} & \textbf{Standard method} \\
     \midrule
@@ -69,7 +69,7 @@ Verification cases are numbered VT-nn for functional requirements, VT-Snn for se
 A requirement consolidated from several entries of the earlier candidate register may carry more than one verifiable claim.
 Such a requirement is decomposed into sub-cases, numbered VT-nn.1, VT-nn.2 and so on, so that every case holds exactly one pass criterion and can be passed or failed on its own.
 
-Owners are proposed from the division of work agreed within the group and remain subject to confirmation.
+Owners are recorded as the responsible role rather than by name, following the division of work agreed within the group, and remain subject to confirmation.
 Three statuses are used:
 
 \begin{itemize}
@@ -85,10 +85,10 @@ A composite entry such as \textbf{D + I} requires both activities.
 The matrix carries traceability alone: the pass criterion, preconditions, stimulus, procedure, measurand and evidence artefact for every case are given in \autoref{sec:testing:functional}, \autoref{sec:testing:security} and \autoref{sec:testing:quality}, and are not repeated here, so that no abbreviated copy can drift out of step with the specification it summarises.
 
 \begingroup
-\footnotesize
-\setlength{\tabcolsep}{6pt}
-\renewcommand{\arraystretch}{1.2}
-\begin{longtable}{@{}>{\raggedright\arraybackslash\bfseries}p{0.12\linewidth}>{\raggedright\arraybackslash}p{0.11\linewidth}>{\raggedright\arraybackslash}p{0.12\linewidth}>{\raggedright\arraybackslash}p{0.15\linewidth}>{\raggedright\arraybackslash}p{0.16\linewidth}>{\raggedright\arraybackslash}p{0.14\linewidth}@{}}
+\small
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}>{\raggedright\arraybackslash\bfseries}p{0.16\linewidth}>{\raggedright\arraybackslash}p{\dimexpr0.14\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.14\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.18\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.20\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr0.18\linewidth-2\tabcolsep\relax}@{}}
 \caption{Verification matrix. No case has been executed.}\label{tab:testing:matrix}\\
 \toprule
 \textbf{Case} & \textbf{Req.} & \textbf{Method} & \textbf{Level} & \textbf{Owner} & \textbf{Status} \\
@@ -104,46 +104,46 @@ The matrix carries traceability alone: the pass criterion, preconditions, stimul
 \endfoot
 \bottomrule
 \endlastfoot
-VT-01 & FR-01 & T & System & Marius & Specified \\
-VT-02.1 & FR-02 & T & Subsystem & Marius & Specified \\
-VT-02.2 & FR-02 & I & Element & Marius & Specified \\
-VT-03 & FR-03 & D + I & System & Simonas & Specified \\
-VT-04 & FR-04 & T & System & Marius & Blocked \\
-VT-05.1 & FR-05 & T & System & Simonas & Specified \\
-VT-05.2 & FR-05 & T & System & Aleksander & Specified \\
-VT-06 & FR-06 & T & System & Aleksander & Specified \\
-VT-07.1 & FR-07 & T & System & Simonas & Specified \\
-VT-07.2 & FR-07 & T & System & Aleksander & Specified \\
-VT-08.1 & FR-08 & D & System & Marius & Specified \\
-VT-08.2 & FR-08 & T & System & Antonio & Specified \\
-VT-08.3 & FR-08 & T & System & Marius & Specified \\
-VT-09 & FR-09 & T + I & System & Aleksander & Specified \\
-VT-10.1 & FR-10 & T & System & Marius & Specified \\
-VT-10.2 & FR-10 & T & System & Marius & Specified \\
-VT-10.3 & FR-10 & T & System & Aleksander & Specified \\
-VT-11.1 & FR-11 & T & System & Aleksander & Specified \\
-VT-11.2 & FR-11 & D & System & Aleksander & Specified \\
-VT-12 & FR-12 & T & System & Simonas & Specified \\
-\addlinespace[0.4em]
-VT-S01.1 & SEC-01 & I + T & System & Marius & External \\
-VT-S01.2 & SEC-01 & I + T & System & Marius & External \\
-VT-S01.3 & SEC-01 & I & Element & Aleksander & Specified \\
-VT-S02 & SEC-02 & T & Subsystem & Simonas & Specified \\
-VT-S03.1 & SEC-03 & T & System & Aleksander & Specified \\
-VT-S03.2 & SEC-03 & T & System & Aleksander & Specified \\
-VT-S03.3 & SEC-03 & T & System & Simonas & Specified \\
-VT-S04.1 & SEC-04 & I + T & System & Simonas & Specified \\
-VT-S04.2 & SEC-04 & I + T & System & Simonas & Specified \\
-VT-S05 & SEC-05 & I + T & System & Marius & External \\
-VT-S06 & SEC-06 & I + T & System & Marius & Specified \\
-VT-S07.1 & SEC-07 & T & System & Aleksander & Specified \\
-VT-S07.2 & SEC-07 & T & System & Simonas & Specified \\
-VT-S08 & SEC-08 & T & Subsystem & Aleksander & Specified \\
-VT-S09 & SEC-09 & T + I & System & Simonas & Specified \\
-\addlinespace[0.4em]
-VT-Q01 & QR-01 & T & Subsystem & Marius & Specified \\
-VT-Q02 & QR-02 & T & System & Aleksander & Specified \\
-VT-Q03 & QR-03 & T & System & Marius & Specified \\
+VT-01 & FR-01 & T & System & Edge & Specified \\
+VT-02.1 & FR-02 & T & Subsystem & Edge & Specified \\
+VT-02.2 & FR-02 & I & Element & Edge & Specified \\
+VT-03 & FR-03 & D + I & System & Backend & Specified \\
+VT-04 & FR-04 & T & System & Edge & Blocked \\
+VT-05.1 & FR-05 & T & System & Backend & Specified \\
+VT-05.2 & FR-05 & T & System & Test & Specified \\
+VT-06 & FR-06 & T & System & Test & Specified \\
+VT-07.1 & FR-07 & T & System & Backend & Specified \\
+VT-07.2 & FR-07 & T & System & Test & Specified \\
+VT-08.1 & FR-08 & D & System & Edge & Specified \\
+VT-08.2 & FR-08 & T & System & Detection & Specified \\
+VT-08.3 & FR-08 & T & System & Edge & Specified \\
+VT-09 & FR-09 & T + I & System & Test & Specified \\
+VT-10.1 & FR-10 & T & System & Edge & Specified \\
+VT-10.2 & FR-10 & T & System & Edge & Specified \\
+VT-10.3 & FR-10 & T & System & Test & Specified \\
+VT-11.1 & FR-11 & T & System & Test & Specified \\
+VT-11.2 & FR-11 & D & System & Test & Specified \\
+VT-12 & FR-12 & T & System & Backend & Specified \\
+\addlinespace[0.3em]
+VT-S01.1 & SEC-01 & I + T & System & Edge & External \\
+VT-S01.2 & SEC-01 & I + T & System & Edge & External \\
+VT-S01.3 & SEC-01 & I & Element & Test & Specified \\
+VT-S02 & SEC-02 & T & Subsystem & Backend & Specified \\
+VT-S03.1 & SEC-03 & T & System & Test & Specified \\
+VT-S03.2 & SEC-03 & T & System & Test & Specified \\
+VT-S03.3 & SEC-03 & T & System & Backend & Specified \\
+VT-S04.1 & SEC-04 & I + T & System & Backend & Specified \\
+VT-S04.2 & SEC-04 & I + T & System & Backend & Specified \\
+VT-S05 & SEC-05 & I + T & System & Edge & External \\
+VT-S06 & SEC-06 & I + T & System & Edge & Specified \\
+VT-S07.1 & SEC-07 & T & System & Test & Specified \\
+VT-S07.2 & SEC-07 & T & System & Backend & Specified \\
+VT-S08 & SEC-08 & T & Subsystem & Test & Specified \\
+VT-S09 & SEC-09 & T + I & System & Backend & Specified \\
+\addlinespace[0.3em]
+VT-Q01 & QR-01 & T & Subsystem & Edge & Specified \\
+VT-Q02 & QR-02 & T & System & Test & Specified \\
+VT-Q03 & QR-03 & T & System & Edge & Specified \\
 \end{longtable}
 \endgroup
 
@@ -331,16 +331,27 @@ would pass; set equality at identifier level is required.
 
 \item[VT-11.1 (FR-11): Search and filter correctness.]
 \emph{Method:} Test, system level. \emph{Preconditions:} a dataset of at least two hundred events with
-known camera, area, time, review status and confidence. \emph{Stimulus:} at least fifteen filter
-combinations spanning each dimension individually, pairwise combinations, boundary values at the ends
-of the selected time range, and an empty result. \emph{Procedure:} for each combination, compare the
-set returned by the dashboard with the set computed directly from the database, and page through
-every result set. \emph{Measurand:} symmetric set difference per combination; the reported total
-against the true count; the union of pages against the unpaged set, and duplicates across pages.
-\emph{Pass criterion:} zero set differences across all combinations; reported totals equal true
-counts; the page union equals the unpaged set with no duplicates; a selected end date includes events
-occurring throughout that day. \emph{Evidence:} query log, both result sets per combination and the
-comparison output.
+known camera, area, detection time, review status and detection confidence; the live event stream
+quiesced for the duration of each count, so that no newly arriving event is merged into the first page
+while a total is read. \emph{Stimulus:} at least eighteen filter combinations spanning each of the five
+dimensions individually, pairwise combinations, boundary values at both ends of the selected time
+range, a confidence threshold set equal to the confidence of a stored event, and an empty result.
+\emph{Procedure:} for each combination, compare the set returned by the dashboard with the set computed
+directly from the database, and page through every result set. \emph{Measurand:} symmetric set
+difference per combination; the reported total against the true count; the union of pages against the
+unpaged set, and duplicates across pages. \emph{Pass criterion:} zero set differences across all
+combinations; reported totals equal true counts under the quiesced precondition; the page union equals
+the unpaged set with no duplicates; a selected end date includes events occurring throughout that day;
+a threshold equal to the confidence of a stored event includes that event. \emph{Evidence:} query log,
+both result sets per combination and the comparison output.
+Two properties of the build were established by reading the source rather than by measurement, and both
+shape this case. Every filter dimension, confidence included, is applied by the backend before
+pagination, so a page and the count reported beside it are drawn from one filtered set; confidence was
+previously applied in the browser after pagination, where the two could disagree. The displayed total,
+however, is the greater of the count returned by the backend and the number of rows merged into the
+first page, so while live events are being merged it is not a reading of the stored set. The quiesced
+precondition confines the count criterion to the stored set; the merged display is a deliberate
+behaviour of the dashboard and is not tested here.
 
 \item[VT-11.2 (FR-11): Replay of a selected alert.]
 \emph{Method:} Demonstration, system level. \emph{Stimulus:} open a search result as an authorised
