@@ -99,6 +99,11 @@ async def stream_events(request: Request, identity: StreamUser, last_event_id: A
     return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
+@router.get("/latest-per-camera", response_model=list[EventOut])
+def latest_per_camera(user: CurrentUser, areas: AreasDep, events: EventsDep):
+    return [event_out(event, user.id) for event in events.latest_per_camera(areas.accessible_ids(user))]
+
+
 @router.get("/{event_id}", response_model=EventOut)
 def get_event(event_id: UUID, user: CurrentUser, events: EventsDep):
     return event_out(_get_visible_event(event_id, user, events), user.id)

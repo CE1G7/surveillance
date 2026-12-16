@@ -22,6 +22,10 @@ export async function listEvents(query: EventQuery, signal: AbortSignal): Promis
   return (await apiFetch(`/events?${search(query)}`, { signal, cache: "no-store" })).json();
 }
 
+export async function latestPerCamera(signal: AbortSignal): Promise<ApiEvent[]> {
+  return (await apiFetch("/events/latest-per-camera", { signal, cache: "no-store" })).json();
+}
+
 export async function getLatestClip(cameraId: number, signal: AbortSignal) {
   const page = await listEvents({ camera_id: cameraId, has_clip: true, limit: 1 }, signal);
   return page.items[0] ?? null;

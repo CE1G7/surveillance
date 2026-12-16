@@ -326,6 +326,25 @@ class ApiContracts(unittest.TestCase):
                          str(newer_id))
         self.request("DELETE", f"/cameras/{camera['id']}", 409)
 
+    def test_latest_per_camera(self):
+        area = self.create_area()
+        _, operator = self.create_operator(area["id"])
+        camera = self.create_camera(area["id"])
+        other_area = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        other = self.create_camera(other_area["id"])
+        first, latest, hidden = uuid4(), uuid4(), uuid4()
+        self.ingest(first, camera["id"])
+        self.ingest(latest, camera["id"], snapshot="Zmlyc3Q=")
+        self.ingest(uuid4(), camera["id"], detected_at="2026-12-01T09:00:00Z")
+        self.ingest(hidden, other["id"])
+        path = "/events/latest-per-camera"
+        visible = self.request("GET", path, headers=operator).json()
+        self.assertEqual([event["id"] for event in visible], [str(latest)])
+        self.assertEqual(self.client.get(visible[0]["snapshot_url"]).content, b"first")
+        ids = {event["id"] for event in self.request("GET", path).json()}
+        self.assertTrue({str(latest), str(hidden)} <= ids)
+        self.assertNotIn(str(first), ids)
+
     def test_failed_media_writes_leave_no_candidate_file(self):
         from app.repositories.events import EventRepository
 

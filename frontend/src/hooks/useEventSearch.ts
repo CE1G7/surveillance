@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { listEvents } from "../api/events";
 import type { ApiEvent } from "../api/types";
 import { messageOf } from "../utils/formatting";
-import { compareEvents } from "./useEvents";
+import { compareEvents, loadWithRetry } from "./useEvents";
 
 export interface Filters {
   from: string;
@@ -52,23 +52,22 @@ const matches = (e: ApiEvent, f: Filters) =>
  * server returned them.
  */
 export function useEventSearch(filters: Filters, live: ApiEvent[]) {
-  const [result, setResult] = useState<{ items: ApiEvent[]; total: number }>();
+  const [result, setResult] = useState<{ query: Filters; items: ApiEvent[]; total: number }>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState(filters);
-  const key = JSON.stringify(filters);
 
   useEffect(() => {
     const timer = setTimeout(() => setQuery(filters), DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [key]);
+  }, [filters]);
 
   useEffect(() => {
     const request = new AbortController();
     setLoading(true);
     setError("");
-    listEvents({
+    void loadWithRetry(request.signal, () => listEvents({
       from: query.from || undefined,
       to: query.to ? dayAfter(query.to) : undefined,
       area_id: query.areaId ?? undefined,
@@ -76,35 +75,35 @@ export function useEventSearch(filters: Filters, live: ApiEvent[]) {
       starred: query.acknowledged ?? undefined,
       page: query.page,
       limit: PAGE_SIZE,
-    }, request.signal).then((page) => {
-      if (!request.signal.aborted) setResult({ items: page.items, total: page.total });
-    }).catch((failure) => {
-      if (!request.signal.aborted) setError(messageOf(failure));
-    }).finally(() => {
-      if (!request.signal.aborted) setLoading(false);
+    }, request.signal), (page) => setResult({ query, items: page.items, total: page.total }), (failed, failure) => {
+      setError(failed ? messageOf(failure) : "");
+      setLoading(false);
     });
     return () => request.abort();
   }, [query, attempt]);
 
+  const current = result?.query === filters ? result : undefined;
   const items = useMemo(() => {
-    if (!result) return [];
-    if (query.page !== 1) return result.items;
-    const next = new Map(result.items.map((e) => [e.id, e]));
+    if (filters.page !== 1) return current?.items ?? [];
+    const next = new Map(current?.items.map((e) => [e.id, e]));
     for (const e of live) {
       const old = next.get(e.id);
       if (old) {
         if (e.seq >= old.seq) next.set(e.id, e);
-      } else if (matches(e, query)) {
+      } else if (matches(e, filters)) {
         next.set(e.id, e);
       }
     }
     return [...next.values()].sort(compareEvents).slice(0, PAGE_SIZE);
-  }, [result, live, query]);
+  }, [current, live, filters]);
 
   function retry() {
     setError("");
     setAttempt((value) => value + 1);
   }
 
-  return { items, total: result?.total ?? 0, loading, error, retry };
+  return {
+    items, total: Math.max(current?.total ?? 0, items.length),
+    loading: loading || filters !== query, error: filters === query ? error : "", retry,
+  };
 }

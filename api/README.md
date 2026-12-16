@@ -124,6 +124,7 @@ temporary schema and removes it when finished.
 | `PUT` | `/api/v1/events/{id}/star` | Add star status |
 | `DELETE` | `/api/v1/events/{id}/star` | Remove star status |
 | `GET` | `/api/v1/events/stream` | Server-Sent Events (SSE) |
+| `GET` | `/api/v1/events/latest-per-camera` | Latest visible event per camera, by detection time then sequence |
 
 ## Media
 

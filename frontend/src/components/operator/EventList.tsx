@@ -7,7 +7,7 @@ import { Snapshot } from "../common/Snapshot";
 
 export function EventList({
   events, total, unacknowledged, loading, error, retry, filters, onFilters, cameras, areas,
-  cameraName, onOpen, minConfidence, onConfidenceChange, reconnecting,
+  cameraName, onOpen, minConfidence, onConfidenceChange, reconnecting, historyFailed, previewsFailed,
 }: {
   events: ApiEvent[];
   total: number;
@@ -24,6 +24,8 @@ export function EventList({
   minConfidence: number;
   onConfidenceChange: (value: number) => void;
   reconnecting: boolean;
+  historyFailed: boolean;
+  previewsFailed: boolean;
 }) {
   const visible = events.filter((event) => event.confidence >= minConfidence);
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -37,15 +39,19 @@ export function EventList({
                  onChange={(event) => onConfidenceChange(event.target.valueAsNumber / 100)} />
         </label>
         {reconnecting && <p className="warning event-connection" role="status">Event connection interrupted. Reconnecting…</p>}
+        {historyFailed && <p className="warning event-connection" role="status">Recent event history is incomplete.</p>}
+        {previewsFailed && <p className="warning event-connection" role="status">Some camera previews may be missing.</p>}
       </>
     }>
-      {error ? (
+      {error && (
         <>
           <p className="error" role="alert">Events could not be loaded: {error}</p>
           <button type="button" onClick={retry}>Retry</button>
         </>
-      ) : loading && !events.length ? <p className="muted" role="status">Loading events…</p>
-        : !total ? <EmptyEvents filtered={isFiltered(filters)} />
+      )}
+      {!events.length && error ? null
+        : loading && !events.length ? <p className="muted" role="status">Loading events…</p>
+        : !events.length ? <EmptyEvents filtered={isFiltered(filters)} />
         : !visible.length ? (
           <p className="muted">No event on this page reaches {Math.round(minConfidence * 100)}% confidence.</p>
         ) : (
