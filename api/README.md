@@ -100,7 +100,6 @@ temporary schema and removes it when finished.
 | `POST` | `/api/v1/areas` | Admin |
 | `PUT` | `/api/v1/areas/{id}` | Admin |
 | `DELETE` | `/api/v1/areas/{id}` | Admin |
-| `GET` | `/api/v1/areas/{id}/logs` | Admin |
 
 ## Cameras
 
@@ -146,6 +145,17 @@ Administrators also get a `configuration` object with the server and device vers
 last configuration update, and `sync_status` (`in_sync`, `pending`, `offline`, or `unknown`).
 Uptime and streaming values are `null` when the edge is offline. The area-specific status
 endpoint remains available.
+
+### Admin audit log
+
+`GET /api/v1/admin/audit-logs` returns a newest-first page of audit entries, including
+activity without an area. Optional filters: `action`, `user_id`, `area_id`, `from`
+(inclusive timestamp), `to` (exclusive timestamp). Use `page` and `limit` for pagination.
+For a single area, use `GET /api/v1/admin/audit-logs?area_id={id}`. An unknown area ID
+returns an empty page.
+
+`GET /api/v1/admin/audit-logs/actions` lists distinct recorded actions.
+Both routes require an administrator access token.
 
 ### Admin detection settings
 

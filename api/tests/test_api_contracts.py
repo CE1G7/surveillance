@@ -99,6 +99,27 @@ class ApiContracts(unittest.TestCase):
             "config_version": 0, "snapshot_base64": snapshot, **overrides,
         }).json()
 
+    def test_admin_audit_log(self):
+        area = self.create_area()
+        _, operator = self.create_operator(area["id"])
+        path = "/admin/audit-logs"
+        for route in (path, f"{path}/actions"):
+            self.request("GET", route, 403, headers=operator)
+        self.assertIn("area_created", self.request("GET", f"{path}/actions").json())
+
+        params = {"user_id": self.admin_id, "limit": 1}
+        first = self.request("GET", path, params=params).json()
+        self.assertEqual(first["total"], 2)
+        self.assertEqual(first["items"][0]["action"], "user_created")
+        self.assertIsNone(first["items"][0]["area_id"])
+        second = self.request("GET", path, params={**params, "page": 2}).json()
+        entry = second["items"][0]
+        self.assertEqual(entry["action"], "area_created")
+        filters = {**params, "area_id": area["id"], "action": "area_created", "from": entry["timestamp"]}
+        self.assertEqual(self.request("GET", path, params=filters).json()["items"], [entry])
+        for mismatch in ({"action": "login"}, {"area_id": -1}, {"to": entry["timestamp"]}):
+            self.assertEqual(self.request("GET", path, params={**filters, **mismatch}).json()["total"], 0)
+
     def test_admin_crud_filters_and_permissions(self):
         area = self.create_area()
         camera = self.create_camera(area["id"])

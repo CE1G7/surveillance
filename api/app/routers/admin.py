@@ -1,9 +1,37 @@
-from fastapi import APIRouter
+from datetime import datetime
+from typing import Annotated
 
-from app.deps import AdminUser, AuditDep, EdgeDep, SessionDep
-from app.schemas import AdminEdgeConfig, EdgeConfigPatch
+from fastapi import APIRouter, Query
+
+from app.deps import AdminUser, AuditDep, EdgeDep, LimitQ, PageQ, SessionDep
+from app.schemas import AdminEdgeConfig, AuditLogOut, EdgeConfigPatch, Page
+from app.util import page_of
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+@router.get("/audit-logs/actions")
+def audit_actions(_: AdminUser, audit: AuditDep) -> list[str]:
+    return audit.list_actions()
+
+
+@router.get("/audit-logs", response_model=Page[AuditLogOut])
+def audit_logs(
+    _: AdminUser,
+    audit: AuditDep,
+    action: str | None = None,
+    user_id: int | None = None,
+    area_id: int | None = None,
+    from_: Annotated[datetime | None, Query(alias="from")] = None,
+    to: datetime | None = None,
+    page: PageQ = 1,
+    limit: LimitQ = 50,
+):
+    items, total = audit.list_page(
+        page, limit, area_ids=[area_id] if area_id is not None else None,
+        user_id=user_id, action=action, since=from_, until=to,
+    )
+    return page_of(AuditLogOut, items, total, page, limit)
 
 
 @router.get("/edge-config", response_model=AdminEdgeConfig)
