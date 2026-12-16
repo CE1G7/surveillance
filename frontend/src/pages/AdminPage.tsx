@@ -3,6 +3,7 @@ import { updateSessionUser } from "../api/auth";
 import { deleteEntry, listAreas, listCameras, listUsers, saveArea, saveCamera, saveUser, type Section } from "../api/catalog";
 import type { Area, Camera, User } from "../api/types";
 import { AreaForm } from "../components/admin/AreaForm";
+import { AuditLog } from "../components/admin/AuditLog";
 import { CameraForm } from "../components/admin/CameraForm";
 import { EdgeSettings } from "../components/admin/EdgeSettings";
 import { UserForm } from "../components/admin/UserForm";
@@ -10,10 +11,10 @@ import { PageHeader, type PageLink } from "../components/common/PageHeader";
 import { messageOf } from "../utils/formatting";
 import "../styles/admin.css";
 
-const sections = { users: "Users", areas: "Areas", cameras: "Cameras", edge: "Edge settings" };
+const sections = { users: "Users", areas: "Areas", cameras: "Cameras", edge: "Edge settings", audit: "Audit logs" };
 const entity = { users: "user", areas: "area", cameras: "camera" };
-type AdminSection = Section | "edge";
-const sectionKeys: AdminSection[] = ["users", "areas", "cameras", "edge"];
+type AdminSection = Section | "edge" | "audit";
+const sectionKeys: AdminSection[] = ["users", "areas", "cameras", "edge", "audit"];
 type Catalog = { users: User[]; areas: Area[]; cameras: Camera[] };
 type Selection = number | "new";
 type Mutation = (selection: Selection) => Promise<{ id: Selection | null; update: (catalog: Catalog) => Catalog }>;
@@ -98,12 +99,13 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
     }
   }
 
-  const items = section === "edge" ? undefined : catalog?.[section];
+  const isCatalog = section !== "edge" && section !== "audit";
+  const items = isCatalog ? catalog?.[section] : undefined;
   const selected = items?.find((item) => item.id === selection);
   const editable = { busy: busy || confirmDelete, onDirty: () => setDirty(true) };
 
   function remove() {
-    if (!selected || section === "edge") return;
+    if (!selected || !isCatalog) return;
     const id = selected.id;
     void mutate(async () => {
       await deleteEntry(section, id);
@@ -135,7 +137,8 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
           </div>
         )}
         {section !== "edge" && !catalog && !loadError && <p role="status">Loading administration data…</p>}
-        {section !== "edge" && catalog && items && (
+        {section === "audit" && catalog && <AuditLog users={catalog.users} areas={catalog.areas} />}
+        {isCatalog && catalog && items && (
           <div className="admin-grid">
             <section className="admin-panel" aria-label={sections[section]}>
               <div className="admin-title">

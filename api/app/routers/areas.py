@@ -1,6 +1,5 @@
 from fastapi import APIRouter, HTTPException
 
-from app.util import conflict_on_integrity, page_of
 from app.deps import (
     AdminUser,
     AreasDep,
@@ -8,15 +7,13 @@ from app.deps import (
     CamerasDep,
     CurrentUser,
     EdgeDep,
-    LimitQ,
-    PageQ,
     SessionDep,
     ensure_area_access,
 )
 from app.models import Area
-from app.schemas import AreaIn, AreaOut, AreaStatus, AuditLogOut, Page
+from app.schemas import AreaIn, AreaOut, AreaStatus
 from app.serializers import area_status
-from app.util import utcnow
+from app.util import conflict_on_integrity, utcnow
 
 router = APIRouter(prefix="/areas", tags=["areas"])
 
@@ -84,11 +81,3 @@ def delete_area(area_id: int, admin: AdminUser, session: SessionDep, areas: Area
         audit.record("area_deleted", user_id=admin.id, detail=f"area {area_id}")
         session.commit()
     return None
-
-
-@router.get("/{area_id}/logs", response_model=Page[AuditLogOut])
-def area_logs(area_id: int, _: AdminUser, areas: AreasDep, audit: AuditDep, page: PageQ = 1, limit: LimitQ = 50):
-    if areas.get(area_id) is None:
-        raise HTTPException(404, "Area not found")
-    items, total = audit.list_page(page, limit, area_ids=[area_id])
-    return page_of(AuditLogOut, items, total, page, limit)

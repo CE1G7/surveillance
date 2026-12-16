@@ -1,4 +1,5 @@
 from collections.abc import Collection
+from datetime import datetime
 
 from sqlalchemy import select
 
@@ -14,6 +15,9 @@ class AuditLogRepository(Repository[AuditLog]):
     ) -> AuditLog:
         return self.add(AuditLog(action=action, user_id=user_id, area_id=area_id, detail=detail))
 
+    def list_actions(self) -> list[str]:
+        return list(self.session.scalars(select(AuditLog.action).distinct().order_by(AuditLog.action)))
+
     def list_page(
         self,
         page: int,
@@ -22,6 +26,8 @@ class AuditLogRepository(Repository[AuditLog]):
         area_ids: Collection[int] | None = None,
         user_id: int | None = None,
         action: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ):
         stmt = select(AuditLog)
         if area_ids is not None:
@@ -30,4 +36,8 @@ class AuditLogRepository(Repository[AuditLog]):
             stmt = stmt.where(AuditLog.user_id == user_id)
         if action is not None:
             stmt = stmt.where(AuditLog.action == action)
+        if since is not None:
+            stmt = stmt.where(AuditLog.timestamp >= since)
+        if until is not None:
+            stmt = stmt.where(AuditLog.timestamp < until)
         return paginate(self.session, stmt.order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()), page, limit)

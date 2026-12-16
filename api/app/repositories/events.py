@@ -3,7 +3,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.postgresql import distinct_on, insert as pg_insert
 
 from app.models import Event
 from app.repositories.base import Repository, paginate
@@ -34,6 +34,7 @@ class EventRepository(Repository[Event]):
         *,
         area_ids: Collection[int] | None = None,
         camera_id: int | None = None,
+        min_confidence: float | None = None,
         starred: bool | None = None,
         has_clip: bool | None = None,
         since: datetime | None = None,
@@ -42,6 +43,8 @@ class EventRepository(Repository[Event]):
         stmt = _filter_areas(select(Event), area_ids)
         if camera_id is not None:
             stmt = stmt.where(Event.camera_id == camera_id)
+        if min_confidence is not None:
+            stmt = stmt.where(Event.confidence >= min_confidence)
         if starred is not None:
             stmt = stmt.where(Event.starred.is_(starred))
         if has_clip is not None:
@@ -51,6 +54,10 @@ class EventRepository(Repository[Event]):
         if until is not None:
             stmt = stmt.where(Event.detected_at < until)
         return paginate(self.session, stmt.order_by(Event.detected_at.desc(), Event.seq.desc()), page, limit)
+
+    def latest_per_camera(self, area_ids: Collection[int] | None) -> Sequence[Event]:
+        stmt = _filter_areas(select(Event), area_ids).ext(distinct_on(Event.camera_id))
+        return self.session.scalars(stmt.order_by(Event.camera_id, Event.detected_at.desc(), Event.seq.desc())).all()
 
     def list_since(self, seq: int, *, area_ids: Collection[int] | None = None, limit: int = 100) -> Sequence[Event]:
         # Events created or changed after `seq`, oldest first. For the SSE stream (Last-Event-ID).
