@@ -63,7 +63,8 @@ export function OperatorPage({ user, adminLink, onSignOut, minConfidence, onConf
   const { cameras, error, retry } = useCameras();
   const { events, latest, stream, historyFailed, previewsFailed, setAcknowledged } = useEvents();
   const [filters, setFilters] = useState(readFilters);
-  const search = useEventSearch(filters, events);
+  const searchFilters = useMemo(() => ({ ...filters, minConfidence }), [filters, minConfidence]);
+  const search = useEventSearch(searchFilters, events);
   const allAreas = useAreas();
   const [opened, setOpened] = useState<ApiEvent | null>(null);
 
@@ -95,8 +96,11 @@ export function OperatorPage({ user, adminLink, onSignOut, minConfidence, onConf
                      loading={search.loading} error={search.error} retry={search.retry}
                      filters={filters} onFilters={setFilters} cameras={cameras} areas={allAreas}
                      cameraName={cameraName} onOpen={setOpened}
-                      minConfidence={minConfidence} onConfidenceChange={onConfidenceChange}
-                      historyFailed={historyFailed} previewsFailed={previewsFailed}
+                     minConfidence={minConfidence} onConfidenceChange={(value) => {
+                       onConfidenceChange(value);
+                       if (filters.page !== 1) setFilters({ ...filters, page: 1 });
+                     }}
+                     historyFailed={historyFailed} previewsFailed={previewsFailed}
                      reconnecting={stream === "reconnecting"} />
         </aside>
       </main>

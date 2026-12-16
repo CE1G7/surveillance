@@ -38,6 +38,7 @@ def list_events(
     to: datetime | None = None,
     area_id: int | None = None,
     camera_id: int | None = None,
+    min_confidence: Annotated[float | None, Query(ge=0, le=1)] = None,
     starred: bool | None = None,
     has_clip: bool | None = None,
     page: PageQ = 1,
@@ -46,7 +47,8 @@ def list_events(
     items, total = events.list_page(
         page, limit,
         area_ids=scope_area_ids(areas.accessible_ids(user), area_id),
-        camera_id=camera_id, starred=starred, has_clip=has_clip, since=from_, until=to,
+        camera_id=camera_id, min_confidence=min_confidence, starred=starred, has_clip=has_clip,
+        since=from_, until=to,
     )
     return page_of(EventOut, [event_out(e, user.id) for e in items], total, page, limit)
 

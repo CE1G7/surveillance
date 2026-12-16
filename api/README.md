@@ -119,7 +119,7 @@ temporary schema and removes it when finished.
 
 | Method | Endpoint | Notes |
 | --- | --- | --- |
-| `GET` | `/api/v1/events?from&to&area_id` | Filter by time range, area, `camera_id`, `starred`, or `has_clip`; newest detections first |
+| `GET` | `/api/v1/events?from&to&area_id` | Filter by time range, area, `camera_id`, `min_confidence` (0–1, inclusive), `starred`, or `has_clip`; newest detections first |
 | `GET` | `/api/v1/events/{id}` |  |
 | `PUT` | `/api/v1/events/{id}/star` | Acknowledge the event (`starred=true`) |
 | `DELETE` | `/api/v1/events/{id}/star` | Mark the event as new (`starred=false`) |

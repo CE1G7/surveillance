@@ -32,17 +32,18 @@ const dayAfter = (date: string) => new Date(Date.parse(`${date}T00:00:00Z`) + 86
 export const isFiltered = ({ from, to, areaId, cameraId, acknowledged }: Filters) =>
   Boolean(from || to || areaId !== null || cameraId !== null || acknowledged !== null);
 
-const matches = (e: ApiEvent, f: Filters) =>
-  (!f.from || e.detected_at >= f.from)
+type SearchFilters = Filters & { minConfidence: number };
+
+const matches = (e: ApiEvent, f: SearchFilters) =>
+  e.confidence >= f.minConfidence
+  && (!f.from || e.detected_at >= f.from)
   && (!f.to || e.detected_at < dayAfter(f.to))
   && (f.areaId === null || e.area_id === f.areaId)
   && (f.cameraId === null || e.camera_id === f.cameraId)
   && (f.acknowledged === null || e.starred === f.acknowledged);
 
 /**
- * One page of GET /events for the filter bar. Every filter is a query parameter,
- * so the server decides what matches; only the confidence slider still filters
- * in the browser.
+ * One page of GET /events. The server applies all filters before pagination.
  *
  * `live` are the unfiltered events from useEvents, which owns the stream. On the
  * first page a live event is merged in only if it matches the active filter, so
@@ -51,8 +52,8 @@ const matches = (e: ApiEvent, f: Filters) =>
  * never disappears under the operator's hands. Later pages are shown as the
  * server returned them.
  */
-export function useEventSearch(filters: Filters, live: ApiEvent[]) {
-  const [result, setResult] = useState<{ query: Filters; items: ApiEvent[]; total: number }>();
+export function useEventSearch(filters: SearchFilters, live: ApiEvent[]) {
+  const [result, setResult] = useState<{ query: SearchFilters; items: ApiEvent[]; total: number }>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -72,6 +73,7 @@ export function useEventSearch(filters: Filters, live: ApiEvent[]) {
       to: query.to ? dayAfter(query.to) : undefined,
       area_id: query.areaId ?? undefined,
       camera_id: query.cameraId ?? undefined,
+      min_confidence: query.minConfidence,
       starred: query.acknowledged ?? undefined,
       page: query.page,
       limit: PAGE_SIZE,

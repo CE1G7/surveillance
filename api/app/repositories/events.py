@@ -34,6 +34,7 @@ class EventRepository(Repository[Event]):
         *,
         area_ids: Collection[int] | None = None,
         camera_id: int | None = None,
+        min_confidence: float | None = None,
         starred: bool | None = None,
         has_clip: bool | None = None,
         since: datetime | None = None,
@@ -42,6 +43,8 @@ class EventRepository(Repository[Event]):
         stmt = _filter_areas(select(Event), area_ids)
         if camera_id is not None:
             stmt = stmt.where(Event.camera_id == camera_id)
+        if min_confidence is not None:
+            stmt = stmt.where(Event.confidence >= min_confidence)
         if starred is not None:
             stmt = stmt.where(Event.starred.is_(starred))
         if has_clip is not None:

@@ -27,7 +27,6 @@ export function EventList({
   historyFailed: boolean;
   previewsFailed: boolean;
 }) {
-  const visible = events.filter((event) => event.confidence >= minConfidence);
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   return (
     <Panel title={`Events · ${unacknowledged} unacknowledged`} scroll toolbar={
@@ -51,12 +50,10 @@ export function EventList({
       )}
       {!events.length && error ? null
         : loading && !events.length ? <p className="muted" role="status">Loading events…</p>
-        : !events.length ? <EmptyEvents filtered={isFiltered(filters)} />
-        : !visible.length ? (
-          <p className="muted">No event on this page reaches {Math.round(minConfidence * 100)}% confidence.</p>
-        ) : (
+        : !events.length ? <EmptyEvents filtered={isFiltered(filters) || minConfidence > 0} />
+        : (
         <ul className="events">
-          {visible.map((event) => {
+          {events.map((event) => {
             const delay = deliverySeconds(event);
             return (
               <li key={event.id}>
@@ -80,7 +77,8 @@ export function EventList({
           })}
         </ul>
       )}
-      {total > 0 && !error && (
+      {!loading && !error && total === 0 && <p className="muted" role="status">0 matching</p>}
+      {!loading && !error && total > 0 && (
         <nav className="event-paging" aria-label="Event pages">
           <button type="button" disabled={filters.page <= 1}
                   onClick={() => onFilters({ ...filters, page: filters.page - 1 })}>Previous</button>

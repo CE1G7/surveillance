@@ -388,6 +388,21 @@ class ApiContracts(unittest.TestCase):
             self.assertEqual(entry["area_id"], area["id"])
             self.assertEqual(entry["detail"], f"event {event_id}, camera {camera['id']}")
 
+    def test_min_confidence_filters_before_pagination(self):
+        camera = self.create_camera(self.create_area()["id"])
+        for confidence in (0.8, 0.9, 0.5):
+            self.ingest(uuid4(), camera["id"], confidence=confidence)
+        params = {"camera_id": camera["id"], "limit": 1, "min_confidence": 0.8}
+        for page, expected in enumerate((0.9, 0.8), start=1):
+            result = self.request("GET", "/events", params={**params, "page": page}).json()
+            self.assertEqual(result["total"], 2)
+            self.assertEqual([event["confidence"] for event in result["items"]], [expected])
+        for threshold, total in ((0, 3), (0.85, 1), (1, 0)):
+            result = self.request("GET", "/events", params={**params, "min_confidence": threshold}).json()
+            self.assertEqual(result["total"], total)
+        for invalid in (-0.1, 1.1):
+            self.request("GET", "/events", 422, params={"min_confidence": invalid})
+
     def test_latest_per_camera(self):
         area = self.create_area()
         _, operator = self.create_operator(area["id"])

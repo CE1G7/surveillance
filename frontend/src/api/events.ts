@@ -6,6 +6,7 @@ export interface EventQuery {
   to?: string;
   area_id?: number;
   camera_id?: number;
+  min_confidence?: number;
   starred?: boolean;
   has_clip?: boolean;
   page?: number;
