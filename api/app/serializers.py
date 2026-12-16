@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
 
 from app.config import get_settings
-from app.models import Area, Camera, EdgeHeartbeat, Event
-from app.schemas import AreaCameraStatus, AreaStatus, BBox, CameraOut, EventOut, Zone
+from app.models import Area, Camera, EdgeConfigRecord, EdgeHeartbeat, Event
+from app.schemas import AreaCameraStatus, AreaStatus, BBox, CameraOut, EdgeCameraStatus, EdgeConfigStatus, EdgeStatus, EventOut, Zone
 from app.security import create_media_token
 
 
@@ -68,3 +68,38 @@ def area_status(area: Area, cameras: list[Camera], heartbeat: EdgeHeartbeat | No
             for c in cameras
         ],
     )
+
+
+def edge_status(
+    cameras: list[Camera], heartbeat: EdgeHeartbeat | None, now: datetime, *, config: EdgeConfigRecord | None = None,
+) -> EdgeStatus:
+    online, streaming = edge_state(heartbeat, now)
+    status = EdgeStatus(
+        online=online,
+        last_heartbeat=heartbeat.received_at if heartbeat else None,
+        uptime_seconds=heartbeat.uptime_seconds if online and heartbeat else None,
+        cameras=[
+            EdgeCameraStatus(
+                camera_id=camera.id, area_id=camera.area_id, name=camera.name,
+                streaming=streaming.get(camera.id, False) if online else None,
+            )
+            for camera in cameras
+        ],
+    )
+    if config is not None:
+        device_version = (heartbeat.config_version or None) if heartbeat else None
+        if heartbeat and not online:
+            sync = "offline"
+        elif device_version is None or device_version > config.version:
+            sync = "unknown"
+        elif device_version == config.version:
+            sync = "in_sync"
+        else:
+            sync = "pending"
+        status.configuration = EdgeConfigStatus(
+            server_version=config.version,
+            device_version=device_version,
+            updated_at=config.updated_at,
+            sync_status=sync,
+        )
+    return status

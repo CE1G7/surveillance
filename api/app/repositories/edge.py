@@ -1,19 +1,32 @@
+from typing import Literal
+
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.models import EdgeConfigRecord, EdgeHeartbeat
 from app.repositories.base import Repository
+from app.schemas import DetectionPatch, DetectionSettings
 from app.util import utcnow
 
 
 class EdgeRepository(Repository[EdgeConfigRecord]):
     model = EdgeConfigRecord
 
-    def get_config(self, *, shared_lock: bool = False) -> EdgeConfigRecord:
-        config = self.session.get(EdgeConfigRecord, 1, with_for_update={"read": True} if shared_lock else None)
+    def get_config(self, *, lock: Literal["read", "write"] | None = None) -> EdgeConfigRecord:
+        config = self.session.get(EdgeConfigRecord, 1, with_for_update={"read": lock == "read"} if lock else None)
         if config is None:
             raise RuntimeError("The edge configuration row is missing; check the database migrations.")
         return config
+
+    def update_detection(self, patch: DetectionPatch) -> tuple[EdgeConfigRecord, list[str]]:
+        config = self.get_config(lock="write")
+        previous = DetectionSettings.model_validate(config.detection).model_dump()
+        changed = [key for key, value in patch.items() if previous[key] != value]
+        if changed:
+            config.detection = config.detection | patch
+            config.version += 1
+            self.session.flush()
+        return config, changed
 
     def bump_config_version(self) -> int:
         # Call after any change the edge device must pick up (camera added/edited/removed, settings changed).

@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.util import page_of, scope_area_ids, utcnow
 from app.db import SessionLocal
-from app.deps import AreasDep, CurrentUser, EventsDep, LimitQ, PageQ, SessionDep, StreamUser, ensure_area_access
+from app.deps import AreasDep, AuditDep, CurrentUser, EventsDep, LimitQ, PageQ, SessionDep, StreamUser, ensure_area_access
 from app.models import Event
 from app.repositories import AreaRepository, EventRepository, UserRepository
 from app.schemas import EventOut, Page
@@ -38,6 +38,7 @@ def list_events(
     to: datetime | None = None,
     area_id: int | None = None,
     camera_id: int | None = None,
+    min_confidence: Annotated[float | None, Query(ge=0, le=1)] = None,
     starred: bool | None = None,
     has_clip: bool | None = None,
     page: PageQ = 1,
@@ -46,7 +47,8 @@ def list_events(
     items, total = events.list_page(
         page, limit,
         area_ids=scope_area_ids(areas.accessible_ids(user), area_id),
-        camera_id=camera_id, starred=starred, has_clip=has_clip, since=from_, until=to,
+        camera_id=camera_id, min_confidence=min_confidence, starred=starred, has_clip=has_clip,
+        since=from_, until=to,
     )
     return page_of(EventOut, [event_out(e, user.id) for e in items], total, page, limit)
 
@@ -99,27 +101,38 @@ async def stream_events(request: Request, identity: StreamUser, last_event_id: A
     return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
+@router.get("/latest-per-camera", response_model=list[EventOut])
+def latest_per_camera(user: CurrentUser, areas: AreasDep, events: EventsDep):
+    return [event_out(event, user.id) for event in events.latest_per_camera(areas.accessible_ids(user))]
+
+
 @router.get("/{event_id}", response_model=EventOut)
 def get_event(event_id: UUID, user: CurrentUser, events: EventsDep):
     return event_out(_get_visible_event(event_id, user, events), user.id)
 
 
-def _set_starred(event_id: UUID, value: bool, user, session, events) -> EventOut:
+def _set_starred(event_id: UUID, value: bool, user, session, events, audit) -> EventOut:
     event = events.get_for_update(event_id)
     if event is None:
         raise HTTPException(404, "Event not found")
     ensure_area_access(user, event.area_id)
     if event.starred != value:  # no change, no new seq
         events.set_starred(event, value)
+        audit.record(
+            "event_acknowledged" if value else "event_unacknowledged",
+            user_id=user.id,
+            area_id=event.area_id,
+            detail=f"event {event.id}, camera {event.camera_id}",
+        )
         session.commit()
     return event_out(event, user.id)
 
 
 @router.put("/{event_id}/star", response_model=EventOut)
-def star_event(event_id: UUID, user: CurrentUser, session: SessionDep, events: EventsDep):
-    return _set_starred(event_id, True, user, session, events)
+def star_event(event_id: UUID, user: CurrentUser, session: SessionDep, events: EventsDep, audit: AuditDep):
+    return _set_starred(event_id, True, user, session, events, audit)
 
 
 @router.delete("/{event_id}/star", response_model=EventOut)
-def unstar_event(event_id: UUID, user: CurrentUser, session: SessionDep, events: EventsDep):
-    return _set_starred(event_id, False, user, session, events)
+def unstar_event(event_id: UUID, user: CurrentUser, session: SessionDep, events: EventsDep, audit: AuditDep):
+    return _set_starred(event_id, False, user, session, events, audit)

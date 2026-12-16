@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError } from "../api/client";
-import { acknowledgeEvent, listEvents, openEventStream } from "../api/events";
+import { acknowledgeEvent, latestPerCamera, listEvents, openEventStream } from "../api/events";
 import type { ApiEvent } from "../api/types";
 import { readSse } from "../utils/sse";
 
@@ -19,9 +19,24 @@ const KEEP = 200;
  */
 export function useEvents() {
   const [byId, setById] = useState<Map<string, ApiEvent>>(new Map());
+  const [latest, setLatest] = useState<Map<number, ApiEvent>>(new Map());
+  const [historyFailed, setHistoryFailed] = useState(false);
+  const [previewsFailed, setPreviewsFailed] = useState(false);
   const [stream, setStream] = useState<StreamState>("connecting");
 
+  const mergePreviews = useCallback((incoming: ApiEvent[]) => {
+    setLatest((previous) => {
+      const next = new Map(previous);
+      for (const event of incoming) {
+        const old = next.get(event.camera_id);
+        if (!old || compareEvents(event, old) <= 0) next.set(event.camera_id, event);
+      }
+      return next;
+    });
+  }, []);
+
   const merge = useCallback((incoming: ApiEvent[]) => {
+    mergePreviews(incoming);
     setById((prev) => {
       const next = new Map(prev);
       for (const e of incoming) {
@@ -33,22 +48,28 @@ export function useEvents() {
         [...next].sort(([, a], [, b]) => compareEvents(a, b)).slice(0, KEEP),
       );
     });
-  }, []);
+  }, [mergePreviews]);
 
   useEffect(() => {
     const ctrl = new AbortController();
     let lastSeq: number | null = null;
 
-    (async () => {
-      try {
-        const page = await listEvents({ limit: KEEP }, ctrl.signal);
-        if (ctrl.signal.aborted) return;
-        merge(page.items);
-        lastSeq = Math.max(0, ...page.items.map((e) => e.seq));
-      } catch {
-        if (ctrl.signal.aborted) return;
-      }
+    void loadWithRetry(ctrl.signal, () => latestPerCamera(ctrl.signal), mergePreviews, setPreviewsFailed);
 
+    // Start streaming after the first history attempt, even if recovery is still pending.
+    let started = false;
+    void loadWithRetry(ctrl.signal, () => listEvents({ limit: KEEP }, ctrl.signal), (page) => {
+      merge(page.items);
+      lastSeq ??= Math.max(0, ...page.items.map((e) => e.seq));
+    }, (failed) => {
+      setHistoryFailed(failed);
+      if (!started) {
+        started = true;
+        void connect();
+      }
+    });
+
+    async function connect() {
       for (let attempt = 0; !ctrl.signal.aborted; ) {
         try {
           const body = await openEventStream(lastSeq, ctrl.signal);
@@ -69,10 +90,10 @@ export function useEvents() {
         setStream("reconnecting");
         await sleep(Math.min(1000 * 2 ** attempt++, 15_000), ctrl.signal);
       }
-    })();
+    }
 
     return () => ctrl.abort();
-  }, [merge]);
+  }, [merge, mergePreviews]);
 
   const events = useMemo(
     () => [...byId.values()]
@@ -87,7 +108,29 @@ export function useEvents() {
     return saved;
   }, [merge]);
 
-  return { events, stream, setAcknowledged };
+  return { events, latest, stream, historyFailed, previewsFailed, setAcknowledged };
+}
+
+export async function loadWithRetry<T>(
+  signal: AbortSignal, load: () => Promise<T>, apply: (data: T) => void, onStatus: (failed: boolean, error?: unknown) => void,
+) {
+  for (let attempt = 0; !signal.aborted; attempt++) {
+    let data: T;
+    try {
+      data = await load();
+    } catch (error) {
+      if (signal.aborted) return;
+      onStatus(true, error);
+      if (error instanceof ApiError && error.status < 500 && error.status !== 429) return;
+      await sleep(Math.min(1000 * 2 ** attempt, 15_000), signal);
+      continue;
+    }
+    if (!signal.aborted) {
+      apply(data);
+      onStatus(false);
+    }
+    return;
+  }
 }
 
 export function compareEvents(a: ApiEvent, b: ApiEvent) {

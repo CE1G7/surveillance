@@ -1,23 +1,16 @@
-import { useMemo } from "react";
-import type { ApiEvent, AreaStatus, Camera } from "../../api/types";
+import type { ApiEvent, Camera, EdgeCameraStatus } from "../../api/types";
 import { CameraPane } from "./CameraPane";
 
-export function CameraGrid({ cameras, error, retry, events, areas, showZones, onOpen }: {
+export function CameraGrid({ cameras, error, retry, latest, cameraStatuses, showZones, onOpen }: {
   cameras?: Camera[];
   error: string;
   retry: () => void;
-  events: ApiEvent[];
-  areas: AreaStatus[];
+  latest: ReadonlyMap<number, ApiEvent>;
+  cameraStatuses?: EdgeCameraStatus[];
   showZones: boolean;
   onOpen: (event: ApiEvent) => void;
 }) {
-  const latest = useMemo(() => {
-    const result = new Map<number, ApiEvent>();
-    for (const event of events) if (!result.has(event.camera_id)) result.set(event.camera_id, event);
-    return result;
-  }, [events]);
-  const streaming = new Map(areas.flatMap((area) =>
-    area.cameras.map((camera) => [camera.camera_id, area.edge_online ? camera.streaming : null] as const)));
+  const streaming = new Map(cameraStatuses?.map((camera) => [camera.camera_id, camera.streaming]));
 
   return (
     <section className="camera-grid" aria-label="Cameras">

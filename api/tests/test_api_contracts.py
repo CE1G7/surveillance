@@ -99,6 +99,27 @@ class ApiContracts(unittest.TestCase):
             "config_version": 0, "snapshot_base64": snapshot, **overrides,
         }).json()
 
+    def test_admin_audit_log(self):
+        area = self.create_area()
+        _, operator = self.create_operator(area["id"])
+        path = "/admin/audit-logs"
+        for route in (path, f"{path}/actions"):
+            self.request("GET", route, 403, headers=operator)
+        self.assertIn("area_created", self.request("GET", f"{path}/actions").json())
+
+        params = {"user_id": self.admin_id, "limit": 1}
+        first = self.request("GET", path, params=params).json()
+        self.assertEqual(first["total"], 2)
+        self.assertEqual(first["items"][0]["action"], "user_created")
+        self.assertIsNone(first["items"][0]["area_id"])
+        second = self.request("GET", path, params={**params, "page": 2}).json()
+        entry = second["items"][0]
+        self.assertEqual(entry["action"], "area_created")
+        filters = {**params, "area_id": area["id"], "action": "area_created", "from": entry["timestamp"]}
+        self.assertEqual(self.request("GET", path, params=filters).json()["items"], [entry])
+        for mismatch in ({"action": "login"}, {"area_id": -1}, {"to": entry["timestamp"]}):
+            self.assertEqual(self.request("GET", path, params={**filters, **mismatch}).json()["total"], 0)
+
     def test_admin_crud_filters_and_permissions(self):
         area = self.create_area()
         camera = self.create_camera(area["id"])
@@ -151,6 +172,130 @@ class ApiContracts(unittest.TestCase):
         self.assertEqual(users["responses"]["200"]["content"]["application/json"]["schema"]["type"], "array")
         self.assertIn("has_clip", {p["name"] for p in schema["paths"]["/api/v1/events"]["get"]["parameters"]})
 
+    def test_admin_edge_config_permissions_validation_and_sync(self):
+        from sqlalchemy import select
+
+        from app.db import SessionLocal
+        from app.models import AuditLog
+
+        path = "/admin/edge-config"
+        operator, operator_auth = self.create_operator(self.create_area()["id"])
+        self.request("GET", path, 401, headers=self.edge)
+        self.request("GET", path, 403, headers=operator_auth)
+        self.request("PATCH", path, 403, headers=operator_auth, json={"detection": {"confidence_threshold": 0.7}})
+        initial = self.request("GET", path).json()
+        self.assertEqual(set(initial), {"version", "detection", "updated_at"})
+        for invalid in (
+            {"retention_days": 10},
+            {"detection": {"confidence_threshold": 1.01}},
+            {"detection": {"confidence_threshold": None}},
+            {"detection": {"cooldown_seconds": -1}},
+            {"detection": {"min_frames": 0}},
+            {"detection": {"min_frames": 1.5}},
+        ):
+            self.request("PATCH", path, 422, json=invalid)
+        self.assertEqual(self.request("PATCH", path, json={}).json(), initial)
+
+        old_edge = self.request("GET", "/edge/config", headers=self.edge)
+        update = {"detection": {"confidence_threshold": 0.73}}
+        saved = self.request("PATCH", path, json=update).json()
+        self.assertEqual(saved["version"], initial["version"] + 1)
+        self.assertEqual(saved["detection"], initial["detection"] | update["detection"])
+        self.assertNotEqual(saved["updated_at"], initial["updated_at"])
+        self.assertEqual(self.request("PATCH", path, json=update).json(), saved)
+        changed_heartbeat = self.request("POST", "/edge/heartbeat", headers=self.edge, json={
+            "config_version": initial["version"],
+        }).json()
+        self.assertTrue(changed_heartbeat["config_changed"])
+        self.assertEqual(changed_heartbeat["latest_config_version"], saved["version"])
+        edge = self.request("GET", "/edge/config", headers={**self.edge, "If-None-Match": old_edge.headers["etag"]})
+        self.assertEqual(edge.json()["detection"], saved["detection"])
+        self.request("GET", "/edge/config", 304, headers={**self.edge, "If-None-Match": edge.headers["etag"]})
+        with SessionLocal() as session:
+            audit = list(session.scalars(select(AuditLog).where(
+                AuditLog.action == "edge_config_updated", AuditLog.user_id == self.admin_id,
+            )))
+            self.assertEqual(len(audit), 1)
+            self.assertIn("confidence_threshold", audit[0].detail)
+        self.request("DELETE", f"/users/{operator['id']}", 204)
+
+    def test_parallel_edge_config_patches_preserve_other_fields(self):
+        path = "/admin/edge-config"
+        initial = self.request("GET", path).json()
+        updates = [{"cooldown_seconds": 9}, {"min_frames": 5}]
+
+        def patch_detection(update):
+            return self.request("PATCH", path, json={"detection": update}).json()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(patch_detection, updates))
+        self.assertEqual(sorted(result["version"] for result in results), [initial["version"] + 1, initial["version"] + 2])
+        self.assertEqual(self.request("GET", path).json()["detection"], initial["detection"] | updates[0] | updates[1])
+
+    def test_shared_edge_status_visibility_and_sync(self):
+        from datetime import timedelta
+
+        from app.config import get_settings
+        from app.db import SessionLocal
+        from app.models import EdgeHeartbeat
+        from app.util import utcnow
+
+        path = "/edge-status"
+        with SessionLocal.begin() as session:
+            heartbeat = session.get(EdgeHeartbeat, 1)
+            if heartbeat is not None:
+                session.delete(heartbeat)
+        area = self.create_area()
+        other_area = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        _, operator = self.create_operator(area["id"])
+        self.request("GET", path, 401, headers=self.edge)
+        empty = self.request("GET", path, headers=operator).json()
+        self.assertEqual(empty, {"online": False, "last_heartbeat": None, "uptime_seconds": None, "cameras": []})
+        initial = self.request("GET", path).json()
+        version = initial["configuration"]["server_version"]
+        self.assertEqual(initial["configuration"]["sync_status"], "unknown")
+        self.assertIsNone(initial["configuration"]["device_version"])
+        camera = self.create_camera(area["id"])
+        other_camera = self.create_camera(other_area["id"])
+        version += 2
+        camera_flags = [{"camera_id": row["id"], "streaming": True} for row in (camera, other_camera)]
+
+        def beat(config_version, uptime=None):
+            self.request("POST", "/edge/heartbeat", headers=self.edge, json={
+                "config_version": config_version, "uptime_seconds": uptime, "cameras": camera_flags,
+            })
+            return self.request("GET", path).json()
+
+        missing_version = beat(None)
+        self.assertTrue(missing_version["online"])
+        self.assertIsNone(missing_version["uptime_seconds"])
+        self.assertEqual(missing_version["configuration"]["sync_status"], "unknown")
+        self.assertEqual(beat(0)["configuration"]["sync_status"], "unknown")
+        pending = beat(version - 1, 120)
+        self.assertEqual(pending["configuration"]["sync_status"], "pending")
+        self.assertEqual(pending["configuration"]["device_version"], version - 1)
+        self.assertEqual(pending["uptime_seconds"], 120)
+        synced = beat(version, 150)
+        self.assertEqual(synced["configuration"]["sync_status"], "in_sync")
+        self.assertTrue({camera["id"], other_camera["id"]} <= {row["camera_id"] for row in synced["cameras"]})
+        visible = self.request("GET", path, headers=operator).json()
+        self.assertNotIn("configuration", visible)
+        self.assertEqual(visible["cameras"], [{
+            "camera_id": camera["id"], "area_id": area["id"], "name": camera["name"], "streaming": True,
+        }])
+        self.assertTrue(self.request("GET", f"/areas/{area['id']}/status", headers=operator).json()["edge_online"])
+
+        with SessionLocal.begin() as session:
+            session.get(EdgeHeartbeat, 1).received_at = utcnow() - timedelta(
+                seconds=get_settings().edge_offline_after_seconds + 1,
+            )
+        offline = self.request("GET", path).json()
+        self.assertFalse(offline["online"])
+        self.assertIsNone(offline["uptime_seconds"])
+        self.assertIsNotNone(offline["last_heartbeat"])
+        self.assertTrue(all(row["streaming"] is None for row in offline["cameras"]))
+        self.assertEqual(offline["configuration"]["sync_status"], "offline")
+
     def test_clip_filter_and_concurrent_media_retries(self):
         area = self.create_area()
         camera = self.create_camera(area["id"])
@@ -180,6 +325,102 @@ class ApiContracts(unittest.TestCase):
         self.assertEqual(self.request("GET", f"/events?camera_id={camera['id']}&has_clip=false").json()["items"][0]["id"],
                          str(newer_id))
         self.request("DELETE", f"/cameras/{camera['id']}", 409)
+
+    def test_clip_download(self):
+        from app.serializers import media_url
+
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, auth = self.create_operator(area["id"])
+        event_id = uuid4()
+        self.ingest(event_id, camera["id"])
+        clip = b"original clip"
+        self.request("PUT", f"/edge/events/{event_id}/clip", content=clip,
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        url = self.request("GET", f"/events/{event_id}", headers=auth).json()["clip_url"]
+        download = f"{url}&download=true"
+        response = self.client.get(download)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, clip)
+        self.assertEqual(response.headers["content-disposition"],
+                         f'attachment; filename="camera-{camera["id"]}_2026-12-01_10-00-00.mp4"')
+        resumed = self.client.get(download, headers={"Range": "bytes=3-"})
+        self.assertEqual(resumed.status_code, 206)
+        self.assertEqual(resumed.content, clip[3:])
+        playback = self.client.get(url)
+        self.assertEqual(playback.content, clip)
+        self.assertNotIn("content-disposition", playback.headers)
+
+        other = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        hidden = uuid4()
+        self.ingest(hidden, self.create_camera(other["id"])["id"])
+        self.request("PUT", f"/edge/events/{hidden}/clip", content=clip,
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        forbidden = media_url("clip", hidden, operator["id"])
+        self.assertEqual(self.client.get(f"{forbidden}&download=true").status_code, 404)
+        self.request("GET", f"/media/clips/{event_id}?download=true", 401)
+
+        logs = self.request("GET", "/admin/audit-logs", params={"user_id": operator["id"]}).json()["items"]
+        self.assertEqual([entry["action"] for entry in logs], ["clip_viewed", "clip_downloaded"])
+        self.assertEqual(logs[1]["area_id"], area["id"])
+        self.assertEqual(logs[1]["detail"], f"event {event_id}, camera {camera['id']}")
+
+    def test_event_acknowledgement_audit(self):
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, auth = self.create_operator(area["id"])
+        event_id = uuid4()
+        self.ingest(event_id, camera["id"])
+        path = f"/events/{event_id}/star"
+        for method, headers, expected in (("PUT", auth, True), ("DELETE", self.admin, False)):
+            for _ in range(2):
+                self.assertEqual(self.request(method, path, headers=headers).json()["starred"], expected)
+
+        other = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        hidden = uuid4()
+        self.ingest(hidden, self.create_camera(other["id"])["id"])
+        self.request("PUT", f"/events/{hidden}/star", 404, headers=auth)
+
+        for action, actor in (("event_acknowledged", operator["id"]), ("event_unacknowledged", self.admin_id)):
+            logs = self.request("GET", "/admin/audit-logs", params={"action": action, "user_id": actor}).json()
+            self.assertEqual(logs["total"], 1)
+            entry = logs["items"][0]
+            self.assertEqual(entry["area_id"], area["id"])
+            self.assertEqual(entry["detail"], f"event {event_id}, camera {camera['id']}")
+
+    def test_min_confidence_filters_before_pagination(self):
+        camera = self.create_camera(self.create_area()["id"])
+        for confidence in (0.8, 0.9, 0.5):
+            self.ingest(uuid4(), camera["id"], confidence=confidence)
+        params = {"camera_id": camera["id"], "limit": 1, "min_confidence": 0.8}
+        for page, expected in enumerate((0.9, 0.8), start=1):
+            result = self.request("GET", "/events", params={**params, "page": page}).json()
+            self.assertEqual(result["total"], 2)
+            self.assertEqual([event["confidence"] for event in result["items"]], [expected])
+        for threshold, total in ((0, 3), (0.85, 1), (1, 0)):
+            result = self.request("GET", "/events", params={**params, "min_confidence": threshold}).json()
+            self.assertEqual(result["total"], total)
+        for invalid in (-0.1, 1.1):
+            self.request("GET", "/events", 422, params={"min_confidence": invalid})
+
+    def test_latest_per_camera(self):
+        area = self.create_area()
+        _, operator = self.create_operator(area["id"])
+        camera = self.create_camera(area["id"])
+        other_area = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        other = self.create_camera(other_area["id"])
+        first, latest, hidden = uuid4(), uuid4(), uuid4()
+        self.ingest(first, camera["id"])
+        self.ingest(latest, camera["id"], snapshot="Zmlyc3Q=")
+        self.ingest(uuid4(), camera["id"], detected_at="2026-12-01T09:00:00Z")
+        self.ingest(hidden, other["id"])
+        path = "/events/latest-per-camera"
+        visible = self.request("GET", path, headers=operator).json()
+        self.assertEqual([event["id"] for event in visible], [str(latest)])
+        self.assertEqual(self.client.get(visible[0]["snapshot_url"]).content, b"first")
+        ids = {event["id"] for event in self.request("GET", path).json()}
+        self.assertTrue({str(latest), str(hidden)} <= ids)
+        self.assertNotIn(str(first), ids)
 
     def test_failed_media_writes_leave_no_candidate_file(self):
         from app.repositories.events import EventRepository

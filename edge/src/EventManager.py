@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import cv2
 
 from data import Frame, Obj
+from detection_config import AppliedConfig
 from eventemitter import EventEmitter
 from framebuffer import FrameBuffer
 from heartbeat import Heartbeat
@@ -18,24 +19,28 @@ class EventManager:
         self.eventemitter = eventemitter
         self.heartbeat = heartbeat  
 
-    def event_detection(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int):
+    def event_detection(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int,
+                        *, config: AppliedConfig | None = None):
         try:
-            self.send_event(detections,framebuffer,camera_id)
+            self.send_event(detections, framebuffer, camera_id, config=config)
         except Exception:
             ids = f"{detections[0].id}-{detections[-1].id}" if detections else "empty"
             log.exception("event for frames %s failed and was not sent", ids)
 
     #Build the clip in memory and send it with the event to the API
-    def send_event(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int):
+    def send_event(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int,
+                   *, config: AppliedConfig | None = None):
         best_frame, best = _best_detection(detections)
-        clip, _ = framebuffer.get_clip(detections=detections)
+        threshold = config.detection.confidence_threshold if config is not None else None
+        options = {} if threshold is None else {"confidence_threshold": threshold}
+        clip, _ = framebuffer.get_clip(detections=detections, **options)
         event = {
             "camera_id": camera_id,
             "detected_at": _iso(detections[0].ts),
             "confidence": _clamp(best.conf if best.conf is not None else 0.0),
             "bbox": _normalised_bbox(best, best_frame.image),
             "zone_id": None,  # the edge does no zone test yet
-            "config_version": self.heartbeat.config_version or 0,
+            "config_version": config.version if config is not None else self.heartbeat.config_version,
             "snapshot_base64": _snapshot(best_frame, best),
         }
         self.eventemitter.emit(uuid.uuid4(), event, clip)

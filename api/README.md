@@ -50,7 +50,7 @@ temporary schema and removes it when finished.
 
 ### Authorization
 - Enforced on the server for every request. The user is loaded from the database each time, so a deleted user, a changed role or changed area assignments take effect at once.
-- Two roles: **operator** (view alerts, streams and clips) and **admin** (also manage users, areas, cameras and read audit logs).
+- Two roles: **operator** (view alerts, streams and clips) and **admin** (also manage users, areas, cameras, and edge detection settings, and read audit logs).
 - Users only see data from the **areas they are assigned to**. Resources outside them return 404, so their existence isn't revealed.
 - Admins can't delete themselves or remove their own admin role.
 
@@ -100,7 +100,6 @@ temporary schema and removes it when finished.
 | `POST` | `/api/v1/areas` | Admin |
 | `PUT` | `/api/v1/areas/{id}` | Admin |
 | `DELETE` | `/api/v1/areas/{id}` | Admin |
-| `GET` | `/api/v1/areas/{id}/logs` | Admin |
 
 ## Cameras
 
@@ -120,11 +119,16 @@ temporary schema and removes it when finished.
 
 | Method | Endpoint | Notes |
 | --- | --- | --- |
-| `GET` | `/api/v1/events?from&to&area_id` | Filter by time range, area, `camera_id`, `starred`, or `has_clip`; newest detections first |
+| `GET` | `/api/v1/events?from&to&area_id` | Filter by time range, area, `camera_id`, `min_confidence` (0–1, inclusive), `starred`, or `has_clip`; newest detections first |
 | `GET` | `/api/v1/events/{id}` |  |
-| `PUT` | `/api/v1/events/{id}/star` | Add star status |
-| `DELETE` | `/api/v1/events/{id}/star` | Remove star status |
+| `PUT` | `/api/v1/events/{id}/star` | Acknowledge the event (`starred=true`) |
+| `DELETE` | `/api/v1/events/{id}/star` | Mark the event as new (`starred=false`) |
 | `GET` | `/api/v1/events/stream` | Server-Sent Events (SSE) |
+| `GET` | `/api/v1/events/latest-per-camera` | Latest visible event per camera, by detection time then sequence |
+
+Each status change records `event_acknowledged` or `event_unacknowledged` in the audit
+log with the acting user, timestamp, area, event ID, and camera ID. Repeating a request
+without changing the status creates no additional entry.
 
 ## Media
 
@@ -133,10 +137,50 @@ temporary schema and removes it when finished.
 | Method | Endpoint |
 | --- | --- |
 | `GET` | `/api/v1/media/streams/{id}` | Returns `404` for disabled cameras; recorded media remains available |
-| `GET` | `/api/v1/media/clips/{id}` |
+| `GET` | `/api/v1/media/clips/{id}?token=…` |
 | `GET` | `/api/v1/media/snapshots/{id}` |
 
+Append `&download=true` to the signed clip URL to download the original MP4 as
+`camera-{camera_id}_YYYY-MM-DD_HH-MM-SS.mp4` (UTC detection time). The audit log
+records the download request as `clip_downloaded` instead of `clip_viewed`.
+
 ## Edge
+
+### Shared status
+
+`GET /api/v1/edge-status` returns the edge's online state, last heartbeat, reported uptime,
+and per-camera streaming status. Operators see only cameras in their assigned areas.
+Administrators also get a `configuration` object with the server and device versions, the
+last configuration update, and `sync_status` (`in_sync`, `pending`, `offline`, or `unknown`).
+Uptime and streaming values are `null` when the edge is offline. The area-specific status
+endpoint remains available.
+
+### Admin audit log
+
+`GET /api/v1/admin/audit-logs` returns a newest-first page of audit entries, including
+activity without an area. Optional filters: `action`, `user_id`, `area_id`, `from`
+(inclusive timestamp), `to` (exclusive timestamp). Use `page` and `limit` for pagination.
+For a single area, use `GET /api/v1/admin/audit-logs?area_id={id}`. An unknown area ID
+returns an empty page.
+
+`GET /api/v1/admin/audit-logs/actions` lists distinct recorded actions.
+Both routes require an administrator access token.
+
+### Admin detection settings
+
+| Method | Endpoint | Notes |
+| --- | --- | --- |
+| `GET` | `/api/v1/admin/edge-config` | Read editable detection settings, `version`, and `updated_at` |
+| `PATCH` | `/api/v1/admin/edge-config` | Update one or more detection settings |
+
+Both routes require an administrator access token. To change only the confidence threshold, send
+`{"detection":{"confidence_threshold":0.65}}`. Omitted fields keep their current values.
+`confidence_threshold` is between `0` and `1`, `cooldown_seconds` is a nonnegative integer, and
+`min_frames` is a positive integer. An actual change bumps the configuration version and records
+an `edge_config_updated` audit entry. The edge sees the new version through its heartbeat and
+fetches it from `/api/v1/edge/config`. Camera credentials and media retention are outside this admin endpoint.
+
+### Edge device API
 
 | Method | Endpoint |
 | --- | --- |

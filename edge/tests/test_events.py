@@ -8,6 +8,7 @@ import requests
 
 import eventemitter
 from data import Frame, Obj
+from detection_config import AppliedConfig, DetectionSettings
 from eventbuffer import EventBuffer
 from eventemitter import EdgeApi, EventEmitter
 from EventManager import EventManager
@@ -196,13 +197,19 @@ class FakeFrameBuffer:
     fps = 24
     last_frame_at = None
 
-    def get_clip(self, detections):
+    def get_clip(self, detections, *, confidence_threshold=None):
+        self.clip_threshold = confidence_threshold
         return b"clip", detections
 
 
-def test_heartbeat_reports_cameras_and_stores_latest_config_version(http):
+def test_heartbeat_reports_cameras_and_applies_latest_config(http):
     import time
-    fake = http({("POST", "/edge/heartbeat"): [FakeResponse(200, {"latest_config_version": 7, "config_changed": True})]})
+    fake = http({
+        ("POST", "/edge/heartbeat"): [FakeResponse(200, {"latest_config_version": 7, "config_changed": True})],
+        ("GET", "/edge/config"): [FakeResponse(200, {"version": 7, "detection": {
+            "confidence_threshold": 0.65, "cooldown_seconds": 18, "min_frames": 4,
+        }})],
+    })
     live, idle = FakeFrameBuffer(), FakeFrameBuffer()
     live.last_frame_at = time.monotonic()
     hb = Heartbeat(api(), {2: live, 1: idle})
@@ -210,10 +217,35 @@ def test_heartbeat_reports_cameras_and_stores_latest_config_version(http):
     hb.beat()
 
     assert hb.config_version == 7
+    assert hb.config.detection == DetectionSettings(0.65, 18, 4)
     body = fake.calls[0][2]["json"]
     assert body["config_version"] == 0  # what the edge had before this beat
     assert body["cameras"] == [{"camera_id": 2, "streaming": True},
                                {"camera_id": 1, "streaming": False}]  # no frames yet
+
+
+def test_heartbeat_keeps_applied_config_until_valid_update_is_fetched(http):
+    known_good = {"version": 3, "detection": {"confidence_threshold": 0.4, "cooldown_seconds": 8, "min_frames": 2}}
+    next_config = {"version": 4, "detection": {**known_good["detection"], "confidence_threshold": 0.7}}
+    fake = http({
+        ("GET", "/edge/config"): [
+            FakeResponse(200, known_good), FakeResponse(404),
+            FakeResponse(200, {"version": 4, "detection": {}}), FakeResponse(200, next_config),
+        ],
+        ("POST", "/edge/heartbeat"): [FakeResponse(200, {"latest_config_version": 4, "config_changed": True})],
+    })
+    hb = Heartbeat(api(), {})
+    hb.sync_config()
+    initial = hb.config
+    assert initial.version == 3
+    hb.beat()
+    hb.beat()
+    assert hb.config is initial
+    hb.beat()
+    hb.beat()
+    assert hb.config == AppliedConfig(4, DetectionSettings(0.7, 8, 2))
+    assert [call[2]["json"]["config_version"] for call in fake.calls if call[0] == "POST"] == [3, 3, 3, 4]
+    assert sum(call[0] == "GET" for call in fake.calls) == 4
 
 
 def test_heartbeat_api_down_is_raised_for_the_loop_to_log(http):
@@ -222,6 +254,18 @@ def test_heartbeat_api_down_is_raised_for_the_loop_to_log(http):
     with pytest.raises(requests.ConnectionError):
         hb.beat()
     assert hb.config_version == 0
+
+
+def test_heartbeat_reports_elapsed_process_uptime(http, monkeypatch):
+    fake = http({("POST", "/edge/heartbeat"): [FakeResponse(200, {"latest_config_version": 0})]})
+    times = iter([100.0, 100.9, 134.2])
+    monkeypatch.setattr("heartbeat.time.monotonic", lambda: next(times))
+    hb = Heartbeat(api(), {})
+
+    hb.beat()
+    hb.beat()
+
+    assert [call[2]["json"]["uptime_seconds"] for call in fake.calls] == [0, 34]
 
 
 # --- EventManager: building the API's EdgeEventCreate ----------------------
@@ -261,6 +305,18 @@ def test_event_matches_api_schema():
     assert event["bbox"] == {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}  # normalised 0..1
     jpg = cv2.imdecode(np.frombuffer(base64.b64decode(event["snapshot_base64"]), np.uint8), cv2.IMREAD_COLOR)
     assert jpg.shape == (100, 200, 3)
+
+
+def test_event_uses_captured_version_and_confidence_after_config_refresh():
+    emitter = FakeEmitter()
+    buffer = FakeFrameBuffer()
+    config = AppliedConfig(5, DetectionSettings(0.6, 8, 2))
+    frames = [Frame(1, image(), [Obj(0, 0, 10, 10, 0, conf=0.8)], ts=1.0)]
+
+    EventManager(emitter, FakeHeartbeat()).event_detection(frames, buffer, 9, config=config)
+
+    assert emitter.sent[1]["config_version"] == 5
+    assert buffer.clip_threshold == 0.6
 
 
 def test_each_event_gets_a_new_id():

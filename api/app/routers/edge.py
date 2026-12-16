@@ -24,7 +24,7 @@ router = APIRouter(prefix="/edge", tags=["edge"], dependencies=[Depends(require_
 
 @router.get("/config", response_model=EdgeConfig)
 def get_config(request: Request, response: Response, edge: EdgeDep, cameras: CamerasDep):
-    config = edge.get_config(shared_lock=True)
+    config = edge.get_config(lock="read")
     etag = f'"{config.version}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})

@@ -3,6 +3,7 @@ import threading
 
 from conftest import make_image
 from data import Frame
+from detection_config import AppliedConfig, DetectionSettings
 from worker import MAX_FRAMES_WITHOUT_PERSON, MAX_STALE_TIMEOUTS, Worker
 
 PERSON, EMPTY, TIMEOUT = "person", "empty", "timeout"
@@ -33,8 +34,10 @@ class ScriptedRecognizer:
 
     def __init__(self):
         self.person_ids = set()
+        self.thresholds = []
 
-    def recognize(self, image):
+    def recognize(self, image, *, confidence_threshold=None):
+        self.thresholds.append(confidence_threshold)
         frame_id = int(image[0, 0, 0])
         cls = 0 if frame_id in self.person_ids else 2
         return [FakeResult([FakeBox(cls)])]
@@ -66,11 +69,13 @@ class ScriptedFrameBuffer:
 class RecordingEventManager:
     def __init__(self):
         self.events = []
+        self.versions = []
         self.lock = threading.Lock()
 
-    def event_detection(self, detections, framebuffer, camera_id):
+    def event_detection(self, detections, framebuffer, camera_id, *, config):
         with self.lock:
             self.events.append([f.id for f in detections])
+            self.versions.append(config.version)
 
 
 class FakeRtmpServer:
@@ -78,9 +83,9 @@ class FakeRtmpServer:
         pass
 
 
-def make_worker(recognizer, fb, em):
-    worker = Worker(em, camera_id=2, rtmp_url="rtmp://test", recognizer=recognizer, framebuffer=fb)
-    worker.rtmp_server = FakeRtmpServer()  # never started, so the real one could not be stopped
+def make_worker(recognizer, fb, em, get_config=None):
+    worker = Worker(em, camera_id=2, rtsp_url=None, recognizer=recognizer, framebuffer=fb, get_config=get_config)
+    worker.source = FakeRtmpServer()  # never started, so the real one could not be stopped
     return worker
 
 
@@ -153,3 +158,51 @@ def test_stop_sends_pending_detections():
 
     assert em.events == [[1]]
     assert worker.detections == []
+
+
+def test_worker_applies_confidence_minimum_frames_and_cooldown(monkeypatch):
+    recognizer = ScriptedRecognizer()
+    recognizer.person_ids.update(range(8))
+    em = RecordingEventManager()
+    config = AppliedConfig(5, DetectionSettings(0.95, 10, 2))
+    worker = make_worker(recognizer, ScriptedFrameBuffer([], recognizer), em, lambda: config)
+    worker.process(Frame(0, make_image(0), []))
+    assert not worker.detections  # the recognized person scored 0.9
+    assert recognizer.thresholds == [0.95]
+
+    config = AppliedConfig(6, DetectionSettings(0.8, 10, 2))
+    now = 100
+    monkeypatch.setattr("worker.time.monotonic", lambda: now)
+    worker.process(Frame(1, make_image(1), []))
+    worker.flush(background=False)
+    assert em.events == []  # below the frame minimum
+    for frame_id in (2, 3):
+        worker.process(Frame(frame_id, make_image(frame_id), []))
+    worker.flush(background=False)
+
+    now = 109
+    for frame_id in (4, 5):
+        worker.process(Frame(frame_id, make_image(frame_id), []))
+    worker.flush(background=False)
+
+    now = 110
+    for frame_id in (6, 7):
+        worker.process(Frame(frame_id, make_image(frame_id), []))
+    worker.flush(background=False)
+    assert em.events == [[2, 3], [6, 7]]
+    assert em.versions == [6, 6]
+
+
+def test_changed_detection_settings_split_active_episode():
+    recognizer = ScriptedRecognizer()
+    recognizer.person_ids.update(range(3))
+    em = RecordingEventManager()
+    config = AppliedConfig(4, DetectionSettings(0.5, 0, 2))
+    worker = make_worker(recognizer, ScriptedFrameBuffer([], recognizer), em, lambda: config)
+    worker.process(Frame(0, make_image(0), []))  # too few frames under version 4
+    config = AppliedConfig(5, DetectionSettings(0.7, 0, 2))
+    worker.process(Frame(1, make_image(1), []))
+    worker.process(Frame(2, make_image(2), []))
+    worker.flush(background=False)
+    assert em.events == [[1, 2]]
+    assert em.versions == [5]

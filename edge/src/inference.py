@@ -21,13 +21,14 @@ class Recognize:
         self.model = YOLO(str(MODEL_PATH)) #model fetched from huggingface
         self.device = device if device is not None else _default_device()
 
-    def recognize(self,frame: np.ndarray):
-        return self.model.predict(source=frame,device=self.device,save=False,half=False)
+    def recognize(self, frame: np.ndarray, *, confidence_threshold: float | None = None):
+        options = {} if confidence_threshold is None else {"conf": confidence_threshold}
+        return self.model.predict(source=frame, device=self.device, save=False, half=False, **options)
 
-    def run_async(self, frames: list[Frame], classes=(PERSON,)):
+    def run_async(self, frames: list[Frame], classes=(PERSON,), *, confidence_threshold: float | None = None):
         detections = []
         for frame in frames:
-            res = self.recognize(frame.image)
+            res = self.recognize(frame.image, confidence_threshold=confidence_threshold)
             for r in res:
                 objs = []
                 for box in r.boxes:
