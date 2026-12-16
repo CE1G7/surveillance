@@ -180,6 +180,22 @@ Both routes require an administrator access token. To change only the confidence
 an `edge_config_updated` audit entry. The edge sees the new version through its heartbeat and
 fetches it from `/api/v1/edge/config`. Camera credentials and media retention are outside this admin endpoint.
 
+### Evidence retention
+
+Fresh installations default to 7 days.
+
+Administrators can use **Administration → Retention** or `GET` and `PATCH`
+`/api/v1/admin/retention`. The request and response format is `{"retention_days":7}`.
+The system-wide period must be an integer from 1 to 365 days. Changes increment the
+edge configuration version and record `retention_updated` with the old and new values.
+
+The API runs cleanup on startup and hourly thereafter. An event expires when its UTC
+`detected_at` is at least the configured number of days old. The current policy applies
+to existing events, including starred events. Cleanup permanently removes snapshots,
+clips and event records, keeping shared files until the last reference expires.
+Audit logs are separate: `retention_cleanup` records batch totals and
+`retention_cleanup_failed` records the number of events to retry next run.
+
 ### Edge device API
 
 | Method | Endpoint |

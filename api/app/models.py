@@ -128,8 +128,8 @@ class Event(Base):
     zone_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     config_version: Mapped[int] = mapped_column(Integer)
     starred: Mapped[bool] = mapped_column(Boolean, default=False)
-    snapshot_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    clip_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    snapshot_path: Mapped[str | None] = mapped_column(String(512), nullable=True, index=True)
+    clip_path: Mapped[str | None] = mapped_column(String(512), nullable=True, index=True)
     clip_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
@@ -175,6 +175,5 @@ class EdgeConfigRecord(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     # {"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 3}
     detection: Mapped[dict] = mapped_column(JsonType, default=dict)
-    # Events, snapshots and clips older than this are purged (GDPR retention). Placeholder default.
-    retention_days: Mapped[int] = mapped_column(Integer, default=90)
+    retention_days: Mapped[int] = mapped_column(Integer, default=7)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

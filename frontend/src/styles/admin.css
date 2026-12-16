@@ -39,6 +39,8 @@
 .audit-entries .admin-title { gap: 4px 12px; }
 .audit-entries .muted { font-size: 0.9em; }
 .admin-panel > h2 { margin-bottom: 12px; }
+.admin-retention { margin-top: var(--gap); }
+.admin-retention input { width: 8rem; }
 .admin-setting-label {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

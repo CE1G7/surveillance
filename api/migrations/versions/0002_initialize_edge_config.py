@@ -11,7 +11,7 @@ depends_on = None
 def upgrade() -> None:
     op.execute("""
         INSERT INTO edge_config (id, version, detection, retention_days, updated_at)
-        VALUES (1, 1, '{"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 3}', 90, now())
+        VALUES (1, 1, '{"confidence_threshold": 0.5, "cooldown_seconds": 20, "min_frames": 3}', 7, now())
         ON CONFLICT (id) DO NOTHING
     """)
 

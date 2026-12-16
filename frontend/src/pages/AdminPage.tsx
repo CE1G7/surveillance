@@ -6,15 +6,18 @@ import { AreaForm } from "../components/admin/AreaForm";
 import { AuditLog } from "../components/admin/AuditLog";
 import { CameraForm } from "../components/admin/CameraForm";
 import { EdgeSettings } from "../components/admin/EdgeSettings";
+import { RetentionSettings } from "../components/admin/RetentionSettings";
 import { UserForm } from "../components/admin/UserForm";
 import { PageHeader, type PageLink } from "../components/common/PageHeader";
 import { messageOf } from "../utils/formatting";
 import "../styles/admin.css";
 
-const sections = { users: "Users", areas: "Areas", cameras: "Cameras", edge: "Edge settings", audit: "Audit logs" };
+const sections = {
+  users: "Users", areas: "Areas", cameras: "Cameras", edge: "Edge settings", retention: "Retention", audit: "Audit logs",
+};
 const entity = { users: "user", areas: "area", cameras: "camera" };
-type AdminSection = Section | "edge" | "audit";
-const sectionKeys: AdminSection[] = ["users", "areas", "cameras", "edge", "audit"];
+type AdminSection = keyof typeof sections;
+const sectionKeys = Object.keys(sections) as AdminSection[];
 type Catalog = { users: User[]; areas: Area[]; cameras: Camera[] };
 type Selection = number | "new";
 type Mutation = (selection: Selection) => Promise<{ id: Selection | null; update: (catalog: Catalog) => Catalog }>;
@@ -99,7 +102,8 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
     }
   }
 
-  const isCatalog = section !== "edge" && section !== "audit";
+  const needsCatalog = section !== "edge" && section !== "retention";
+  const isCatalog = needsCatalog && section !== "audit";
   const items = isCatalog ? catalog?.[section] : undefined;
   const selected = items?.find((item) => item.id === selection);
   const editable = { busy: busy || confirmDelete, onDirty: () => setDirty(true) };
@@ -129,14 +133,15 @@ export function AdminPage({ user, operatorLink, onSignOut, onDirtyChange }: {
           ))}
         </nav>
         {section === "edge" && <EdgeSettings busy={busy} onBusyChange={setBusy} onDirtyChange={setDirty} />}
-        {section !== "edge" && notice && <p className="ok" role="status">{notice}</p>}
-        {section !== "edge" && loadError && (
+        {section === "retention" && <RetentionSettings busy={busy} onBusyChange={setBusy} onDirtyChange={setDirty} />}
+        {needsCatalog && notice && <p className="ok" role="status">{notice}</p>}
+        {needsCatalog && loadError && (
           <div className="admin-actions">
             <p className="error" role="alert">Could not load administration data: {loadError}</p>
             <button type="button" onClick={() => { setLoadError(""); setAttempt((value) => value + 1); }}>Retry</button>
           </div>
         )}
-        {section !== "edge" && !catalog && !loadError && <p role="status">Loading administration data…</p>}
+        {needsCatalog && !catalog && !loadError && <p role="status">Loading administration data…</p>}
         {section === "audit" && catalog && <AuditLog users={catalog.users} areas={catalog.areas} />}
         {isCatalog && catalog && items && (
           <div className="admin-grid">
