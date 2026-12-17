@@ -2,7 +2,7 @@ import queue
 import threading
 
 from conftest import make_image
-from data import Frame
+from data import Camera, Frame
 from detection_config import AppliedConfig, DetectionSettings
 from worker import MAX_FRAMES_WITHOUT_PERSON, MAX_STALE_TIMEOUTS, Worker
 
@@ -14,6 +14,7 @@ class FakeBox:
         self.cls = [cls]
         self.conf = [0.9]
         self.xyxy = [FakeTensor([1.0, 2.0, 3.0, 4.0])]
+        self.xyxyn = [FakeTensor([0.1, 0.2, 0.3, 0.4])]
 
 
 class FakeTensor:
@@ -67,13 +68,22 @@ class ScriptedFrameBuffer:
 
 
 class RecordingEventManager:
+    """events: frame ids of each finished event (its clip). alerts: frame ids seen when its alert went out."""
+
     def __init__(self):
         self.events = []
         self.versions = []
+        self.alerts = []
         self.lock = threading.Lock()
 
-    def event_detection(self, detections, framebuffer, camera_id, *, config):
+    def event_started(self, detections, camera_id, *, config):
         with self.lock:
+            self.alerts.append([f.id for f in detections])
+            return ("started", len(self.alerts))
+
+    def event_finished(self, started, detections, framebuffer, *, config):
+        with self.lock:
+            assert started == ("started", len(self.events) + 1)  # the clip belongs to its own alert
             self.events.append([f.id for f in detections])
             self.versions.append(config.version)
 
@@ -84,7 +94,7 @@ class FakeRtmpServer:
 
 
 def make_worker(recognizer, fb, em, get_config=None):
-    worker = Worker(em, camera_id=2, rtsp_url=None, recognizer=recognizer, framebuffer=fb, get_config=get_config)
+    worker = Worker(em, Camera(id=2, name="Drone", kind="drone", rtsp_url=None), recognizer=recognizer, framebuffer=fb, get_config=get_config)
     worker.source = FakeRtmpServer()  # never started, so the real one could not be stopped
     return worker
 
@@ -190,7 +200,27 @@ def test_worker_applies_confidence_minimum_frames_and_cooldown(monkeypatch):
         worker.process(Frame(frame_id, make_image(frame_id), []))
     worker.flush(background=False)
     assert em.events == [[2, 3], [6, 7]]
+    assert em.alerts == [[2, 3], [6, 7]]  # 4-5 fell in the cooldown: no alert, no clip
     assert em.versions == [6, 6]
+
+
+def test_alert_is_sent_while_the_person_is_still_in_view():
+    recognizer = ScriptedRecognizer()
+    recognizer.person_ids.update(range(5))
+    em = RecordingEventManager()
+    config = AppliedConfig(3, DetectionSettings(0.5, 0, 2))
+    worker = make_worker(recognizer, ScriptedFrameBuffer([], recognizer), em, lambda: config)
+
+    worker.process(Frame(0, make_image(0), []))
+    assert em.alerts == []                       # one frame: below the minimum
+    worker.process(Frame(1, make_image(1), []))
+    assert em.alerts == [[0, 1]]                 # sent on the frame that reached it
+    for frame_id in (2, 3, 4):
+        worker.process(Frame(frame_id, make_image(frame_id), []))
+    assert em.alerts == [[0, 1]] and em.events == []  # one alert per episode; no clip yet
+
+    worker.flush(background=False)
+    assert em.events == [[0, 1, 2, 3, 4]]        # the clip covers the whole episode
 
 
 def test_changed_detection_settings_split_active_episode():

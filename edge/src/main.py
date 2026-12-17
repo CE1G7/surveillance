@@ -23,6 +23,7 @@ def main():
         heartbeat.run()
     finally:
         workers.stop()
+        event_emitter.close()  # deliver queued alerts and clips before exiting
 
 
 if __name__ == "__main__":

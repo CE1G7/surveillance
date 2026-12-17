@@ -13,8 +13,8 @@ from worker import Worker
 
 
 def test_config_updates_reconcile_camera_streams(monkeypatch, recognizer):
-    def create(manager, cid, url, get_config):
-        worker = Worker(manager, cid, url, recognizer, FrameBuffer(24, 1, recognizer), get_config)
+    def create(manager, camera, get_config):
+        worker = Worker(manager, camera, recognizer, FrameBuffer(24, 1, recognizer), get_config)
         worker.start = Mock()
         worker.stop = Mock()
         return worker

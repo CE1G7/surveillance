@@ -1,6 +1,7 @@
 import base64
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import cv2
@@ -14,36 +15,56 @@ from heartbeat import Heartbeat
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class StartedEvent:
+    """An event already handed to the emitter; its clip follows when the episode ends."""
+    id: uuid.UUID
+    body: dict  # kept so the clip can be buffered together with its event if the API is down
+
+
 class EventManager:
+    """Two phases per event: the alert with a snapshot as soon as a person is confirmed,
+    then the clip for the same event id once the person has gone."""
+
     def __init__(self, eventemitter: EventEmitter, heartbeat: Heartbeat):
         self.eventemitter = eventemitter
-        self.heartbeat = heartbeat  
+        self.heartbeat = heartbeat
 
-    def event_detection(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int,
-                        *, config: AppliedConfig | None = None):
+    def event_started(self, detections: list[Frame], camera_id: int,
+                      *, config: AppliedConfig | None = None) -> StartedEvent | None:
+        """Queue the alert for the frames seen so far. None if it could not be built."""
         try:
-            self.send_event(detections, framebuffer, camera_id, config=config)
+            best_frame, best = _best_detection(detections)
+            event = {
+                "camera_id": camera_id,
+                "detected_at": _iso(detections[0].ts),
+                "confidence": _clamp(best.conf if best.conf is not None else 0.0),
+                "bbox": _normalised_bbox(best, best_frame.image),
+                "zone_id": None,  # the edge does no zone test yet
+                "config_version": config.version if config is not None else self.heartbeat.config_version,
+                "snapshot_base64": _snapshot(best_frame, best),
+            }
+            started = StartedEvent(uuid.uuid4(), event)
+            self.eventemitter.submit_event(started.id, started.body)
+            return started
         except Exception:
-            ids = f"{detections[0].id}-{detections[-1].id}" if detections else "empty"
-            log.exception("event for frames %s failed and was not sent", ids)
+            log.exception("alert for frames %s failed and was not sent", _frame_ids(detections))
+            return None
 
-    #Build the clip in memory and send it with the event to the API
-    def send_event(self, detections: list[Frame], framebuffer: FrameBuffer, camera_id: int,
-                   *, config: AppliedConfig | None = None):
-        best_frame, best = _best_detection(detections)
-        threshold = config.detection.confidence_threshold if config is not None else None
-        options = {} if threshold is None else {"confidence_threshold": threshold}
-        clip, _ = framebuffer.get_clip(detections=detections, **options)
-        event = {
-            "camera_id": camera_id,
-            "detected_at": _iso(detections[0].ts),
-            "confidence": _clamp(best.conf if best.conf is not None else 0.0),
-            "bbox": _normalised_bbox(best, best_frame.image),
-            "zone_id": None,  # the edge does no zone test yet
-            "config_version": config.version if config is not None else self.heartbeat.config_version,
-            "snapshot_base64": _snapshot(best_frame, best),
-        }
-        self.eventemitter.emit(uuid.uuid4(), event, clip)
+    def event_finished(self, started: StartedEvent, detections: list[Frame], framebuffer: FrameBuffer,
+                       *, config: AppliedConfig | None = None):
+        """Build the clip of the whole episode and queue it for the event sent earlier."""
+        try:
+            threshold = config.detection.confidence_threshold if config is not None else None
+            options = {} if threshold is None else {"confidence_threshold": threshold}
+            clip, _ = framebuffer.get_clip(detections=detections, **options)
+            self.eventemitter.submit_clip(started.id, started.body, clip)
+        except Exception:
+            log.exception("clip for event %s (frames %s) failed and was not sent", started.id, _frame_ids(detections))
+
+
+def _frame_ids(detections: list[Frame]) -> str:
+    return f"{detections[0].id}-{detections[-1].id}" if detections else "empty"
 
 
 def _best_detection(detections: list[Frame]) -> tuple[Frame, Obj]:
