@@ -359,14 +359,14 @@ def test_ambiguous_drones_start_no_drone_worker():
 def test_disabling_a_camera_keeps_its_pending_events(tmp_path, clock):
     buffer = EventBuffer(tmp_path / "events", clock=clock)
     uid = __import__("uuid").uuid4()
-    buffer.begin(uid, {"camera_id": 7, "detected_at": "2026-12-14T00:00:00+00:00", "confidence": 0.9,
-                       "bbox": None, "zone_id": None, "config_version": 2})
+    buffer.create_alert(uid, {"camera_id": 7, "detected_at": "2026-12-14T00:00:00+00:00", "confidence": 0.9,
+                              "bbox": None, "zone_id": None, "config_version": 2})
     sup = CameraSupervisor(Factory(), None)
     sup.apply(parse_config(config()))
     off = config(version=3)
     camera(off, 7)["enabled"] = False
     sup.apply(parse_config(off))
-    assert sup.workers == {} and buffer.ids() == [uid] and buffer.state(uid)["alert"] == "pending"
+    assert sup.workers == {} and buffer.ids() == [uid] and buffer.get(uid)["alert_sent"] is False
 
 
 def test_late_configuration_after_shutdown_starts_nothing():

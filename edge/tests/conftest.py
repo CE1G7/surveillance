@@ -193,14 +193,13 @@ def settle(buffer, emitter, manager=None, clock=None, rounds=200):
     for _ in range(rounds):
         progressed = False
         if manager is not None:
-            progressed |= bool(manager.process_queue())
-            progressed |= manager.encode_once()
+            progressed |= bool(manager.step_windows())
+            progressed |= manager.encode_queue.run_one(block=False)
         progressed |= emitter.run_once("alerts")
         progressed |= emitter.run_once("clips")
         if not progressed:
-            ops = ("post", "reconcile", "put") + (("encode",) if manager is not None else ())
-            due = buffer.next_due(ops)
-            if due is None or clock is None:
+            dues = [d for d in (buffer.next_due("alerts"), buffer.next_due("clips")) if d is not None]
+            if not dues or clock is None:
                 return
-            clock.now = max(clock.now, due)
+            clock.now = max(clock.now, min(dues))
     raise AssertionError("pipeline did not settle")

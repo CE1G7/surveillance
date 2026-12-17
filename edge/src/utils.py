@@ -1,4 +1,3 @@
-import hashlib
 import inspect
 import os
 import sys
@@ -20,14 +19,6 @@ def supports_keyword(fn, name: str) -> bool:
     except (TypeError, ValueError):
         return False
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
-def sha256_file(path, chunk=1 << 20) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as src:
-        while block := src.read(chunk):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def timing_stats(samples) -> dict:
