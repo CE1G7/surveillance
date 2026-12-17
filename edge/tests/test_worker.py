@@ -55,7 +55,7 @@ class ScriptedFrameBuffer:
 
     def get_frame(self, timeout):
         if not self.steps:
-            self.worker._stop.set()
+            self.worker.stop_event.set()
             raise queue.Empty
         step = self.steps.pop(0)
         if step == TIMEOUT:
