@@ -2,7 +2,7 @@ import queue
 import threading
 
 from conftest import make_image
-from data import Frame
+from data import Camera, Frame
 from detection_config import AppliedConfig, DetectionSettings
 from worker import MAX_FRAMES_WITHOUT_PERSON, MAX_STALE_TIMEOUTS, Worker
 
@@ -84,7 +84,7 @@ class FakeRtmpServer:
 
 
 def make_worker(recognizer, fb, em, get_config=None):
-    worker = Worker(em, camera_id=2, rtsp_url=None, recognizer=recognizer, framebuffer=fb, get_config=get_config)
+    worker = Worker(em, Camera(id=2, name="Drone", kind="drone", rtsp_url=None), recognizer=recognizer, framebuffer=fb, get_config=get_config)
     worker.source = FakeRtmpServer()  # never started, so the real one could not be stopped
     return worker
 
