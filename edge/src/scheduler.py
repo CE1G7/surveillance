@@ -313,8 +313,10 @@ class InferenceScheduler:
     ):
         self.detector = detector
         self.policy = policy or Policy()
-        prof = getattr(detector, "profile", None)
-        det_max = getattr(prof, "batch_max", 1) if prof is not None else 1
+        det_max = getattr(detector, "batch_max", None)
+        if det_max is None:
+            prof = getattr(detector, "profile", None)
+            det_max = getattr(prof, "batch_max", 1) if prof is not None else 1
         self.max_batch = max(1, int(det_max if max_batch is None else min(max_batch, det_max)))
         self.monotonic = monotonic
         self.async_post = bool(async_post)

@@ -7,7 +7,6 @@ import pytest
 from conftest import FakeClock, make_image
 from config import parse_config
 from framebuffer import FrameBuffer
-from inference import Profile
 from scheduler import InferenceScheduler, Policy
 from supervisor import CameraSupervisor
 from tracking import Detections
@@ -22,7 +21,7 @@ class FakeBatchDetector:
     """Returns a person box iff image pixel [0,0,0] >= 100. Tracks real batch sizes."""
 
     def __init__(self, batch_max=4):
-        self.profile = Profile.dynamic(1, min(2, batch_max), batch_max)
+        self.batch_max = batch_max
         self.batches = []
 
     def predict_batch(self, images):

@@ -1,7 +1,6 @@
 """3D / P2-04 / P2-06: Graceful shutdown under blocked capture, encoder & HTTP upload,
 offline restart reconciliation, startup publish-lock/corrupt-engine fallback, and
 Docker/Compose packaging hygiene on CPU."""
-import fcntl
 import json
 import os
 import threading
@@ -19,7 +18,6 @@ from eventemitter import EdgeApi, EventEmitter
 from EventManager import EventManager
 from framebuffer import FrameBuffer
 from heartbeat import Heartbeat
-from inference import Detector, IncompatibleModel, Profile
 from main import shutdown, write_health
 from scheduler import InferenceScheduler
 from supervisor import CameraSupervisor
@@ -87,7 +85,7 @@ def test_p2_04_shutdown_bounded_under_blocked_rtsp_encoder_and_http_then_reconci
     emitter.start()
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 2)
+        batch_max = 2
 
         def predict_batch(self, imgs):
             return [Detections([], [], []) for _ in imgs]
@@ -200,66 +198,6 @@ def test_p2_04_edge_api_cancel_interrupts_retry_sleep_immediately():
     assert time.monotonic() - t0 < 1.0
 
 
-def test_p2_06_corrupt_engine_falls_back_cleanly_and_honors_publish_lock(tmp_path):
-    pub = tmp_path / "published"
-    eng_dir = pub / "demo_engine"
-    eng_dir.mkdir(parents=True)
-    engine = eng_dir / "model.engine"
-    engine.write_bytes(b"corrupted-bytes")
-    (eng_dir / "model.engine.json").write_text(json.dumps({
-        "name": "demo_engine",
-        "engine": {"sha256": "0" * 64},
-        "validation": {"passed": True},
-    }))
-    fallback = tmp_path / "yolo26m.pt"
-    fallback.write_bytes(b"pt-fallback")
-
-    lock_path = pub / ".publish.lock"
-    lock_path.write_bytes(b"")
-
-    # Hold exclusive publish lock briefly in another fd to prove startup waits on LOCK_SH
-    fd = os.open(lock_path, os.O_RDWR)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    loaded = []
-
-    class FakeBackend:
-        format = "pt"
-        names = {0: "person"}
-        task = "detect"
-        stride = 32
-        profile = Profile.dynamic(1, 1, 1)
-        declared_final = False
-
-        def prepare(self, x):
-            return x
-
-        def __call__(self, x):
-            import numpy as np
-            return np.zeros((x.shape[0], 5, 8400), dtype=np.float32)
-
-        def synchronize(self):
-            pass
-
-    def loader(path, device, half, bmax):
-        loaded.append(Path(path).name)
-        return FakeBackend()
-
-    def release_later():
-        time.sleep(0.15)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-    threading.Thread(target=release_later, daemon=True).start()
-    t0 = time.monotonic()
-    det = Detector(engine, fallback=fallback, device="cpu", warmup=1, loader=loader)
-    elapsed = time.monotonic() - t0
-
-    assert elapsed >= 0.12  # waited for publish lock release before verifying manifest
-    assert det.fallback is not None and det.fallback["active"] is True
-    assert "corrupt" in det.fallback["reason"]
-    assert loaded == ["yolo26m.pt"]
-
-
 def test_health_file_atomic_write(tmp_path):
     hf = tmp_path / "health" / "edge_health.json"
     write_health(hf, {"pid": os.getpid(), "ts": 123.4, "degraded": False})
@@ -284,11 +222,10 @@ def test_jetson_packaging_files_and_dockerignore_hygiene():
     for must_ignore in (".env", "tests/", "tools/", "/models/", "engines/", "event_buffer/", "*.engine", "*.onnx"):
         assert must_ignore in ignore
 
-    # P2-A08: compose binds RTMP to loopback by default & requires publish lock; MediaMTX has no all_others wildcard
+    # P2-A08: compose binds RTMP to loopback by default; MediaMTX has no all_others wildcard
     import yaml
     compose = (REPO / "deploy" / "docker-compose.edge.yml").read_text()
     assert "${MEDIAMTX_BIND_ADDR:-127.0.0.1}:1935:1935" in compose
-    assert 'EDGE_REQUIRE_PUBLISH_LOCK: "1"' in compose
     assert yaml.safe_load(compose)["services"]["edge"]["environment"]["ENCODER_GST_MUX"] == "remux"
     mtx_cfg = yaml.safe_load((REPO / "deploy" / "mediamtx.yml").read_text())
     assert list(mtx_cfg["paths"].keys()) == ["live/stream"]
@@ -318,7 +255,7 @@ def test_p1_a01_single_stuck_tracker_shutdown_respects_budget_and_busy_superviso
             return None
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
         def predict_batch(self, imgs):
             return [Detections([[10, 10, 40, 40]], [0.9], [0]) for _ in imgs]
 
@@ -373,7 +310,7 @@ def test_p1_a02_worker_stop_propagates_capture_false_and_keeps_supervisor_draini
         def finish(self, *a): pass
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
 
     created = []
 
@@ -443,7 +380,7 @@ def test_p1_a03_removal_fences_before_unregister_preventing_late_alert():
             return TrackResult(cid, epoch, fid, 0, [tr])
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
         def predict_batch(self, imgs):
             return [Detections([[10, 10, 40, 40]], [0.9], [0]) for _ in imgs]
 
@@ -488,103 +425,6 @@ def test_p1_a03_removal_fences_before_unregister_preventing_late_alert():
     sched.stop(timeout=2.0)
 
 
-def test_p2_a06_publish_lock_permission_missing_and_timeout_trigger_fallback(tmp_path, monkeypatch):
-    """P2-A06: Inaccessible/missing (when required) or timed-out .publish.lock never skips
-    locking silently; Detector activates explicit fallback cleanly."""
-    import inference
-
-    pub = tmp_path / "published"
-    eng_dir = pub / "demo_engine"
-    eng_dir.mkdir(parents=True)
-    engine = eng_dir / "model.engine"
-    engine.write_bytes(b"valid-engine")
-    (eng_dir / "model.engine.json").write_text(json.dumps({
-        "name": "demo_engine",
-        "engine": {"sha256": inference.sha256_file(engine)},
-        "validation": {"passed": True},
-        "output": {"layout": "raw"},
-        "model": {"nc": 1},
-        "policy": {"quantize": 16, "nms": None},
-        "input": {"shape": [1, 3, 128, 128]},
-    }))
-    fallback = tmp_path / "yolo26m.pt"
-    fallback.write_bytes(b"pt-fallback")
-
-    class FakeBackend:
-        format = "pt"
-        names = {0: "person"}
-        task = "detect"
-        stride = 32
-        profile = Profile.dynamic(1, 1, 1)
-        declared_final = False
-        def prepare(self, x): return x
-        def __call__(self, x):
-            import numpy as np
-            return np.zeros((x.shape[0], 5, 8400), dtype=np.float32)
-        def synchronize(self): pass
-
-    # 1) Missing lock when EDGE_REQUIRE_PUBLISH_LOCK=1 -> explicit fallback
-    det1 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
-                    loader=lambda *a: FakeBackend(),
-                    environ={"EDGE_REQUIRE_PUBLISH_LOCK": "1"})
-    assert det1.fallback is not None and "publish lock" in det1.fallback["reason"]
-
-    # 2) Existing lock with PermissionError -> explicit fallback (even with require_lock=0)
-    lock_path = pub / ".publish.lock"
-    lock_path.write_bytes(b"")
-    real_open = os.open
-
-    def deny_lock(p, *a, **k):
-        if Path(p) == lock_path:
-            raise PermissionError("permission denied")
-        return real_open(p, *a, **k)
-
-    monkeypatch.setattr(os, "open", deny_lock)
-    det2 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
-                    loader=lambda *a: FakeBackend(),
-                    environ={"EDGE_REQUIRE_PUBLISH_LOCK": "0"})
-    assert det2.fallback is not None and "publish lock" in det2.fallback["reason"]
-    monkeypatch.undo()
-
-    # 3) Held exclusive lock exceeding timeout -> explicit fallback
-    fd = os.open(lock_path, os.O_RDWR)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    try:
-        det3 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
-                        loader=lambda *a: FakeBackend(),
-                        environ={"EDGE_PUBLISH_LOCK_TIMEOUT_S": "0.1"})
-        assert det3.fallback is not None and "busy" in det3.fallback["reason"]
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-    # 4) P2-A06: lstat PermissionError on unreadable lock dir -> explicit fallback (never skipped!)
-    real_lstat = os.lstat
-
-    def deny_lstat(p, *a, **k):
-        if Path(p) == lock_path:
-            raise PermissionError("dir unreadable")
-        return real_lstat(p, *a, **k)
-
-    monkeypatch.setattr(os, "lstat", deny_lstat)
-    det4 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
-                    loader=lambda *a: FakeBackend(),
-                    environ={"EDGE_REQUIRE_PUBLISH_LOCK": "0"})
-    assert det4.fallback is not None and "publish lock" in det4.fallback["reason"]
-    monkeypatch.undo()
-
-    # 5) P2-A06: FIFO at .publish.lock must NOT block past timeout -> fails promptly & falls back
-    lock_path.unlink()
-    os.mkfifo(lock_path)
-    t0 = time.monotonic()
-    det5 = Detector(engine, fallback=fallback, device="cpu", warmup=1,
-                    loader=lambda *a: FakeBackend(),
-                    environ={"EDGE_PUBLISH_LOCK_TIMEOUT_S": "0.05"})
-    dt = time.monotonic() - t0
-    assert dt < 0.25
-    assert det5.fallback is not None and "regular file" in det5.fallback["reason"]
-
-
 def test_p1_a01_worker_stop_bounded_when_eventmanager_cv_is_blocked(tmp_path):
     """P1-A01: Even when EventManager._cv is held busy during _close(), Worker.stop(0.04)
     returns False promptly within its deadline."""
@@ -593,7 +433,7 @@ def test_p1_a01_worker_stop_bounded_when_eventmanager_cv_is_blocked(tmp_path):
     em = EventManager(eb, hb, post_empty_s=0.05, result_wait_s=0.05)
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
         def recognize(self, im):
             return Detections([[10, 10, 40, 40]], [0.9], [0])
 
@@ -640,7 +480,7 @@ def test_p1_a02_stop_all_keeps_draining_across_repeated_calls_until_stopped():
         def finish(self, *a): pass
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
 
     w = Worker(_EM(), 1, capture=cap, framebuffer=fb, recognizer=_Det(),
                runtime=default_runtime(1, min_frames=1), external_inference=True)
@@ -679,7 +519,7 @@ def test_p1_a03_worker_created_concurrently_with_fence_all_is_fenced_and_cannot_
         def finish(self, *a): pass
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
 
     def slow_factory(rt, src):
         fb = FrameBuffer(camera_id=rt.camera.id)
@@ -733,7 +573,7 @@ def test_r3_fence_all_during_stop_and_concurrent_draining_no_keyerror():
         def finish(self, *a): pass
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
 
     w = Worker(_EM(), 1, framebuffer=fb, recognizer=_Det(),
                runtime=default_runtime(1, min_frames=1), external_inference=True)
@@ -772,7 +612,7 @@ def test_r3_worker_close_exception_returns_false():
         def finish(self, *a): pass
 
     class _Det:
-        profile = Profile.dynamic(1, 1, 1)
+        batch_max = 1
 
     fb = FrameBuffer(camera_id=1)
     w = Worker(_EM(), 1, framebuffer=fb, recognizer=_Det(),

@@ -33,8 +33,6 @@ services:
       # On JetPack 6 the direct qtmux route can lose the last frame. Remux keeps NVENC.
       ENCODER_GST_MUX: "remux"
       EDGE_MODEL_PATH: "${EDGE_MODEL_PATH:-/engines/best_fp16_1280_b4_dyn_nmsext_01317160b402/model.engine}"
-      EDGE_REQUIRE_MANIFEST: "1"
-      EDGE_REQUIRE_PUBLISH_LOCK: "1"
       EVENT_BUFFER_DIR: "/state/event_buffer"
       EDGE_CONFIG_CACHE: "/state/config/config.json"
       EDGE_STOP_TIMEOUT_S: "8"

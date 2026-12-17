@@ -71,8 +71,8 @@ def main():
     # to EDGE_MODEL_FALLBACK explicitly (ERROR log + metrics), never silently.
     recognizer = Detector()
     info = recognizer.info()
-    log.info("detector: %s (%s output, input %s, fallback %s)", info["model"], info["layout"], info["imgsz"],
-             "ACTIVE: " + info["fallback"]["reason"] if info["fallback"] else "no")
+    log.info("detector: %s (imgsz %s, batch_max %s, fallback %s)", info["model"], info["imgsz"],
+             info["batch_max"], "ACTIVE: " + info["fallback"]["reason"] if info["fallback"] else "no")
 
     scheduler = InferenceScheduler(recognizer) if EDGE_SCHEDULER_ENABLED else None
     heartbeat.scheduler = scheduler

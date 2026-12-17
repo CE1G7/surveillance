@@ -1,2 +1,15 @@
 # Edge / Nvidia Jetson
-This module contains the source code for the edge device, which is to receive the video stream from the drone / drone controller (TBD), run inference, and publish results to backend.
+
+This service ingests drone and fixed-camera streams, runs person detection and tracking, and publishes two-phase alerts (immediate alert + snapshot, then MP4 clip) to the backend API.
+
+## Model selection (`EDGE_MODEL_PATH`)
+
+Set `EDGE_MODEL_PATH` to a PyTorch checkpoint (`.pt`) or a TensorRT engine (`.engine`). If unset, the service defaults to `edge/src/models/yolo26m.pt`; if the configured model fails to load, it logs an error and falls back to `EDGE_MODEL_FALLBACK` (default `yolo26m.pt`, or `none` to fail fast).
+
+To build a dynamic FP16 TensorRT engine directly on the Jetson with Ultralytics:
+
+```bash
+yolo export model=edge/src/models/yolo26m.pt format=engine imgsz=1280 half=True dynamic=True batch=4
+```
+
+Keep built `.engine` files outside Git (e.g. under `/mnt/data/surveillance_yolo/engines/published/`).
