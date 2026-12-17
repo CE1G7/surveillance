@@ -37,7 +37,7 @@ class Worker:
         self.source.camera_name = camera.name
         self.eventmanager = eventmanager
         self.thread = threading.Thread(target=self._run)
-        self.stop = threading.Event()
+        self.stop_event = threading.Event()
         self.detections = []
         self.steps_since_valid_detection = 0
         self.stale_count = 0
@@ -57,7 +57,7 @@ class Worker:
         self.source.start()
 
     def stop(self):
-        self.stop.set()
+        self.stop_event.set()
         self.source.stop()
         self.thread.join()
         self.flush(background=False)
@@ -69,7 +69,7 @@ class Worker:
                 or self.stale_count > MAX_STALE_TIMEOUTS)
 
     def _run(self):
-        while not self.stop.is_set():
+        while not self.stop_event.is_set():
             if self.should_flush():
                 self.flush()
             try:
