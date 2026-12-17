@@ -276,46 +276,54 @@ class FakeHeartbeat:
 
 class FakeEmitter:
     def __init__(self):
-        self.sent = None
+        self.events = []
+        self.clips = []
 
-    def emit(self, event_id, event, clip):
-        self.sent = (event_id, event, clip)
+    def submit_event(self, event_id, event):
+        self.events.append((event_id, event))
+
+    def submit_clip(self, event_id, event, clip):
+        self.clips.append((event_id, event, clip))
 
 
 def image(h=100, w=200):
     return np.zeros((h, w, 3), dtype=np.uint8)
 
 
-def test_event_matches_api_schema():
+def test_alert_matches_api_schema_and_is_sent_without_a_clip():
     emitter = FakeEmitter()
     detections = [
         Frame(5, image(), [Obj(20, 10, 60, 50, 0, conf=0.6)], ts=1_700_000_000.5),
         Frame(6, image(), [Obj(50, 25, 150, 75, 0, conf=0.9)], ts=1_700_000_001.0),
     ]
 
-    EventManager(emitter, FakeHeartbeat()).event_detection(detections, FakeFrameBuffer(), 9)
+    started = EventManager(emitter, FakeHeartbeat()).event_started(detections, 9)
 
-    event_id, event, clip = emitter.sent
-    assert isinstance(event_id, uuid.UUID) and clip == b"clip"
+    [(event_id, event)] = emitter.events
+    assert emitter.clips == []
+    assert isinstance(event_id, uuid.UUID) and started.id == event_id and started.body is event
     assert set(event) == {"camera_id", "detected_at", "confidence", "bbox", "zone_id",
                           "config_version", "snapshot_base64"}
     assert event["camera_id"] == 9 and event["config_version"] == 7
     assert event["detected_at"] == "2023-11-14T22:13:20.500000+00:00"  # first frame's time
-    assert event["confidence"] == 0.9                                   # best box
+    assert event["confidence"] == 0.9                                   # best box so far
     assert event["bbox"] == {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}  # normalised 0..1
     jpg = cv2.imdecode(np.frombuffer(base64.b64decode(event["snapshot_base64"]), np.uint8), cv2.IMREAD_COLOR)
     assert jpg.shape == (100, 200, 3)
 
 
-def test_event_uses_captured_version_and_confidence_after_config_refresh():
+def test_clip_follows_for_the_same_event_with_captured_config():
     emitter = FakeEmitter()
     buffer = FakeFrameBuffer()
     config = AppliedConfig(5, DetectionSettings(0.6, 8, 2))
     frames = [Frame(1, image(), [Obj(0, 0, 10, 10, 0, conf=0.8)], ts=1.0)]
+    em = EventManager(emitter, FakeHeartbeat())
 
-    EventManager(emitter, FakeHeartbeat()).event_detection(frames, buffer, 9, config=config)
+    started = em.event_started(frames, 9, config=config)
+    em.event_finished(started, frames + [Frame(2, image(), [], ts=2.0)], buffer, config=config)
 
-    assert emitter.sent[1]["config_version"] == 5
+    assert emitter.events[0][1]["config_version"] == 5
+    assert emitter.clips == [(started.id, started.body, b"clip")]
     assert buffer.clip_threshold == 0.6
 
 
@@ -323,16 +331,60 @@ def test_each_event_gets_a_new_id():
     emitter = FakeEmitter()
     em = EventManager(emitter, FakeHeartbeat())
     dets = [Frame(1, image(), [Obj(0, 0, 10, 10, 0, conf=0.5)], ts=1.0)]
-    em.event_detection(dets, FakeFrameBuffer(), 9); first = emitter.sent[0]
-    em.event_detection(dets, FakeFrameBuffer(), 9); assert emitter.sent[0] != first
+    first, second = em.event_started(dets, 9), em.event_started(dets, 9)
+    assert first.id != second.id
 
 
-def test_event_failure_is_logged_not_raised(caplog):
+def test_failures_are_logged_not_raised(caplog):
     class BrokenBuffer:
         def get_clip(self, detections):
             raise IndexError("deque index out of range")
 
     em = EventManager(FakeEmitter(), FakeHeartbeat())
-    em.event_detection([Frame(3, image(), [Obj(0, 0, 1, 1, 0, conf=0.5)]), Frame(9, image(), [])], BrokenBuffer(), 9)
+    assert em.event_started([Frame(3, image(), [])], 9) is None
+    assert "alert for frames 3-3 failed" in caplog.text
 
-    assert "frames 3-9 failed" in caplog.text
+    frames = [Frame(3, image(), [Obj(0, 0, 1, 1, 0, conf=0.5)]), Frame(9, image(), [])]
+    em.event_finished(em.event_started(frames, 9), frames, BrokenBuffer())
+    assert "(frames 3-9) failed" in caplog.text
+
+
+# --- EventEmitter: alert first, clip later -----------------------------------
+
+def test_clip_is_uploaded_to_the_event_sent_earlier(http):
+    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(201, ACK)],
+                 ("PUT", f"/events/{EVENT_ID}/clip"): [FakeResponse(200, {})]})
+    emitter = EventEmitter(api())
+    emitter.submit_clip(EVENT_ID, {"camera_id": 1}, b"video")  # queued first...
+    emitter.submit_event(EVENT_ID, {"camera_id": 1})            # ...but the alert still goes first
+    emitter.close()
+
+    assert [m for m, _, _ in fake.calls] == ["POST", "PUT"]
+    assert "data" not in fake.calls[0][2]  # the alert carries no clip
+    assert fake.calls[1][2]["data"] == b"video"
+
+
+def test_clip_for_a_buffered_event_joins_it_in_the_buffer(http, tmp_path):
+    buffer = EventBuffer(tmp_path)
+    emitter = EventEmitter(api(), buffer)
+    http({("POST", f"/events/{EVENT_ID}"): [requests.ConnectionError("down")]})
+    emitter.emit(EVENT_ID, {"camera_id": 1})
+
+    fake = http({})
+    assert emitter.attach_clip(EVENT_ID, {"camera_id": 1}, b"video") is False
+    assert fake.calls == []                                   # not tried while its event waits
+    [item] = buffer.pending()
+    assert item.load() == ({"camera_id": 1}, b"video")
+
+
+def test_clip_upload_failure_buffers_event_and_clip_for_replay(http, tmp_path):
+    buffer = EventBuffer(tmp_path)
+    emitter = EventEmitter(api(), buffer)
+    http({("PUT", "/clip"): [requests.ConnectionError("down")]})
+    assert emitter.attach_clip(EVENT_ID, {"camera_id": 1}, b"video") is False
+
+    fake = http({("POST", f"/events/{EVENT_ID}"): [FakeResponse(200, {**ACK, "created": False})],
+                 ("PUT", "/clip"): [FakeResponse(200, {})]})
+    assert emitter.flush() == 1
+    assert [m for m, _, _ in fake.calls] == ["POST", "PUT"]   # known event, then its clip
+    assert fake.calls[1][2]["data"] == b"video"

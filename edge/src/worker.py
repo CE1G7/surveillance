@@ -12,7 +12,7 @@ from framebuffer import FrameBuffer
 from streaming import RTMPServer, RTSPClient
 import cv2
 if TYPE_CHECKING:
-    from EventManager import EventManager
+    from EventManager import EventManager, StartedEvent
     from inference import Recognize
 
 MAX_FRAMES_WITHOUT_PERSON = 20
@@ -37,7 +37,7 @@ class Worker:
         self.source.camera_name = camera.name
         self.eventmanager = eventmanager
         self.thread = threading.Thread(target=self._run)
-        self._stop = threading.Event()
+        self.stop = threading.Event()
         self.detections = []
         self.steps_since_valid_detection = 0
         self.stale_count = 0
@@ -45,6 +45,7 @@ class Worker:
         self.event_config = DEFAULT_CONFIG
         self.event_started_at = 0.0
         self.last_event_started_at = float("-inf")
+        self.started_event: StartedEvent | None = None  # the alert already sent for this episode
 
     def update_camera(self, camera: Camera):
         """Swap in new settings for the same stream; a changed rtsp_url needs a new Worker."""
@@ -56,20 +57,20 @@ class Worker:
         self.source.start()
 
     def stop(self):
-        self._stop.set()
+        self.stop.set()
         self.source.stop()
         self.thread.join()
         self.flush(background=False)
 
-    def _should_flush(self) -> bool:
+    def should_flush(self) -> bool:
         if not self.detections:
             return False
         return (self.steps_since_valid_detection > MAX_FRAMES_WITHOUT_PERSON
                 or self.stale_count > MAX_STALE_TIMEOUTS)
 
     def _run(self):
-        while not self._stop.is_set():
-            if self._should_flush():
+        while not self.stop.is_set():
+            if self.should_flush():
                 self.flush()
             try:
                 frame = self.framebuffer.get_frame(timeout=1)
@@ -84,14 +85,14 @@ class Worker:
         if self.detections and config.detection != self.event_config.detection:
             self.flush()
         threshold = config.detection.confidence_threshold
-        options = {"zone":self.camera.zones[0]} if threshold is None else {"confidence_threshold": threshold, "zone":self.camera.zones[0]}
+        options = {} if threshold is None else {"confidence_threshold": threshold}
         objs = []
         for r in self.recognizer.recognize(frame.image, **options) or []:
             for box in r.boxes:
                 bcls = int(box.cls[0])
                 confidence = float(box.conf[0])
                 xn1,yn1,xn2,yn2 = box.xyxyn[0].tolist()
-                if bcls == 0 and (threshold is None or confidence >= threshold) and self.within_roi(xn1,yn1,xn2,yn2,self.camera.zones.polygon):
+                if bcls == 0 and (threshold is None or confidence >= threshold) and (self.camera.kind == "drone" or self.within_roi(xn1,yn1,xn2,yn2,self.camera.zones.polygon)):
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
                     objs.append(Obj(x1, y1, x2, y2, bcls, confidence))
         if objs:
@@ -100,6 +101,7 @@ class Worker:
                 self.event_config = config
             self.steps_since_valid_detection = 0
             self.detections.append(Frame(frame.id, frame.image, objs, frame.ts))
+            self.maybe_start_event()
         else:
             self.steps_since_valid_detection += 1
 
@@ -121,18 +123,32 @@ class Worker:
         return (intersection / union) > IOU_THRESHOLD
 
 
+    def maybe_start_event(self):
+        if self.started_event is not None:
+            return
+        settings = self.event_config.detection
+        if len(self.detections) < settings.min_frames:
+            return
+        if self.event_started_at - self.last_event_started_at < settings.cooldown_seconds:
+            return
+        self.started_event = self.eventmanager.event_started(self.detections, self.camera.id, config=self.event_config)
+        if self.started_event is not None:
+            self.last_event_started_at = self.event_started_at
+
     def flush(self, *, background: bool = True):
         detections, self.detections = self.detections, []
+        started, self.started_event = self.started_event, None
         self.steps_since_valid_detection = 0
         self.stale_count = 0
+        if started is None:
+            return  # too few frames, in cooldown, or the alert failed: no clip either
         config = self.event_config
-        if len(detections) < config.detection.min_frames:
-            return
-        if self.event_started_at - self.last_event_started_at < config.detection.cooldown_seconds:
-            return
-        self.last_event_started_at = self.event_started_at
-        args = (detections, self.framebuffer, self.camera.id)
+
+        def send_clip():
+            self.eventmanager.event_finished(started, detections, self.framebuffer, config=config)
+
         if background:
-            threading.Thread(target=self.eventmanager.event_detection, args=args, kwargs={"config": config}, daemon=True).start()
+            # Building the clip can run the model on missed frames: keep it off this thread.
+            threading.Thread(target=send_clip, daemon=True).start()
         else:
-            self.eventmanager.event_detection(*args, config=config)
+            send_clip()

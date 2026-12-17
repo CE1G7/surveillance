@@ -45,6 +45,16 @@ class EventBuffer:
             tmp.rename(self.dir / name)
             self._drop_oldest_over_limit()
 
+    def attach_clip(self, event_id: UUID, clip: bytes) -> bool:
+        with self._lock:
+            for entry in self._entries():
+                if entry.name.endswith(f"_{event_id}"):
+                    tmp = entry / f"{TMP_PREFIX}{CLIP_FILE}"
+                    tmp.write_bytes(clip)
+                    tmp.rename(entry / CLIP_FILE)  # atomic: a reader never sees half a clip
+                    return True
+        return False
+
     def pending(self) -> list[BufferedEvent]:
         with self._lock:
             return [BufferedEvent(p) for p in self._entries()]
