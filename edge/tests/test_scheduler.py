@@ -149,3 +149,86 @@ def test_scheduler_background_thread_start_stop_and_unregister():
     assert sched.stats["batches"] >= 1
     assert sched.unregister(1) is True and sched.camera_ids() == []
     assert sched.stop(timeout=2.0) is True
+
+
+def test_async_post_decouples_slow_tracker_from_gpu_and_drops_oldest():
+    mono = FakeClock(100.0)
+    det, em = FakeBatchDetector(batch_max=4), RecordingEM()
+    fb_slow, w_slow = _cam(1, "drone", mono, det, em)
+    fb_fast, w_fast = _cam(2, "fixed", mono, det, em)
+
+    entered, gate = threading.Event(), threading.Event()
+    slow_ids, fast_ids = [], []
+    orig_slow, orig_fast = w_slow.consume_detections, w_fast.consume_detections
+
+    def slow_consume(frame, results):
+        slow_ids.append(frame.id)
+        if len(slow_ids) == 1:
+            entered.set()
+            gate.wait(timeout=3.0)
+        orig_slow(frame, results)
+
+    def fast_consume(frame, results):
+        fast_ids.append(frame.id)
+        orig_fast(frame, results)
+
+    w_slow.consume_detections = slow_consume
+    w_fast.consume_detections = fast_consume
+
+    sched = InferenceScheduler(det, policy=Policy(post_queue_size=2), monotonic=mono, async_post=True)
+    sched.register(w_slow)
+    sched.register(w_fast)
+    try:
+        fb_slow.set_frame(make_image(10))
+        fb_fast.set_frame(make_image(10))
+        assert sched.step_once(mono()) == 2
+        assert entered.wait(timeout=2.0)
+
+        # While slow tracker is blocked on frame 1, GPU keeps feeding frames 2..4
+        for _ in range(3):
+            mono.advance(0.6)
+            fb_slow.set_frame(make_image(10))
+            fb_fast.set_frame(make_image(10))
+            assert sched.step_once(mono()) == 2
+
+        # Fast camera finishes all 4 frames while slow camera is still blocked on frame 1
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(fast_ids) < 4:
+            time.sleep(0.01)
+        assert len(fast_ids) == 4 and len(slow_ids) == 1
+        assert sched.metrics()["cameras"][1]["discarded"] == 1  # frame 2 evicted (queue_size=2)
+
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(slow_ids) < 3:
+            time.sleep(0.01)
+        assert slow_ids == [0, 2, 3]  # oldest overflow (1) dropped, remaining processed in strict order
+    finally:
+        gate.set()
+        assert sched.stop(timeout=2.0) is True
+
+
+def test_async_post_marks_camera_unhealthy_on_errors_and_cleans_up_on_unregister():
+    mono = FakeClock(100.0)
+    det, em = FakeBatchDetector(batch_max=2), RecordingEM()
+    fb, w = _cam(1, "drone", mono, det, em)
+    w.consume_detections = lambda frame, results: (_ for _ in ()).throw(RuntimeError("tracker boom"))
+
+    sched = InferenceScheduler(det, monotonic=mono, max_consecutive_errors=2, async_post=True)
+    sched.register(w)
+    try:
+        for _ in range(2):
+            fb.set_frame(make_image(10))
+            assert sched.step_once(mono()) == 1
+            mono.advance(0.2)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and sched.camera_healthy(1):
+            time.sleep(0.01)
+        assert sched.camera_healthy(1) is False
+        assert sched.degraded is True
+        assert sched.metrics()["cameras"][1]["degraded"] is True
+        assert w.healthy is False
+        assert sched.unregister(1, timeout=2.0) is True
+        assert sched.camera_ids() == []
+    finally:
+        assert sched.stop(timeout=2.0) is True
