@@ -1,10 +1,11 @@
 from datetime import datetime
 from math import fsum
-from typing import Annotated, Generic, TypeVar
+from typing import Annotated, Generic, Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, StringConstraints, field_validator, model_validator
+from typing_extensions import TypedDict
 
 from app.enums import CameraKind, Role
 
@@ -251,10 +252,60 @@ class ClipAck(BaseModel):
     size_bytes: int
 
 
+DetectionConfidence = Annotated[float, Field(ge=0, le=1, strict=True)]
+CooldownSeconds = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
+MinimumFrames = Annotated[int, Field(ge=1, le=2_147_483_647, strict=True)]
+
+
 class DetectionSettings(BaseModel):
-    confidence_threshold: float = Field(default=0.5, ge=0, le=1)
-    cooldown_seconds: int = Field(default=20, ge=0)
-    min_frames: int = Field(default=3, ge=1)
+    confidence_threshold: DetectionConfidence = 0.5
+    cooldown_seconds: CooldownSeconds = 20
+    min_frames: MinimumFrames = 3
+
+
+class DetectionPatch(TypedDict, total=False):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    confidence_threshold: DetectionConfidence
+    cooldown_seconds: CooldownSeconds
+    min_frames: MinimumFrames
+
+
+class RetentionSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    retention_days: int = Field(strict=True, ge=1, le=365)
+
+
+class EdgeConfigPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    detection: DetectionPatch = Field(default_factory=dict)
+
+
+class AdminEdgeConfig(ORMOut):
+    version: int
+    detection: DetectionSettings
+    updated_at: datetime
+
+
+class EdgeCameraStatus(AreaCameraStatus):
+    area_id: int
+
+
+class EdgeConfigStatus(BaseModel):
+    server_version: int
+    device_version: int | None
+    updated_at: datetime
+    sync_status: Literal["in_sync", "pending", "offline", "unknown"]
+
+
+class EdgeStatus(BaseModel):
+    online: bool
+    last_heartbeat: datetime | None
+    uptime_seconds: int | None
+    cameras: list[EdgeCameraStatus]
+    configuration: EdgeConfigStatus | None = None
 
 
 class EdgeCameraConfig(BaseModel):

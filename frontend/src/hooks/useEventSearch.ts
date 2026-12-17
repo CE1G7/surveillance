@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { listEvents } from "../api/events";
 import type { ApiEvent } from "../api/types";
 import { messageOf } from "../utils/formatting";
-import { compareEvents } from "./useEvents";
+import { compareEvents, loadWithRetry } from "./useEvents";
 
 export interface Filters {
   from: string;
@@ -32,17 +32,18 @@ const dayAfter = (date: string) => new Date(Date.parse(`${date}T00:00:00Z`) + 86
 export const isFiltered = ({ from, to, areaId, cameraId, acknowledged }: Filters) =>
   Boolean(from || to || areaId !== null || cameraId !== null || acknowledged !== null);
 
-const matches = (e: ApiEvent, f: Filters) =>
-  (!f.from || e.detected_at >= f.from)
+type SearchFilters = Filters & { minConfidence: number };
+
+const matches = (e: ApiEvent, f: SearchFilters) =>
+  e.confidence >= f.minConfidence
+  && (!f.from || e.detected_at >= f.from)
   && (!f.to || e.detected_at < dayAfter(f.to))
   && (f.areaId === null || e.area_id === f.areaId)
   && (f.cameraId === null || e.camera_id === f.cameraId)
   && (f.acknowledged === null || e.starred === f.acknowledged);
 
 /**
- * One page of GET /events for the filter bar. Every filter is a query parameter,
- * so the server decides what matches; only the confidence slider still filters
- * in the browser.
+ * One page of GET /events. The server applies all filters before pagination.
  *
  * `live` are the unfiltered events from useEvents, which owns the stream. On the
  * first page a live event is merged in only if it matches the active filter, so
@@ -51,55 +52,52 @@ const matches = (e: ApiEvent, f: Filters) =>
  * never disappears under the operator's hands. Later pages are shown as the
  * server returned them.
  */
-export function useEventSearch(filters: Filters, live: ApiEvent[]) {
-  const [result, setResult] = useState<{ items: ApiEvent[]; total: number }>();
+export function useEventSearch(filters: SearchFilters, live: ApiEvent[]) {
+  const [result, setResult] = useState<{ query: SearchFilters; items: ApiEvent[]; total: number }>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState(filters);
-  const key = JSON.stringify(filters);
 
   useEffect(() => {
     const timer = setTimeout(() => setQuery(filters), DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [key]);
+  }, [filters]);
 
   useEffect(() => {
     const request = new AbortController();
     setLoading(true);
     setError("");
-    listEvents({
+    void loadWithRetry(request.signal, () => listEvents({
       from: query.from || undefined,
       to: query.to ? dayAfter(query.to) : undefined,
       area_id: query.areaId ?? undefined,
       camera_id: query.cameraId ?? undefined,
+      min_confidence: query.minConfidence,
       starred: query.acknowledged ?? undefined,
       page: query.page,
       limit: PAGE_SIZE,
-    }, request.signal).then((page) => {
-      if (!request.signal.aborted) setResult({ items: page.items, total: page.total });
-    }).catch((failure) => {
-      if (!request.signal.aborted) setError(messageOf(failure));
-    }).finally(() => {
-      if (!request.signal.aborted) setLoading(false);
+    }, request.signal), (page) => setResult({ query, items: page.items, total: page.total }), (failed, failure) => {
+      setError(failed ? messageOf(failure) : "");
+      setLoading(false);
     });
     return () => request.abort();
   }, [query, attempt]);
 
+  const current = result?.query === filters ? result : undefined;
   const items = useMemo(() => {
-    if (!result) return [];
-    if (query.page !== 1) return result.items;
-    const next = new Map(result.items.map((e) => [e.id, e]));
+    if (filters.page !== 1) return current?.items ?? [];
+    const next = new Map(current?.items.map((e) => [e.id, e]));
     for (const e of live) {
       const old = next.get(e.id);
       if (old) {
         if (e.seq >= old.seq) next.set(e.id, e);
-      } else if (matches(e, query)) {
+      } else if (matches(e, filters)) {
         next.set(e.id, e);
       }
     }
     return [...next.values()].sort(compareEvents).slice(0, PAGE_SIZE);
-  }, [result, live, query]);
+  }, [current, live, filters]);
 
   function retry() {
     setError("");
@@ -107,6 +105,8 @@ export function useEventSearch(filters: Filters, live: ApiEvent[]) {
   }
 
   // The first matching SSE alert can arrive after an empty search response.
-  const total = Math.max(result?.total ?? 0, items.length);
-  return { items, total, loading, error, retry };
+  return {
+    items, total: Math.max(current?.total ?? 0, items.length),
+    loading: loading || filters !== query, error: filters === query ? error : "", retry,
+  };
 }

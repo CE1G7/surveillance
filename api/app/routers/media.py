@@ -1,3 +1,4 @@
+from datetime import timezone
 from typing import Annotated
 from uuid import UUID
 
@@ -76,18 +77,27 @@ def _authorize_media(kind: str, event_id: UUID, token: str | None, users: UsersD
 @router.get("/clips/{clip_id}", response_class=FileResponse)
 def get_clip(
     clip_id: UUID, request: Request, session: SessionDep, users: UsersDep, events: EventsDep, audit: AuditDep,
-    storage: StorageDep, token: Annotated[str | None, Query()] = None,
+    storage: StorageDep, token: Annotated[str | None, Query()] = None, download: bool = False,
 ):
     event, user_id = _authorize_media("clip", clip_id, token, users, events)
     path = storage.path(event.clip_path) if event.clip_path else None
     if path is None or not path.is_file():
         raise HTTPException(404, "Clip not found")
-    # A <video> tag sends many Range requests for one viewing; log only the first.
+    filename = None
+    if download:
+        detected = event.detected_at.astimezone(timezone.utc)
+        filename = f"camera-{event.camera_id}_{detected:%Y-%m-%d_%H-%M-%S}.mp4"
+    # Skip subsequent range requests for playback and resumed downloads.
     range_header = request.headers.get("range")
     if range_header is None or range_header.startswith("bytes=0-"):
-        audit.record("clip_viewed", user_id=user_id, area_id=event.area_id, detail=f"event {clip_id}")
+        audit.record(
+            "clip_downloaded" if download else "clip_viewed",
+            user_id=user_id,
+            area_id=event.area_id,
+            detail=f"event {clip_id}, camera {event.camera_id}" if download else f"event {clip_id}",
+        )
         session.commit()
-    return FileResponse(path, media_type="video/mp4")
+    return FileResponse(path, media_type="video/mp4", filename=filename)
 
 
 @router.get("/snapshots/{snapshot_id}", response_class=FileResponse)

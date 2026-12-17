@@ -226,6 +226,7 @@ __marimo__/
 runs/
 
 
+media_data/
 *.mp4
 
 # Edge runtime state: last valid /edge/config (may hold stream credentials)

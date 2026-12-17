@@ -1,6 +1,6 @@
 # Edge / Nvidia Jetson
 
-This service ingests drone and fixed-camera streams, runs person detection and tracking, and publishes two-phase alerts (immediate alert + snapshot, then MP4 clip) to the backend API.
+This service ingests drone (MediaMTX RTSP or standalone RTMP) and fixed RTSP camera streams configured dynamically via `/api/v1/edge/config`, runs batched YOLO person detection with per-camera tracking and zone/episode confirmation, and publishes two-phase alerts (immediate alert + snapshot, then H.264 MP4 clip via Jetson NVENC with `libx264` fallback) to the backend API.
 
 ## Model selection (`EDGE_MODEL_PATH`)
 

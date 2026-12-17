@@ -93,6 +93,17 @@ button:disabled { opacity: 0.55; cursor: default; }
 .panel-body { min-height: 0; padding: 14px; }
 .panel-scroll .panel-body { overflow-y: auto; }
 .panel-body > p:first-child { margin: 0; }
+.readout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+  gap: 6px 10px;
+  margin: 0;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+  font-size: var(--font-small);
+}
+.readout dt { color: var(--muted); }
+.readout dd { margin: 0; font-weight: 600; text-align: end; }
 
 .status-badge {
   display: inline-flex;

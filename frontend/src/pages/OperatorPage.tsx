@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import type { User } from "../api/types";
+import { EdgeStatus } from "../components/common/EdgeStatus";
 import { PageHeader, type PageLink } from "../components/common/PageHeader";
 import { CameraGrid } from "../components/operator/CameraGrid";
-import { EdgeStatus } from "../components/operator/EdgeStatus";
 import { EventList } from "../components/operator/EventList";
 import { EventDetail } from "../components/operator/EventDetail";
+import { useEdgeStatus } from "../hooks/useEdgeStatus";
 import { useAreas } from "../hooks/useAreas";
-import { useAreaStatus } from "../hooks/useAreaStatus";
 import { useCameras } from "../hooks/useCameras";
 import { useEvents } from "../hooks/useEvents";
 import { useEventSearch, type Filters } from "../hooks/useEventSearch";
@@ -14,14 +14,25 @@ import "../styles/operator.css";
 
 function readFilters(): Filters {
   const params = new URLSearchParams(location.search);
-  const id = (key: string) => params.get(key) ? Number(params.get(key)) : null;
+  const id = (key: string) => {
+    const raw = params.get(key) ?? "";
+    const value = Number(raw);
+    return /^\d+$/.test(raw) && Number.isSafeInteger(value) && value > 0 ? value : null;
+  };
+  const date = (key: string) => {
+    const raw = params.get(key) ?? "";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || raw.startsWith("0000")) return "";
+    const parsed = new Date(`${raw}T00:00:00Z`);
+    return Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(raw) ? raw : "";
+  };
+  const status = params.get("status");
   return {
-    from: params.get("from") ?? "",
-    to: params.get("to") ?? "",
+    from: date("from"),
+    to: date("to"),
     areaId: id("area"),
     cameraId: id("camera"),
-    acknowledged: params.has("status") ? params.get("status") === "acknowledged" : null,
-    page: Number(params.get("page") ?? 1),
+    acknowledged: status === "acknowledged" ? true : status === "new" ? false : null,
+    page: id("page") ?? 1,
   };
 }
 
@@ -50,17 +61,18 @@ export function OperatorPage({ user, adminLink, onSignOut, minConfidence, onConf
   onZonesChange: (value: boolean) => void;
 }) {
   const { cameras, error, retry } = useCameras();
-  const { events, stream, setAcknowledged, opened, open, reload, loading, loadError } = useEvents();
+  const { events, latest, stream, historyFailed, previewsFailed, setAcknowledged, opened, open, reload, loading, loadError } = useEvents();
   const [filters, setFilters] = useState(readFilters);
-  const search = useEventSearch(filters, events);
+  const searchFilters = useMemo(() => ({ ...filters, minConfidence }), [filters, minConfidence]);
+  const search = useEventSearch(searchFilters, events);
   const allAreas = useAreas();
+
 
   // Replaced, not pushed: a filtered view can be reloaded or shared without
   // filling the history with one entry per keystroke.
   useEffect(() => { history.replaceState(null, "", filtersUrl(filters)); }, [filters]);
 
-  const areaIds = useMemo(() => [...new Set(cameras?.map((camera) => camera.area_id))], [cameras]);
-  const { areas, failed } = useAreaStatus(areaIds);
+  const { status, failed } = useEdgeStatus();
   const cameraNames = useMemo(() => new Map(cameras?.map((camera) => [camera.id, camera.name])), [cameras]);
   const cameraName = (id: number) => cameraNames.get(id) ?? `Camera ${id}`;
   const unacknowledged = events.filter((event) => !event.starred).length;
@@ -73,15 +85,19 @@ export function OperatorPage({ user, adminLink, onSignOut, minConfidence, onConf
       </PageHeader>
 
       <main className="operator-layout">
-        <CameraGrid cameras={cameras} error={error} retry={retry} events={events} areas={areas}
+        <CameraGrid cameras={cameras} error={error} retry={retry} latest={latest} cameraStatuses={status?.cameras}
                     showZones={showZones} onOpen={open} />
         <aside className="operator-sidebar" aria-label="Edge status and events">
-          <EdgeStatus areas={areas} failed={failed} noCameras={cameras?.length === 0} />
+          <EdgeStatus status={status} failed={failed} />
           <EventList events={search.items} total={search.total} unacknowledged={unacknowledged}
                      loading={search.loading} error={search.error} retry={search.retry}
                      filters={filters} onFilters={setFilters} cameras={cameras} areas={allAreas}
                      cameraName={cameraName} onOpen={open}
-                     minConfidence={minConfidence} onConfidenceChange={onConfidenceChange}
+                     minConfidence={minConfidence} onConfidenceChange={(value) => {
+                       onConfidenceChange(value);
+                       if (filters.page !== 1) setFilters({ ...filters, page: 1 });
+                     }}
+                     historyFailed={historyFailed} previewsFailed={previewsFailed}
                      reconnecting={stream === "reconnecting"} />
         </aside>
       </main>

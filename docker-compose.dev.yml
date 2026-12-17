@@ -1,0 +1,70 @@
+services:
+  edge:
+    build:
+      context: edge/
+    ports:
+      - "1935:1935"
+    environment:
+      API_URL: http://api:8000
+      EDGE_API_KEY: 12345678
+    depends_on:
+      - api                      # start after the api, so its hostname resolves
+
+  api:
+    build:
+      context: api/
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_HOST: db          # the service below, on this compose network
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: postgres
+      EDGE_API_KEY: 12345678
+      MEDIA_TOKEN_SECRET: 12345678
+      RTSP_ENCRYPTION_KEY: 12345678
+      JWT_SECRET: 12345678
+    ports:
+      - "8000:8000"              # the proxy connects here; firewall: proxy's IP only
+    volumes:
+      - media:/usr/src/app/media_data   # clips and snapshots
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: frontend/
+      target: dev                # Vite dev server instead of the static prod build
+    environment:
+      # Same origin: the browser calls /api on Vite, and Vite (inside this
+      # container) forwards it to the api service. See frontend/vite.config.ts.
+      VITE_DEV_API: http://api:8000
+      VITE_DEV_API_ALLOW_WRITES: "1"   # api:8000 is our local API, not a remote one
+    ports:
+      - "5173:5173"              # open http://localhost:5173
+    volumes:
+      - ./frontend:/app          # hot reload from the host source
+      - /app/node_modules        # keep the image's node_modules, not the host's
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped      # no ports: reachable only by the api
+
+volumes:
+  pgdata:
+  media:

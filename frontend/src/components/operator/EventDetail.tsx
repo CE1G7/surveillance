@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { mediaUrl } from "../../api/client";
+import { getEvent } from "../../api/events";
 import { videoSource } from "../../lib/eventStore";
 import type { ApiEvent } from "../../api/types";
+import { useConfirm } from "../../hooks/useConfirm";
 import { DELIVERY_BUDGET_SECONDS, deliverySeconds, messageOf } from "../../utils/formatting";
 import { DetailRow } from "../common/Panel";
 import { Snapshot } from "../common/Snapshot";
@@ -16,8 +18,12 @@ export function EventDetail({ event: current, cameraName, onClose, onAcknowledge
   onAcknowledge: (id: string, acknowledged: boolean) => Promise<ApiEvent>;
 }) {
   const { id } = current;
+  const confirm = useConfirm();
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
+  const downloadRequest = useRef<AbortController>();
+  const [preparingDownload, setPreparingDownload] = useState(false);
+  const [downloadError, setDownloadError] = useState("");
   const [video, setVideo] = useState({ event: current, src: current.clip_url });
   const renewals = useRef(0);
   const [attempt, setAttempt] = useState(0);
@@ -32,6 +38,7 @@ export function EventDetail({ event: current, cameraName, onClose, onAcknowledge
     element.showModal();
     closeButton.current?.focus();
     return () => {
+      downloadRequest.current?.abort();
       element.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
     };
@@ -48,7 +55,35 @@ export function EventDetail({ event: current, cameraName, onClose, onAcknowledge
     setAttempt((value) => value + 1);
   }
 
+  async function downloadClip() {
+    const request = new AbortController();
+    downloadRequest.current = request;
+    setPreparingDownload(true);
+    setDownloadError("");
+    try {
+      // Refresh the signed link without replacing the video currently playing.
+      const { clip_url } = await getEvent(id, request.signal);
+      if (request.signal.aborted) return;
+      if (!clip_url) throw new Error("The clip is no longer available.");
+      const url = new URL(mediaUrl(clip_url), window.location.href);
+      url.searchParams.set("download", "true");
+      const link = document.createElement("a");
+      link.href = url.href;
+      link.download = "";
+      link.click();
+    } catch (failure) {
+      if (!request.signal.aborted) setDownloadError(messageOf(failure));
+    } finally {
+      if (!request.signal.aborted) setPreparingDownload(false);
+    }
+  }
+
   async function toggle() {
+    if (current.starred && !await confirm({
+      title: "Mark event as new?",
+      message: `This event from ${cameraName} will appear as unacknowledged for all operators.`,
+      confirmLabel: "Mark as new",
+    })) return;
     setBusy(true);
     setActionError("");
     try {
@@ -93,6 +128,12 @@ export function EventDetail({ event: current, cameraName, onClose, onAcknowledge
             {current.starred ? "Mark as new" : "Acknowledge"}
           </button>
           {actionError && <p className="error" role="alert">{actionError}</p>}
+          {current.clip_url && (
+            <button type="button" disabled={preparingDownload} onClick={downloadClip}>
+              {preparingDownload ? "Preparing download…" : "Download clip"}
+            </button>
+          )}
+          {downloadError && <p className="error" role="alert">Could not start download: {downloadError}</p>}
           {(loadError || (failedVideo && failedVideo === video.src)) && (
             <p className="error" role="alert">{loadError || "The clip could not be played."}</p>
           )}

@@ -3,12 +3,14 @@ import { mediaUrl } from "../../api/client";
 import { getEvent } from "../../api/events";
 import type { ApiEvent } from "../../api/types";
 
-export function Snapshot({ event, alt, fallback }: {
+export function Snapshot({ event, path: propPath, alt, fallback, onLoad }: {
   event?: ApiEvent;
+  path?: string | null;
   alt: string;
   fallback: string;
+  onLoad?: React.ReactEventHandler<HTMLImageElement>;
 }) {
-  const path = event?.snapshot_url;
+  const path = event?.snapshot_url ?? propPath;
   const [failed, setFailed] = useState<string>();
   const [retry, setRetry] = useState<{ original: string; url: string }>();
   const id = event?.id;
@@ -28,7 +30,7 @@ export function Snapshot({ event, alt, fallback }: {
 
   const src = retry?.original === path ? retry?.url : path;
   return src && src !== failed ? (
-    <img key={src} src={mediaUrl(src)} alt={alt} loading="lazy" onError={() => setFailed(src)} />
+    <img key={src} src={mediaUrl(src)} alt={alt} loading="lazy" onLoad={onLoad} onError={() => setFailed(src)} />
   ) : (
     <span className="snapshot-fallback muted">{fallback}</span>
   );

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ApiEvent, Camera } from "../../api/types";
 import { StatusBadge } from "../common/Panel";
 import { RelativeTime } from "../common/RelativeTime";
@@ -10,15 +11,22 @@ export function CameraPane({ camera, latest, showZones, streaming, onOpen }: {
   streaming?: boolean | null;
   onOpen: (event: ApiEvent) => void;
 }) {
+  const path = latest?.snapshot_url;
+  const [image, setImage] = useState<{ path: typeof path; width: number; height: number }>();
   const preview = (
     <>
-      <Snapshot event={latest} alt="" fallback={latest ? "No snapshot available" : "No events yet"} />
-      {showZones && camera.zones.length > 0 && (
-        <svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true">
-          {camera.zones.map((zone, index) => (
-            <polygon key={zone.id ?? index} points={zone.polygon.map((point) => point.join(",")).join(" ")}
-                     vectorEffect="non-scaling-stroke" />
-          ))}
+      <Snapshot event={latest} alt="" fallback={latest ? "No snapshot available" : "No events yet"}
+                onLoad={({ currentTarget }) => setImage({
+                  path, width: currentTarget.naturalWidth, height: currentTarget.naturalHeight,
+                })} />
+      {showZones && camera.zones.length > 0 && image && image.path === path && (
+        <svg viewBox={`0 0 ${image.width} ${image.height}`} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <g transform={`scale(${image.width} ${image.height})`}>
+            {camera.zones.map((zone, index) => (
+              <polygon key={zone.id ?? index} points={zone.polygon.map((point) => point.join(",")).join(" ")}
+                       vectorEffect="non-scaling-stroke" />
+            ))}
+          </g>
         </svg>
       )}
     </>

@@ -6,6 +6,7 @@ export interface EventQuery {
   to?: string;
   area_id?: number;
   camera_id?: number;
+  min_confidence?: number;
   starred?: boolean;
   has_clip?: boolean;
   page?: number;
@@ -20,6 +21,10 @@ const search = (query: EventQuery) => {
 
 export async function listEvents(query: EventQuery, signal: AbortSignal): Promise<Page<ApiEvent>> {
   return (await apiFetch(`/events?${search(query)}`, { signal, cache: "no-store" })).json();
+}
+
+export async function latestPerCamera(signal: AbortSignal): Promise<ApiEvent[]> {
+  return (await apiFetch("/events/latest-per-camera", { signal, cache: "no-store" })).json();
 }
 
 export async function getLatestClip(cameraId: number, signal: AbortSignal) {
