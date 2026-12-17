@@ -141,26 +141,15 @@ def main():
 
 def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None,
              scheduler=None, api=None) -> bool:
-    """Stop configuration changes, scheduling, admission and capture, seal open episodes,
-    persist what is queued and drain encoder and network strictly within ``timeout``.
-    The rest resumes on restart (even offline)."""
+    """Stop heartbeat, scheduler, camera workers, event manager and emitter within ``timeout``."""
     deadline = time.monotonic() + max(0.1, float(timeout))
     log.info("stopping (budget %.1fs)", timeout)
     ok = True
-    # P1-A03: close global admission FIRST before stopping heartbeat or scheduler.
-    fence_all = getattr(supervisor, "fence_all", None)
-    if fence_all is not None:
-        try:
-            fence_all()
-        except Exception:
-            ok = False
-            log.exception("shutdown: fencing supervisor failed")
     if api is not None and hasattr(api, "cancel"):
         api.cancel()
-    if heartbeat is not None:
-        hb_rem = min(1.0, max(0.0, deadline - time.monotonic()))
-        ok &= bool(heartbeat.stop(timeout=hb_rem))
     stages = []
+    if heartbeat is not None:
+        stages.append(("heartbeat", heartbeat.stop))
     if scheduler is not None:
         stages.append(("scheduler", scheduler.stop))
     stages.extend([
@@ -172,8 +161,7 @@ def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None,
         left = max(0.0, deadline - time.monotonic())
         share = left / max(1, len(stages) - idx)
         try:
-            res = fn(timeout=share)
-            if res is False:
+            if fn(timeout=share) is False:
                 ok = False
                 log.warning("shutdown: %s did not finish within %.2fs", name, share)
         except Exception:
