@@ -271,6 +271,12 @@ class DetectionPatch(TypedDict, total=False):
     min_frames: MinimumFrames
 
 
+class RetentionSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    retention_days: int = Field(strict=True, ge=1, le=365)
+
+
 class EdgeConfigPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

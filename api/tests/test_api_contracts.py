@@ -3,6 +3,7 @@ import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -98,6 +99,101 @@ class ApiContracts(unittest.TestCase):
             "camera_id": camera_id, "detected_at": "2026-12-01T10:00:00Z", "confidence": 0.8,
             "config_version": 0, "snapshot_base64": snapshot, **overrides,
         }).json()
+
+    def test_admin_retention(self):
+        path = "/admin/retention"
+        initial = self.request("GET", path).json()
+        self.assertEqual(initial, {"retention_days": 7})
+        _, operator = self.create_operator(self.create_area()["id"])
+        self.request("GET", path, 403, headers=operator)
+        self.request("PATCH", path, 403, headers=operator, json=initial)
+        for bad in (0, 366, 1.5, True, "7", None):
+            self.request("PATCH", path, 422, json={"retention_days": bad})
+        version = self.request("GET", "/admin/edge-config").json()["version"]
+        update = {"retention_days": 365}
+        self.addCleanup(self.request, "PATCH", path, json=initial)
+        for _ in range(2):
+            self.assertEqual(self.request("PATCH", path, json=update).json(), update)
+        self.assertEqual(self.request("GET", path).json(), update)
+        edge = self.request("GET", "/edge/config", headers=self.edge).json()
+        self.assertEqual(edge["retention_days"], 365)
+        self.assertEqual(edge["version"], version + 1)
+        logs = self.request("GET", "/admin/audit-logs", params={
+            "action": "retention_updated", "user_id": self.admin_id,
+        }).json()
+        self.assertEqual(logs["total"], 1)
+        self.assertIn("7 to 365", logs["items"][0]["detail"])
+
+    def test_retention_cleanup(self):
+        from sqlalchemy import func, select
+
+        from app.db import SessionLocal
+        from app.models import Event
+        from app.retention import RETENTION_LOCK, purge_batch
+        from app.storage import get_storage
+
+        now = datetime(2020, 1, 10, tzinfo=timezone.utc)
+        camera = self.create_camera(self.create_area()["id"])
+        expired, boundary, recent = uuid4(), uuid4(), uuid4()
+        for event_id, days in ((expired, 8), (boundary, 7), (recent, 6)):
+            self.ingest(event_id, camera["id"], detected_at=(now - timedelta(days=days)).isoformat(),
+                        snapshot=None if event_id == boundary else "Zmlyc3Q=")
+        self.request("PUT", f"/edge/events/{expired}/clip", content=b"clip",
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        storage = get_storage()
+        with SessionLocal.begin() as session:
+            old = session.get(Event, expired)
+            old.starred = True
+            files = [storage.path(old.snapshot_path), storage.path(old.clip_path)]
+            shared = session.get(Event, recent).snapshot_path
+            session.get(Event, boundary).snapshot_path = shared
+            session.scalar(select(func.pg_advisory_xact_lock(RETENTION_LOCK)))
+            self.assertIsNone(purge_batch(now))
+            self.assertTrue(all(path.exists() for path in files))
+
+        with patch("app.retention.BATCH_SIZE", 1), patch.object(Path, "unlink", side_effect=PermissionError), \
+                self.assertLogs("app.retention", level="ERROR"):
+            cursor = purge_batch(now)
+            self.assertIsNotNone(cursor)
+            purge_batch(now, cursor)
+        self.request("GET", f"/events/{expired}")
+        self.request("GET", f"/events/{boundary}", 404)
+        self.assertTrue(storage.path(shared).exists())
+        self.assertTrue(self.request("GET", "/admin/audit-logs?action=retention_cleanup_failed").json()["total"])
+
+        files[0].unlink()  # A retry must tolerate an already missing file.
+        purge_batch(now)
+        purge_batch(now)
+        self.request("GET", f"/events/{expired}", 404)
+        self.assertFalse(any(path.exists() for path in files))
+        self.request("GET", f"/events/{recent}")
+        self.addCleanup(self.request, "PATCH", "/admin/retention", json={"retention_days": 7})
+        self.request("PATCH", "/admin/retention", json={"retention_days": 1})
+        purge_batch(now)
+        self.request("GET", f"/events/{recent}", 404)
+        self.assertFalse(storage.path(shared).exists())
+        self.assertTrue(self.request("GET", "/admin/audit-logs?action=retention_cleanup").json()["total"])
+
+    def test_admin_audit_log(self):
+        area = self.create_area()
+        _, operator = self.create_operator(area["id"])
+        path = "/admin/audit-logs"
+        for route in (path, f"{path}/actions"):
+            self.request("GET", route, 403, headers=operator)
+        self.assertIn("area_created", self.request("GET", f"{path}/actions").json())
+
+        params = {"user_id": self.admin_id, "limit": 1}
+        first = self.request("GET", path, params=params).json()
+        self.assertEqual(first["total"], 2)
+        self.assertEqual(first["items"][0]["action"], "user_created")
+        self.assertIsNone(first["items"][0]["area_id"])
+        second = self.request("GET", path, params={**params, "page": 2}).json()
+        entry = second["items"][0]
+        self.assertEqual(entry["action"], "area_created")
+        filters = {**params, "area_id": area["id"], "action": "area_created", "from": entry["timestamp"]}
+        self.assertEqual(self.request("GET", path, params=filters).json()["items"], [entry])
+        for mismatch in ({"action": "login"}, {"area_id": -1}, {"to": entry["timestamp"]}):
+            self.assertEqual(self.request("GET", path, params={**filters, **mismatch}).json()["total"], 0)
 
     def test_admin_crud_filters_and_permissions(self):
         area = self.create_area()
@@ -304,6 +400,102 @@ class ApiContracts(unittest.TestCase):
         self.assertEqual(self.request("GET", f"/events?camera_id={camera['id']}&has_clip=false").json()["items"][0]["id"],
                          str(newer_id))
         self.request("DELETE", f"/cameras/{camera['id']}", 409)
+
+    def test_clip_download(self):
+        from app.serializers import media_url
+
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, auth = self.create_operator(area["id"])
+        event_id = uuid4()
+        self.ingest(event_id, camera["id"])
+        clip = b"original clip"
+        self.request("PUT", f"/edge/events/{event_id}/clip", content=clip,
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        url = self.request("GET", f"/events/{event_id}", headers=auth).json()["clip_url"]
+        download = f"{url}&download=true"
+        response = self.client.get(download)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, clip)
+        self.assertEqual(response.headers["content-disposition"],
+                         f'attachment; filename="camera-{camera["id"]}_2026-12-01_10-00-00.mp4"')
+        resumed = self.client.get(download, headers={"Range": "bytes=3-"})
+        self.assertEqual(resumed.status_code, 206)
+        self.assertEqual(resumed.content, clip[3:])
+        playback = self.client.get(url)
+        self.assertEqual(playback.content, clip)
+        self.assertNotIn("content-disposition", playback.headers)
+
+        other = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        hidden = uuid4()
+        self.ingest(hidden, self.create_camera(other["id"])["id"])
+        self.request("PUT", f"/edge/events/{hidden}/clip", content=clip,
+                     headers={**self.edge, "Content-Type": "video/mp4"})
+        forbidden = media_url("clip", hidden, operator["id"])
+        self.assertEqual(self.client.get(f"{forbidden}&download=true").status_code, 404)
+        self.request("GET", f"/media/clips/{event_id}?download=true", 401)
+
+        logs = self.request("GET", "/admin/audit-logs", params={"user_id": operator["id"]}).json()["items"]
+        self.assertEqual([entry["action"] for entry in logs], ["clip_viewed", "clip_downloaded"])
+        self.assertEqual(logs[1]["area_id"], area["id"])
+        self.assertEqual(logs[1]["detail"], f"event {event_id}, camera {camera['id']}")
+
+    def test_event_acknowledgement_audit(self):
+        area = self.create_area()
+        camera = self.create_camera(area["id"])
+        operator, auth = self.create_operator(area["id"])
+        event_id = uuid4()
+        self.ingest(event_id, camera["id"])
+        path = f"/events/{event_id}/star"
+        for method, headers, expected in (("PUT", auth, True), ("DELETE", self.admin, False)):
+            for _ in range(2):
+                self.assertEqual(self.request(method, path, headers=headers).json()["starred"], expected)
+
+        other = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        hidden = uuid4()
+        self.ingest(hidden, self.create_camera(other["id"])["id"])
+        self.request("PUT", f"/events/{hidden}/star", 404, headers=auth)
+
+        for action, actor in (("event_acknowledged", operator["id"]), ("event_unacknowledged", self.admin_id)):
+            logs = self.request("GET", "/admin/audit-logs", params={"action": action, "user_id": actor}).json()
+            self.assertEqual(logs["total"], 1)
+            entry = logs["items"][0]
+            self.assertEqual(entry["area_id"], area["id"])
+            self.assertEqual(entry["detail"], f"event {event_id}, camera {camera['id']}")
+
+    def test_min_confidence_filters_before_pagination(self):
+        camera = self.create_camera(self.create_area()["id"])
+        for confidence in (0.8, 0.9, 0.5):
+            self.ingest(uuid4(), camera["id"], confidence=confidence)
+        params = {"camera_id": camera["id"], "limit": 1, "min_confidence": 0.8}
+        for page, expected in enumerate((0.9, 0.8), start=1):
+            result = self.request("GET", "/events", params={**params, "page": page}).json()
+            self.assertEqual(result["total"], 2)
+            self.assertEqual([event["confidence"] for event in result["items"]], [expected])
+        for threshold, total in ((0, 3), (0.85, 1), (1, 0)):
+            result = self.request("GET", "/events", params={**params, "min_confidence": threshold}).json()
+            self.assertEqual(result["total"], total)
+        for invalid in (-0.1, 1.1):
+            self.request("GET", "/events", 422, params={"min_confidence": invalid})
+
+    def test_latest_per_camera(self):
+        area = self.create_area()
+        _, operator = self.create_operator(area["id"])
+        camera = self.create_camera(area["id"])
+        other_area = self.request("POST", "/areas", 201, json={"name": f"Other {self.tag}"}).json()
+        other = self.create_camera(other_area["id"])
+        first, latest, hidden = uuid4(), uuid4(), uuid4()
+        self.ingest(first, camera["id"])
+        self.ingest(latest, camera["id"], snapshot="Zmlyc3Q=")
+        self.ingest(uuid4(), camera["id"], detected_at="2026-12-01T09:00:00Z")
+        self.ingest(hidden, other["id"])
+        path = "/events/latest-per-camera"
+        visible = self.request("GET", path, headers=operator).json()
+        self.assertEqual([event["id"] for event in visible], [str(latest)])
+        self.assertEqual(self.client.get(visible[0]["snapshot_url"]).content, b"first")
+        ids = {event["id"] for event in self.request("GET", path).json()}
+        self.assertTrue({str(latest), str(hidden)} <= ids)
+        self.assertNotIn(str(first), ids)
 
     def test_failed_media_writes_leave_no_candidate_file(self):
         from app.repositories.events import EventRepository

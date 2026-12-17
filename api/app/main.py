@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from alembic import command
 from alembic.script import ScriptDirectory
@@ -8,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import database_url, get_settings
 from app.db import dispose_engine, init_engine, migration_config
+from app.retention import run_retention
 from app.routers import admin, areas, auth, cameras, edge, edge_status, events, media, users, root
 
 
@@ -23,10 +25,16 @@ async def lifespan(app: FastAPI):
     get_settings()  # fail at startup, if a required secret is missing
     await run_in_threadpool(upgrade_database)
     init_engine(database_url())
+    stop = asyncio.Event()
+    retention = asyncio.create_task(run_retention(stop))
     try:
         yield
     finally:
-        dispose_engine()
+        stop.set()
+        try:
+            await retention  # Finish the current batch before disposing its connection.
+        finally:
+            dispose_engine()
 
 
 app = FastAPI(title="Surveillance API", lifespan=lifespan)
