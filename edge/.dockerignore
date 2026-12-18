@@ -7,3 +7,6 @@ tests/
 tools/
 docs/
 src/runs/
+src/models/*.engine
+src/models/*.onnx
+src/models/*_model/

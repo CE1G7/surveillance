@@ -1,0 +1,15 @@
+# Jetson AGX Orin: docker compose -f docker-compose.dev.yml -f docker-compose.jetson.yml up --build
+services:
+  edge:
+    build:
+      args:
+        BASE_IMAGE: ultralytics/ultralytics:latest-jetson-jetpack6
+    runtime: nvidia
+    environment:
+      EDGE_ENGINE: ${EDGE_ENGINE:-engine}    # TensorRT by default; EDGE_ENGINE=pytorch EDGE_DEVICE=cpu to compare
+    ipc: host
+    volumes:
+      - edge-models:/usr/src/app/src/models   # keeps the TensorRT engine built on first start
+
+volumes:
+  edge-models:

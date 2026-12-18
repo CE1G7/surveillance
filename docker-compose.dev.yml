@@ -2,11 +2,15 @@ services:
   edge:
     build:
       context: edge/
+      args:
+        BASE_IMAGE: ultralytics/ultralytics:latest   # x86; on the Jetson add -f docker-compose.jetson.yml
     ports:
       - "1935:1935"
     environment:
       API_URL: http://api:8000
       EDGE_API_KEY: 12345678
+      EDGE_ENGINE: ${EDGE_ENGINE:-pytorch}   # pytorch | engine (TensorRT) | onnx | openvino ...
+      EDGE_DEVICE: ${EDGE_DEVICE:-}          # empty = GPU 0 if CUDA, else cpu
     depends_on:
       - api                      # start after the api, so its hostname resolves
 
