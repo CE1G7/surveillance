@@ -10,17 +10,15 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from data import Frame
-from inference import REFERENCE_IMGSZ, Detector, Recognize
+from inference import REFERENCE_IMGSZ, Detector
 from tracking import Detections
 
 
 class FakeYOLO:
     """Minimal stand-in for ``ultralytics.YOLO`` recording every ``predict()`` call."""
 
-    def __init__(self, path, *, eng_batch=4, eng_imgsz=(1280, 1280), delay_s=0.0, fail_on_predict=None):
+    def __init__(self, path, *, eng_imgsz=(1280, 1280), delay_s=0.0, fail_on_predict=None):
         self.path = Path(path)
-        self._eng_batch = eng_batch
         self._eng_imgsz = eng_imgsz
         self._delay_s = delay_s
         self._fail = fail_on_predict
@@ -39,10 +37,7 @@ class FakeYOLO:
                 raise self._fail
             self.calls.append((len(source), dict(kwargs)))
             if self.predictor is None:
-                self.predictor = SimpleNamespace(
-                    imgsz=list(self._eng_imgsz),
-                    model=SimpleNamespace(batch=self._eng_batch),
-                )
+                self.predictor = SimpleNamespace(imgsz=list(self._eng_imgsz))
             results = []
             for img in source:
                 val = float(img[0, 0, 0])
@@ -74,16 +69,13 @@ def test_pt_load_sets_rect_true_and_optional_quantize(tmp_path):
     created = {}
 
     def factory(p):
-        m = FakeYOLO(p)
-        created["m"] = m
-        return m
+        created["m"] = FakeYOLO(p)
+        return created["m"]
 
-    det = Detector(pt, device="cpu", half=True, batch_max=3, fallback=None, model_factory=factory)
-    assert Recognize is Detector
+    det = Detector(pt, device="cpu", half=True, fallback=None, model_factory=factory)
     assert det.is_engine is False
     assert det.imgsz == REFERENCE_IMGSZ
-    assert det.batch_max == 3
-    assert det.info() == {"model": str(pt), "imgsz": 640, "batch_max": 3, "fallback": None}
+    assert det.info() == {"model": str(pt), "imgsz": 640, "fallback": None}
 
     warmup_n, warmup_kw = created["m"].calls[0]
     assert warmup_n == 1
@@ -93,35 +85,27 @@ def test_pt_load_sets_rect_true_and_optional_quantize(tmp_path):
     assert "half" not in warmup_kw
 
 
-def test_engine_load_sets_rect_false_reads_header_and_chunks_by_batch_max(tmp_path):
+def test_engine_load_sets_rect_false_reads_imgsz_and_recognizes(tmp_path):
     eng = tmp_path / "model.engine"
     eng.write_bytes(b"trt")
     created = {}
 
     def factory(p):
-        m = FakeYOLO(p, eng_batch=4, eng_imgsz=(1280, 1280))
-        created["m"] = m
-        return m
+        created["m"] = FakeYOLO(p, eng_imgsz=(1280, 1280))
+        return created["m"]
 
     det = Detector(eng, device="0", half=True, fallback=None, model_factory=factory)
     assert det.is_engine is True
-    assert det.batch_max == 4
     assert det.imgsz == [1280, 1280]
     assert "quantize" not in created["m"].calls[0][1]
-    assert "half" not in created["m"].calls[0][1]
     assert "imgsz" not in created["m"].calls[0][1]
     assert created["m"].calls[0][1]["rect"] is False
 
-    imgs = [_img(10 + i) for i in range(5)]
-    out = det.predict_batch(imgs)
-    assert len(out) == 5
-    assert [n for n, _ in created["m"].calls[1:]] == [4, 1]
-    assert all(isinstance(d, Detections) and len(d) == 1 for d in out)
-    assert [float(d.xyxy[0, 0]) for d in out] == [10.0, 11.0, 12.0, 13.0, 14.0]
-    assert det.predict_batch([]) == []
+    out = det.recognize(_img(12))
+    assert isinstance(out, Detections) and len(out) == 1 and float(out.xyxy[0, 0]) == 12.0
 
 
-def test_recognize_run_async_and_thread_safety(tmp_path):
+def test_recognize_is_thread_safe(tmp_path):
     pt = tmp_path / "model.pt"
     pt.write_bytes(b"weights")
     fake = FakeYOLO(pt, delay_s=0.03)
@@ -129,11 +113,6 @@ def test_recognize_run_async_and_thread_safety(tmp_path):
 
     single = det.recognize(_img(25))
     assert len(single) == 1 and float(single.xyxy[0, 0]) == 25.0
-
-    frames = [Frame(1, _img(5)), Frame(2, _img(0))]
-    async_out = det.run_async(frames)
-    assert len(async_out) == 2
-    assert len(async_out[0].objs) == 1 and len(async_out[1].objs) == 0
 
     threads = [threading.Thread(target=det.recognize, args=(_img(i + 1),)) for i in range(4)]
     for t in threads:

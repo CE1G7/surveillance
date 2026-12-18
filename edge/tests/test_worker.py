@@ -1,4 +1,4 @@
-"""Unit tests for Worker: detector -> real tracker -> zones -> episodes -> EventManager."""
+"""Unit tests for Worker: paced detection -> real tracker -> zones -> episodes -> EventManager."""
 import threading
 
 import pytest
@@ -7,7 +7,7 @@ from conftest import FakeClock, make_image
 from config import Detection, parse_config
 from framebuffer import FrameBuffer
 from tracking import Detections
-from worker import Worker, default_runtime, runtime_for
+from worker import DRONE_FPS, FIXED_BURST_FPS, FIXED_FPS, Worker, default_runtime, runtime_for
 from zones import validate_zones
 
 BOX = [10.0, 8.0, 30.0, 40.0]
@@ -44,14 +44,14 @@ class RecordingEM:
 
 
 class Rig:
-    def __init__(self, min_frames=3, runtime=None, recognizer=None, camera_id=2, em=None):
+    def __init__(self, min_frames=3, runtime=None, recognizer=None, camera_id=2, em=None, target_fps=None):
         self.mono = FakeClock(100.0)
         self.fb = FrameBuffer(10, 30, camera_id=camera_id, monotonic=self.mono)
         self.recognizer = recognizer or ScriptedRecognizer()
         self.em = em or RecordingEM()
         rt = runtime or default_runtime(camera_id, min_frames=min_frames)
         self.worker = Worker(self.em, camera_id, recognizer=self.recognizer, framebuffer=self.fb,
-                             runtime=rt, monotonic=self.mono)
+                             runtime=rt, target_fps=target_fps, monotonic=self.mono)
         self.n = 0
 
     def step(self, person=True, dt=0.2, conf=None):
@@ -109,14 +109,14 @@ def test_stop_seals_confirmed_and_drops_candidates():
 def test_fixed_without_zones_and_eventmanager_exception_resilience():
     fixed = Rig(runtime=default_runtime(4, kind="fixed", min_frames=1, zones=()), camera_id=4)
     fixed.run([True] * 4)
-    assert fixed.em.events == [] and fixed.fb.metrics()["analysed"] == 4
+    assert fixed.em.events == [] and fixed.worker.stats["analysed"] == 4
 
     class BrokenEM(RecordingEM):
         def confirm(self, *a, **k): raise RuntimeError("disk full")
 
     rig = Rig(min_frames=1, em=BrokenEM())
-    rig.run([True] * 2 + [False] * 20 + [True])
-    assert rig.worker.stats["refused"] == 2 and rig.worker.stats["analysed"] == 23
+    rig.run([True] * 2 + [False] * 20 + [True] * 2)
+    assert rig.worker.stats["refused"] == 2 and rig.worker.stats["analysed"] == 24
 
 
 def test_config_swap_between_frames_and_runtime_for():
@@ -133,3 +133,39 @@ def test_config_swap_between_frames_and_runtime_for():
            "detection": {"confidence_threshold": 0.6, "cooldown_seconds": 10, "min_frames": 2}, "retention_days": 90}
     rt = runtime_for(parse_config(raw), 7)
     assert rt.version == 5 and rt.detection == Detection(0.6, 10.0, 2) and rt.zonemap.whole_frame
+
+
+def test_pacing_drone_fixed_burst_and_disabled():
+    mono = FakeClock(100.0)
+    full_zone = validate_zones([{"id": "z", "name": "All", "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]]}])
+
+    # Drone default pacing
+    fb_d = FrameBuffer(10, 30, camera_id=1, monotonic=mono)
+    wd = Worker(RecordingEM(), 1, recognizer=ScriptedRecognizer(), framebuffer=fb_d,
+                runtime=default_runtime(1, kind="drone"), monotonic=mono, poll_s=0.01)
+    fb_d.set_frame(make_image(0))
+    assert wd.step() == pytest.approx(1.0 / DRONE_FPS)
+
+    # Fixed base -> burst while candidate active -> back to base after confirm
+    fb_f = FrameBuffer(10, 30, camera_id=2, monotonic=mono)
+    rec = ScriptedRecognizer(person_ids={1, 2, 3})
+    wf = Worker(RecordingEM(), 2, recognizer=rec, framebuffer=fb_f,
+                runtime=default_runtime(2, kind="fixed", min_frames=2, zones=full_zone), monotonic=mono, poll_s=0.01)
+    fb_f.set_frame(make_image(0))  # no person
+    assert wf.step() == pytest.approx(1.0 / FIXED_FPS)
+    mono.advance(0.2)
+    fb_f.set_frame(make_image(1))  # track created (unactivated)
+    wf.step()
+    mono.advance(0.2)
+    fb_f.set_frame(make_image(2))  # track activated -> candidate opens -> burst FPS
+    assert wf.step() == pytest.approx(1.0 / FIXED_BURST_FPS)
+    mono.advance(0.2)
+    fb_f.set_frame(make_image(3))  # second hit -> confirmed -> candidate cleared -> base FPS
+    assert wf.step() == pytest.approx(1.0 / FIXED_FPS)
+
+    # target_fps=None or 0 disables wait
+    fb_0 = FrameBuffer(10, 30, camera_id=3, monotonic=mono)
+    w0 = Worker(RecordingEM(), 3, recognizer=ScriptedRecognizer(), framebuffer=fb_0,
+                runtime=default_runtime(3), target_fps=0, monotonic=mono, poll_s=0.01)
+    fb_0.set_frame(make_image(0))
+    assert w0.step() == 0.0

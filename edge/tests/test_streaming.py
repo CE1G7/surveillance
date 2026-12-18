@@ -101,6 +101,6 @@ def test_failing_camera_does_not_block_sibling_and_rtmp_alias_sets_listen():
     good.start()
     try:
         assert _wait(lambda: good.stats["frames"] >= 6 and bad.stats["attempts"] >= 2)
-        assert not bad.streaming and fb_good.metrics()["frames"] >= 6
+        assert not bad.streaming and fb_good.stats["frames"] >= 6
     finally:
         assert bad.stop(timeout=2) and good.stop(timeout=2)

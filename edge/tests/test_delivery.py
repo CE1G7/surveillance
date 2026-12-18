@@ -7,7 +7,7 @@ import requests
 
 from conftest import KEY, FakeApi, FakeResponse, event_ack, make_jpeg, settle
 from eventbuffer import EventBuffer
-from eventemitter import EdgeApi, EventEmitter, RedirectRefused, retry_after
+from eventemitter import EdgeApi, EventEmitter, retry_after
 
 BODY = {
     "camera_id": 1, "detected_at": "2026-12-17T15:00:00+00:00", "confidence": 0.85,
@@ -38,7 +38,7 @@ def _seed(tmp_path, buf, mp4, uid=UID, acked=False, snap=True):
 def test_edge_api_refuses_redirects_and_external_paths(http):
     fake = http({("GET", "/edge/config"): [FakeResponse(302, headers={"Location": "http://evil.local"})]})
     api = EdgeApi("http://proxy", KEY)
-    with pytest.raises(RedirectRefused):
+    with pytest.raises(requests.HTTPError, match="redirect"):
         api.get_config()
     assert fake.calls[0][2]["allow_redirects"] is False
     with pytest.raises(ValueError):
@@ -68,7 +68,7 @@ def test_exponential_backoff_bounded_and_retry_after(http, tmp_path, clock):
 
     assert em.run_once("alerts")
     assert buf.get(UID)["next_retry_at"] == pytest.approx(clock() + 120.0)
-    assert retry_after(FakeResponse(503, headers={"Retry-After": "invalid"}), 0) is None
+    assert retry_after(FakeResponse(503, headers={"Retry-After": "invalid"})) is None
 
     clock.advance(120.0)
     assert em.run_once("alerts")
@@ -95,22 +95,8 @@ def test_auth_failure_sets_flag_and_retries_slowly_without_logging_key(http, tmp
     assert not em.auth_failed.is_set() and buf.get(UID)["alert_sent"] is True
 
 
-def test_413_shrinks_then_drops_snapshot_then_moves_to_failed(http, tmp_path, clock):
-    fake = http({POST: [FakeResponse(413)]})
-    buf = EventBuffer(tmp_path, clock=clock)
-    _seed(tmp_path, buf, None)
-    em = _emitter(buf, clock)
-    sizes = []
-    for _ in range(3):
-        assert em.run_once("alerts")
-        snap = fake.calls[-1][2]["json"]["snapshot_base64"]
-        sizes.append(len(snap) if snap else 0)
-    assert sizes[0] > sizes[1] > 0 and sizes[2] == 0
-    assert buf.get(UID) is None and (tmp_path / "failed" / str(UID)).is_dir()
-
-
-@pytest.mark.parametrize("status", [400, 404, 415, 422])
-def test_terminal_4xx_moves_entry_to_failed_without_blocking_others(http, tmp_path, clock, status):
+@pytest.mark.parametrize("status", [400, 404, 413, 415, 422])
+def test_terminal_4xx_drops_entry_without_blocking_others(http, tmp_path, clock, status):
     other = uuid.uuid4()
     server = FakeApi()
     http({POST: [FakeResponse(status)], **server.replies()})
@@ -119,7 +105,7 @@ def test_terminal_4xx_moves_entry_to_failed_without_blocking_others(http, tmp_pa
     _seed(tmp_path, buf, None, uid=other)
     settle(buf, _emitter(buf, clock), clock=clock)
     assert server.created == [str(other)]
-    assert (tmp_path / "failed" / str(UID)).is_dir()
+    assert buf.get(UID) is None and not (tmp_path / str(UID)).exists()
 
 
 @pytest.mark.parametrize("ack", [
@@ -127,16 +113,16 @@ def test_terminal_4xx_moves_entry_to_failed_without_blocking_others(http, tmp_pa
     {**event_ack(UID), "clip_upload_url": f"https://evil.example/api/v1/edge/events/{UID}/clip"},
     {"detail": "bad"},
 ])
-def test_invalid_ack_is_retried_then_rejected(http, tmp_path, clock, ack):
-    http({POST: [FakeResponse(201, ack)]})
+def test_invalid_ack_is_retried(http, tmp_path, clock, ack):
+    http({POST: [FakeResponse(201, ack), FakeResponse(201, event_ack(UID))]})
     buf = EventBuffer(tmp_path, clock=clock)
     _seed(tmp_path, buf, None)
-    em = _emitter(buf, clock, max_invalid_acks=2)
+    em = _emitter(buf, clock)
     em.run_once("alerts")
     assert em.stats["invalid_acks"] == 1 and buf.get(UID)["alert_sent"] is False
     clock.now = buf.get(UID)["next_retry_at"]
     em.run_once("alerts")
-    assert buf.get(UID) is None and em.stats["rejected"] == 1
+    assert buf.get(UID)["alert_sent"] is True
 
 
 def test_clip_put_streams_with_content_length_and_retries_404_via_post(http, tmp_path, clock, mp4):

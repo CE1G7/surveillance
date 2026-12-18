@@ -1,4 +1,4 @@
-"""Unit tests for the simplified per-UUID disk-backed EventBuffer."""
+"""Unit tests for the per-UUID disk-backed EventBuffer."""
 import base64
 import uuid
 
@@ -33,7 +33,6 @@ def test_create_alert_persists_manifest_and_snapshot_and_recovers(tmp_path, cloc
 
 
 def test_two_phase_ordering_alert_then_clip_and_clip_then_alert(tmp_path, clock, mp4):
-    # Case 1: alert ack arrives before clip is attached
     buf = EventBuffer(tmp_path, clock=clock)
     u1 = uuid.uuid4()
     buf.create_alert(u1, BODY)
@@ -50,7 +49,6 @@ def test_two_phase_ordering_alert_then_clip_and_clip_then_alert(tmp_path, clock,
     buf.mark_clip_sent(u1)
     assert buf.get(u1) is None and not (tmp_path / str(u1)).exists()
 
-    # Case 2: clip attached before alert ack; server already has clip -> deletes immediately
     u2 = uuid.uuid4()
     buf.create_alert(u2, BODY)
     mp4_tmp2 = tmp_path / "u2.mp4"
@@ -82,7 +80,7 @@ def test_eviction_when_over_max_events(tmp_path, clock):
     assert not (tmp_path / str(u1)).exists()
 
 
-def test_reschedule_move_to_failed_and_corrupt_recovery(tmp_path, clock):
+def test_reschedule_drop_and_corrupt_recovery(tmp_path, clock):
     buf = EventBuffer(tmp_path, clock=clock)
     u1, u2 = uuid.uuid4(), uuid.uuid4()
     buf.create_alert(u1, BODY)
@@ -93,20 +91,20 @@ def test_reschedule_move_to_failed_and_corrupt_recovery(tmp_path, clock):
     buf.reschedule(u1, 10.0, "timeout")
     assert buf.get(u1)["attempts"] == 1
     assert buf.next_alert()["id"] == str(u2)  # u1 backed off, u2 proceeds
-    buf.move_to_failed(u2, "HTTP 422")
-    assert (tmp_path / "failed" / str(u2) / MANIFEST).is_file()
+    buf.drop(u2, "HTTP 422")
+    assert not (tmp_path / str(u2)).exists()
     assert buf.ids() == [u1]
 
     clock.advance(10.0)
     assert buf.next_alert()["id"] == str(u1)
 
-    # Corrupt directory is isolated on restart without blocking valid entries
+    # Corrupt directory is removed on restart without blocking valid entries
     bad = tmp_path / str(uuid.uuid4())
     bad.mkdir()
     (bad / MANIFEST).write_text("{corrupt")
     reopened = EventBuffer(tmp_path, clock=clock)
     assert reopened.ids() == [u1]
-    assert (tmp_path / "failed" / bad.name).is_dir()
+    assert not bad.exists()
 
 
 def test_valid_upload_url_rejects_external_hosts():

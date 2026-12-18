@@ -32,7 +32,7 @@ class Cam:
             meta = FrameMeta(1, 0, self.fid, self.t, 1.7e9 + self.t, *SIZE)
             frame = Frame(self.fid, None, ts=1.7e9 + self.t, meta=meta)
             self.fid += 1
-        tracked = [Tracked(k, i, Obj(*b, 0, c), True) for i, (k, b, c) in enumerate(people)]
+        tracked = [Tracked(k, i, Obj(*b, 0, c)) for i, (k, b, c) in enumerate(people)]
         out = self._rec(self.machine.observe(frame, SIZE, tracked, frame.meta.captured_mono))
         self.t += dt
         return out, frame
@@ -64,22 +64,12 @@ def test_params_and_n_of_m_with_interleaved_misses():
     assert [f.id for f in alert.frames] == [0, 2, 4] and alert.frames[0].ts == first.ts
 
 
-def test_vote_expiry_repeated_frame_and_weak_grace():
+def test_vote_expiry():
     cam = Cam(min_frames=3)
-    _, f0 = cam.frame(P(1))
-    cam.frame(P(1), frame=f0)  # repeated ignored
-    assert cam.machine.stats["repeated"] == 1 and cam.machine.stats["steps"] == 1
-    cam.frames(15)             # > candidate_s -> expires
+    cam.frame(P(1))
+    cam.frames(15)  # > candidate_s -> expires
     cam.frames(2, P(1))
     assert cam.alerts == [] and cam.machine.stats["expired"] >= 1
-
-    # Weak sightings keep candidate alive without voting
-    weak = Cam(min_frames=2, candidate_s=5, weak_grace_s=1.0)
-    weak.frame(P(1), dt=0.5)
-    for _ in range(3):
-        weak.frame(P(1, conf=0.3), dt=0.5)
-    weak.frame(P(1), dt=0.5)
-    assert len(weak.alerts) == 1 and [f.id for f in weak.alerts[0].frames] == [0, 4]
 
 
 def test_episode_lifecycle_timer_exit_and_cooldown():
@@ -101,20 +91,14 @@ def test_episode_lifecycle_timer_exit_and_cooldown():
     assert len(cam.alerts) == 2
 
 
-def test_zone_separation_optional_zone_cooldown_and_reconfigure():
+def test_zone_separation_and_reconfigure_closes_open_episodes():
     cam = Cam(kind="fixed", zones=[LEFT, RIGHT], min_frames=2)
     cam.frames(2, P(1, x=0.3))
     cam.frames(2, P(1, x=0.8))
     assert [a.episode.zone_id for a in cam.alerts] == ["left", "right"]
 
-    # Reconfigure keeps unchanged left, exits changed right, clears candidates
-    moved_right = dict(RIGHT, polygon=[[0.6, 0], [1, 0], [1, 1], [0.6, 1]])
-    zm2 = ZoneMap("fixed", validate_zones([LEFT, moved_right]))
+    # Simplified reconfigure closes all open episodes and clears cooldowns
+    zm2 = ZoneMap("fixed", validate_zones([LEFT, RIGHT]))
     out = cam.machine.reconfigure(zm2, Params(min_frames=2), 2, cam.t)
-    assert [(d.kind, d.episode.zone_id) for d in out] == [("exit", "right")]
-    assert len(cam.machine.close(cam.t)) == 1 and cam.machine.episodes == {}
-
-    quiet = Cam(min_frames=2, zone_cooldown_s=30)
-    quiet.frames(2, P(1, x=0.2))
-    quiet.frames(2, P(1, x=0.2), P(2, x=0.8))
-    assert len(quiet.alerts) == 1 and quiet.machine.stats["suppressed_zone"] == 1
+    assert len(out) == 2 and all(d.kind == "exit" for d in out)
+    assert cam.machine.episodes == {} and cam.machine.cooldowns == {}

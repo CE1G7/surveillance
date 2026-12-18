@@ -1,12 +1,10 @@
 import os
 from pathlib import Path
 
-# Configuration first: every module below may read the environment at import time.
-# A variable already exported wins over the file.
 from dotenv import load_dotenv
 
 load_dotenv(os.environ.get("EDGE_ENV_FILE") or Path(__file__).resolve().parent.parent / ".env")
-os.environ["YOLO_AUTOINSTALL"] = "False"  # never pip-install from inside the service
+os.environ["YOLO_AUTOINSTALL"] = "False"
 
 import json  # noqa: E402
 import logging  # noqa: E402
@@ -20,24 +18,20 @@ from eventemitter import EdgeApi, EventEmitter  # noqa: E402
 from EventManager import EventManager  # noqa: E402
 from framebuffer import FrameBuffer  # noqa: E402
 from heartbeat import Heartbeat  # noqa: E402
-from scheduler import InferenceScheduler  # noqa: E402
 from streaming import StreamCapture  # noqa: E402
 from supervisor import DRONE_STREAM, RTSP, CameraSupervisor  # noqa: E402
 from utils import require  # noqa: E402
 
 log = logging.getLogger("edge")
-
-# Docker sends SIGKILL 10 s after SIGTERM by default: stay below that in total.
 STOP_TIMEOUT_S = float(os.environ.get("EDGE_STOP_TIMEOUT_S", "8"))
 EDGE_RTMP_LISTEN = os.environ.get("EDGE_RTMP_LISTEN", "0").strip().lower() in ("1", "true", "yes")
-EDGE_SCHEDULER_ENABLED = os.environ.get("EDGE_SCHEDULER_ENABLED", "1").strip().lower() not in ("0", "false", "no")
 RTMP_URL = os.environ.get("RTMP_URL", "rtmp://0.0.0.0:1935/live/stream")
 DRONE_STREAM_URL = os.environ.get("DRONE_STREAM_URL", "rtsp://mediamtx:8554/live/stream")
 HEALTH_FILE = os.environ.get("EDGE_HEALTH_FILE", "").strip()
 
 
 def write_health(path: str | Path, payload: dict) -> None:
-    """Atomically write liveness/status JSON for Docker HEALTHCHECK."""
+    """Atomically write liveness JSON for Docker HEALTHCHECK."""
     if not path:
         return
     p = Path(path)
@@ -54,10 +48,8 @@ def main():
         override = parse_override(os.environ.get("CAMERA_ID"))
     except ConfigError as e:
         raise SystemExit(str(e)) from None
-    interval = heartbeat_seconds(os.environ.get("HEARTBEAT_SECONDS"))
     store = ConfigStore(os.environ.get("EDGE_CONFIG_CACHE", DEFAULT_CACHE))
-    heartbeat = Heartbeat(api, {}, interval, store=store)
-    # EVENT_BUFFER_MAX / EVENT_BUFFER_MAX_BYTES bound entries and bytes on disk.
+    heartbeat = Heartbeat(api, {}, heartbeat_seconds(os.environ.get("HEARTBEAT_SECONDS")), store=store)
     event_buffer = EventBuffer(os.environ.get("EVENT_BUFFER_DIR", "event_buffer"))
     event_emitter = EventEmitter(api, event_buffer)
     event_manager = EventManager(event_buffer, heartbeat)
@@ -66,100 +58,57 @@ def main():
 
     from inference import Detector
     from worker import Worker
-    # One detector per process, shared by the cameras (one consumer, one batch interface).
-    # EDGE_MODEL_PATH selects .pt or a published .engine; a rejected engine falls back
-    # to EDGE_MODEL_FALLBACK explicitly (ERROR log + metrics), never silently.
     recognizer = Detector()
     info = recognizer.info()
-    log.info("detector: %s (imgsz %s, batch_max %s, fallback %s)", info["model"], info["imgsz"],
-             info["batch_max"], "ACTIVE: " + info["fallback"]["reason"] if info["fallback"] else "no")
-
-    scheduler = InferenceScheduler(recognizer) if EDGE_SCHEDULER_ENABLED else None
-    heartbeat.scheduler = scheduler
-    if scheduler is not None:
-        scheduler.start()
+    log.info("detector: %s (imgsz %s, fallback %s)", info["model"], info["imgsz"],
+             "ACTIVE: " + info["fallback"]["reason"] if info["fallback"] else "no")
 
     def make_worker(runtime, source):
         cid = runtime.camera.id
         if source[0] == DRONE_STREAM:
-            listen = EDGE_RTMP_LISTEN
-            url = RTMP_URL if listen else DRONE_STREAM_URL
+            listen, url = EDGE_RTMP_LISTEN, (RTMP_URL if EDGE_RTMP_LISTEN else DRONE_STREAM_URL)
         elif source[0] == RTSP:
-            listen = False
-            url = source[2] if len(source) > 2 else runtime.camera.rtsp_url
-            if not url:
-                log.warning("camera %s: fixed camera has no rtsp_url", cid)
-                return None
+            listen, url = False, (source[2] if len(source) > 2 else runtime.camera.rtsp_url)
         else:
-            log.warning("camera %s: unsupported source %s", cid, source[0])
+            return None
+        if not url:
             return None
         fb = FrameBuffer(camera_id=cid)
-        capture = StreamCapture(fb, url, camera_id=cid, listen=listen)
-        return Worker(event_manager, cid, capture=capture, framebuffer=fb,
-                      recognizer=recognizer, runtime=runtime, external_inference=scheduler is not None)
+        return Worker(event_manager, cid, capture=StreamCapture(fb, url, camera_id=cid, listen=listen),
+                      framebuffer=fb, recognizer=recognizer, runtime=runtime)
 
     supervisor = CameraSupervisor(make_worker, heartbeat, override=override,
-                                  serve_fixed=os.environ.get("EDGE_SERVE_FIXED", "1") == "1",
-                                  scheduler=scheduler)
+                                  serve_fixed=os.environ.get("EDGE_SERVE_FIXED", "1") == "1")
     heartbeat.listeners.append(supervisor.apply)
     if not heartbeat.load_offline():
-        log.warning("no stored configuration: waiting for the API (degraded, no camera attributed)")
-    heartbeat.start()  # first beat now: downloads the configuration when needed
+        log.warning("no stored configuration: waiting for the API")
+    heartbeat.start()
 
     stopping = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())
-
-    def _health_payload():
-        details = heartbeat.health_details()
-        return {
-            "pid": os.getpid(),
-            "ts": time.time(),
-            "model": info["model"],
-            "fallback": bool(info["fallback"]),
-            "healthy": details["healthy"],
-            "degraded": details["degraded"],
-            "overloaded": details["overloaded"],
-            "consumer_healthy": details["consumer_healthy"],
-            "consecutive_gpu_errors": details["consecutive_gpu_errors"],
-            "last_success_at": details["last_success_at"],
-            "applied_config_version": heartbeat.applied_config_version,
-            "cameras": len(supervisor.workers),
-            "camera_health": details["cameras"],
-        }
-
     while not stopping.is_set():
         if HEALTH_FILE:
             try:
-                write_health(HEALTH_FILE, _health_payload())
+                healthy = all(w.healthy for w in supervisor.workers.values())
+                write_health(HEALTH_FILE, {"pid": os.getpid(), "ts": time.time(), "healthy": healthy})
             except OSError:
                 log.warning("could not update health file %s", HEALTH_FILE)
         stopping.wait(10.0)
-    shutdown(supervisor, event_manager, event_emitter, STOP_TIMEOUT_S, heartbeat,
-             scheduler=scheduler, api=api)
+    shutdown(supervisor, event_manager, event_emitter, STOP_TIMEOUT_S, heartbeat, api=api)
 
 
-def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None,
-             scheduler=None, api=None) -> bool:
-    """Stop heartbeat, scheduler, camera workers, event manager and emitter within ``timeout``."""
-    deadline = time.monotonic() + max(0.1, float(timeout))
+def shutdown(supervisor, event_manager, event_emitter, timeout, heartbeat=None, api=None) -> bool:
+    """Stop heartbeat, camera workers, event manager and emitter within ``timeout``."""
+    deadline, ok = time.monotonic() + max(0.1, float(timeout)), True
     log.info("stopping (budget %.1fs)", timeout)
-    ok = True
     if api is not None and hasattr(api, "cancel"):
         api.cancel()
-    stages = []
-    if heartbeat is not None:
-        stages.append(("heartbeat", heartbeat.stop))
-    if scheduler is not None:
-        stages.append(("scheduler", scheduler.stop))
-    stages.extend([
-        ("supervisor", supervisor.stop_all),
-        ("event_manager", event_manager.stop),
-        ("event_emitter", event_emitter.stop),
-    ])
+    stages = ([("heartbeat", heartbeat.stop)] if heartbeat is not None else []) + [
+        ("supervisor", supervisor.stop_all), ("event_manager", event_manager.stop), ("event_emitter", event_emitter.stop),
+    ]
     for idx, (name, fn) in enumerate(stages):
-        left = max(0.0, deadline - time.monotonic())
-        share = left / max(1, len(stages) - idx)
+        share = max(0.0, deadline - time.monotonic()) / max(1, len(stages) - idx)
         try:
             if fn(timeout=share) is False:
                 ok = False

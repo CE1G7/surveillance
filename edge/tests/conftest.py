@@ -16,7 +16,7 @@ from data import Frame, Obj  # noqa: E402
 
 
 class FakeRecognizer:
-    """Stands in for Recognize so tests don't need the YOLO model or a GPU.
+    """Stands in for Detector so tests don't need the YOLO model or a GPU.
     Counts every call: recording and encoding must never run inference again."""
 
     def __init__(self):
@@ -25,10 +25,6 @@ class FakeRecognizer:
     def recognize(self, image):
         self.calls += 1
         return []
-
-    def run_async(self, frames):
-        self.calls += len(frames)
-        return [Frame(f.id, f.image, [Obj(1, 1, 5, 5, 0)]) for f in frames]
 
 
 @pytest.fixture
@@ -193,7 +189,6 @@ def settle(buffer, emitter, manager=None, clock=None, rounds=200):
     for _ in range(rounds):
         progressed = False
         if manager is not None:
-            progressed |= bool(manager.step_windows())
             progressed |= manager.encode_queue.run_one(block=False)
         progressed |= emitter.run_once("alerts")
         progressed |= emitter.run_once("clips")

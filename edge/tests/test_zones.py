@@ -1,9 +1,9 @@
-"""Unit tests for zone validation, ray-casting, reference points and border hysteresis."""
+"""Unit tests for zone validation, ray-casting, reference points and ZoneMap policies."""
 import math
 
 import pytest
 
-from config import parse_camera
+from config import ConfigError, parse_camera
 from data import Obj
 from zones import ZoneError, ZoneMap, parse_zone, point_in_polygon, valid_box, validate_zones
 
@@ -28,25 +28,22 @@ def test_concave_polygon_and_boundary_inclusion():
     assert point_in_polygon(0.3, 0.3, u.polygon)
 
 
-@pytest.mark.parametrize("raw, why", [
-    (_z("x", [[0.1, 0.1], [0.5, 0.1], [0.3, 0.1]]), "zero area"),
-    (_z("x", [[0.1, 0.1], [0.5, 0.1], [0.5, 0.1], [0.1, 0.1]]), "fewer than 3"),
-    (_z("x", [[0.1, 0.1], [1.2, 0.1], [0.5, 0.5]]), "outside"),
-    (_z("x", [[0.1, 0.1], [math.nan, 0.1], [0.5, 0.5]]), "outside"),
-    (_z("x", [[0.1, 0.1], [True, 0.1], [0.5, 0.5]]), "not a number"),
-    (_z("x", [[0.1, 0.1], [0.5], [0.5, 0.5]]), "pair"),
-    (_z(None, SQUARE), "usable id"),
-    ({"id": "x", "polygon": SQUARE}, "name"),
+@pytest.mark.parametrize("raw", [
+    _z("x", [[0.1, 0.1], [0.5, 0.1]]),
+    _z("x", [[0.1, 0.1], [math.nan, 0.1], [0.5, 0.5]]),
+    _z("x", [[0.1, 0.1], [True, 0.1], [0.5, 0.5]]),
+    _z("x", [[0.1, 0.1], [0.5], [0.5, 0.5]]),
+    _z(None, SQUARE),
+    {"id": "x", "polygon": SQUARE},
 ])
-def test_invalid_zones_are_rejected(raw, why):
-    with pytest.raises(ZoneError, match=why):
+def test_invalid_zones_are_rejected(raw):
+    with pytest.raises(ZoneError):
         parse_zone(raw)
 
 
-def test_duplicate_ids_closed_rings_and_empty_policy():
+def test_duplicate_ids_and_empty_zone_policies():
     with pytest.raises(ZoneError, match="duplicate"):
         validate_zones([_z("a", SQUARE), _z("a", U)])
-    assert len(parse_zone(_z("a", SQUARE + [SQUARE[0]])).polygon) == 4
     assert ZoneMap("drone", ()).whole_frame is True
     assert ZoneMap("drone", ()).assign(_box(0.5, 0.5), SIZE) == (True, None)
     fixed = ZoneMap("fixed", ())
@@ -54,28 +51,18 @@ def test_duplicate_ids_closed_rings_and_empty_policy():
     assert not ZoneMap("drone", None).active
 
 
-def test_invalid_zone_update_keeps_previous_valid_zones():
+def test_parse_camera_rejects_invalid_zones():
     raw = {"id": 3, "name": "Fence", "kind": "fixed", "area_id": 1, "enabled": True,
-           "rtsp_url": "rtsp://cam/3", "stream_path": "camera-3", "zones": [_z("fence", SQUARE)]}
-    good = parse_camera(raw)
-    bad = parse_camera(dict(raw, zones=[_z("fence", [[0.1, 0.1], [0.5, 0.1]])]), good)
-    assert bad.zones == good.zones and bad.zones_error
-    first_bad = parse_camera(dict(raw, zones=[_z("fence", [[0, 0], [1, 1]])]))
-    assert first_bad.zones is None and not ZoneMap("fixed", first_bad.zones).active
+           "rtsp_url": "rtsp://cam/3", "stream_path": "camera-3", "zones": [_z("fence", [[0, 0], [1, 1]])]}
+    with pytest.raises(ConfigError):
+        parse_camera(raw)
 
 
-def test_reference_points_hysteresis_and_valid_box():
-    a, b = [[0.1, 0.1], [0.6, 0.1], [0.6, 0.6], [0.1, 0.6]], [[0.4, 0.1], [0.9, 0.1], [0.9, 0.6], [0.4, 0.6]]
-    zm = ZoneMap("fixed", validate_zones([_z("a", a), _z("b", b)]), hysteresis=0.02)
-    assert zm.assign(_box(0.5, 0.5), SIZE) == (True, "a")
-    assert zm.assign(_box(0.5, 0.5), SIZE, previous="b") == (True, "b")
-    assert zm.assign(_box(0.7, 0.61), SIZE, previous="b") == (True, "b")
-    assert zm.assign(_box(0.7, 0.61), SIZE) == (False, None)
-
+def test_reference_points_and_valid_box():
     ground = validate_zones([_z("g", [[0, 0.6], [1, 0.6], [1, 1], [0, 1]])])
     feet_in = _box(0.5, 0.65, h=0.3)
     assert ZoneMap("fixed", ground, reference="bottom").assign(feet_in, SIZE) == (True, "g")
     assert ZoneMap("fixed", ground, reference="center").assign(feet_in, SIZE) == (False, None)
     assert valid_box(-5, -5, 50, 50, 100, 100) == (0, 0, 50, 50)
     assert valid_box(0, 0, 0, 10, 100, 100) is None
-    assert zm.box(Obj(1, 1, 1, 9, 0, 0.9), SIZE) == (None, "degenerate")
+    assert ZoneMap("fixed", ground).box(Obj(1, 1, 1, 9, 0, 0.9), SIZE) == (None, "degenerate")

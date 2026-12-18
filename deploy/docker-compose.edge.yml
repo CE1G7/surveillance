@@ -1,4 +1,4 @@
-# Jetson AGX Orin edge stack (3B / 3D): MediaMTX ingest + GPU/NVENC edge inference service.
+# Jetson AGX Orin edge stack: MediaMTX ingest + GPU edge inference service.
 # Pre-built TensorRT engines live outside Git (mounted read-only at /engines).
 # Secrets stay in ../edge/.env (never baked into images).
 services:
@@ -28,10 +28,6 @@ services:
       DRONE_STREAM_URL: "rtsp://mediamtx:8554/live/stream"
       RTSP_TRANSPORT: "tcp"
       EDGE_SERVE_FIXED: "1"
-      EDGE_SCHEDULER_ENABLED: "1"
-      ENCODER_BACKENDS: "nvv4l2h264enc,libx264"
-      # On JetPack 6 the direct qtmux route can lose the last frame. Remux keeps NVENC.
-      ENCODER_GST_MUX: "remux"
       EDGE_MODEL_PATH: "${EDGE_MODEL_PATH:-/engines/best_fp16_1280_b4_dyn_nmsext_01317160b402/model.engine}"
       EVENT_BUFFER_DIR: "/state/event_buffer"
       EDGE_CONFIG_CACHE: "/state/config/config.json"

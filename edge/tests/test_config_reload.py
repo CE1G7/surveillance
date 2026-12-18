@@ -1,7 +1,6 @@
 """Unit tests for config validation, ConfigStore, Heartbeat sync and CameraSupervisor."""
 import copy
 import importlib
-import json
 import os
 import stat
 import sys
@@ -69,7 +68,7 @@ def test_config_store_atomic_and_private(tmp_path):
     assert store.load() is None
 
 
-def test_heartbeat_conditional_get_304_and_offline_start(http, tmp_path):
+def test_heartbeat_conditional_get_304_retry_on_listener_failure_and_offline_start(http, tmp_path):
     state = {"raw": _cfg(), "down": False, "gets": [], "beats": []}
 
     def get(_m, _u, kw):
@@ -91,9 +90,15 @@ def test_heartbeat_conditional_get_304_and_offline_start(http, tmp_path):
     http({("GET", "/edge/config"): [get], ("POST", "/edge/heartbeat"): [beat]})
     store = ConfigStore(tmp_path / "config.json")
     hb = Heartbeat(EdgeApi("http://proxy", KEY), {}, store=store, monotonic=FakeClock(100.0))
+
+    # Listener failure does not advance applied_config_version -> next beat retries
+    fail_once = {"fail": True}
+    hb.listeners.append(lambda cfg: False if fail_once.pop("fail", False) else True)
     hb.beat()
-    assert hb.applied_config_version == 2 and state["gets"] == [None]
-    assert hb.refresh() is False and state["gets"] == [None, '"2"'] and hb.stats["not_modified"] == 1
+    assert hb.applied_config_version is None and hb.stats["apply_failures"] == 1
+    hb.beat()
+    assert hb.applied_config_version == 2
+    assert hb.refresh() is False and state["gets"][-1] == '"2"' and hb.stats["not_modified"] == 1
 
     # Offline restart loads cached config
     state["down"] = True
@@ -108,7 +113,7 @@ def test_supervisor_reconcile_and_keep_pending_events(tmp_path, clock):
             self.applied, self.started, self.stopped, self.framebuffer = [], False, False, object()
         def start(self): self.started = True
         def stop(self, timeout=None): self.stopped = True; return True
-        def apply_config(self, rt, wait=None): self.applied.append(rt); return True
+        def apply_config(self, rt): self.applied.append(rt); return True
 
     hb = type("HB", (), {"cameras": {}, "workers": {}})()
     sup = CameraSupervisor(lambda rt, src: FakeWorker(rt, src), hb, serve_fixed=True)
