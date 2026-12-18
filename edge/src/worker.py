@@ -92,7 +92,18 @@ class Worker:
                 bcls = int(box.cls[0])
                 confidence = float(box.conf[0])
                 xn1,yn1,xn2,yn2 = box.xyxyn[0].tolist()
-                if bcls == 0 and (threshold is None or confidence >= threshold) and (self.camera.kind == "drone" or self.within_roi(xn1,yn1,xn2,yn2,self.camera.zones.polygon)):
+                if (
+                    bcls == 0
+                    and (threshold is None or confidence >= threshold)
+                    and (
+                        self.camera.kind == "drone"
+                        or not self.camera.zones
+                        or any(
+                            self.within_roi(xn1, yn1, xn2, yn2, zone.polygon)
+                            for zone in self.camera.zones
+                        )
+                    )
+                ):
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
                     objs.append(Obj(x1, y1, x2, y2, bcls, confidence))
         if objs:
@@ -106,11 +117,17 @@ class Worker:
             self.steps_since_valid_detection += 1
 
     # is the subject within the roi:
-    def within_roi(self,xn1: float, yn1: float, xn2: float, yn2: float, zone: list[float]):
+    def within_roi(self, xn1: float, yn1: float, xn2: float, yn2: float,
+                   zone: tuple[tuple[float, float], ...]) -> bool:
         # define the subj polygon as np array
-        subj_polygon = np.array([xn1,yn1],[xn2,yn1],[xn2,yn2],[xn1,yn2],dtype=np.float32)
+        subj_polygon = np.array([
+            [xn1, yn1],
+            [xn2, yn1],
+            [xn2, yn2],
+            [xn1, yn2],
+        ], dtype=np.float32)
         # define the zone polygon as np array
-        zone_polygon = np.array(zone,dtype=np.ndarray) 
+        zone_polygon = np.asarray(zone, dtype=np.float32)
         # use opencv to find the intersection between the two polygons
         intersection, _ = cv2.intersectConvexConvex(subj_polygon,zone_polygon)
         # find the area of the zone
