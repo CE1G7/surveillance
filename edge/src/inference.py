@@ -7,7 +7,8 @@ from ultralytics import YOLO
 
 from data import Frame, Obj
 
-MODEL_PATH = Path(__file__).resolve().parent / "models" / "yolo26m.pt"
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "yolo26m_aerial.pt"
+
 PERSON = 0
 
 
