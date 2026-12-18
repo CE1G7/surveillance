@@ -1,6 +1,11 @@
-# Default targets the Jetson (JetPack 6 / L4T r36.x): ships CUDA torch, TensorRT, OpenCV and ultralytics.
-# x86 dev machines override this with ultralytics/ultralytics:latest (see docker-compose.dev.yml).
-ARG BASE_IMAGE=ultralytics/ultralytics:latest-jetson-jetpack6
+# Multi-arch defaults: linux/amd64 -> ultralytics:latest, linux/arm64 -> ultralytics:latest-jetson-jetpack6.
+# Override either architecture explicitly with --build-arg BASE_IMAGE=... (used by docker-compose.*.yml).
+ARG TARGETARCH
+ARG BASE_IMAGE=base-${TARGETARCH}
+
+FROM ultralytics/ultralytics:latest AS base-amd64
+FROM ultralytics/ultralytics:latest-jetson-jetpack6 AS base-arm64
+
 FROM ${BASE_IMAGE}
 
 WORKDIR /usr/src/app
