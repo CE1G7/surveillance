@@ -4,4 +4,6 @@
 __pycache__/
 .pytest_cache/
 tests/
+tools/
+docs/
 src/runs/

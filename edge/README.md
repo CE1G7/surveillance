@@ -15,3 +15,11 @@ Heartbeats also report elapsed edge application uptime in seconds, measured with
 `confidence_threshold` is applied to inference, `min_frames` counts qualifying frames in one
 event, and `cooldown_seconds` sets the minimum time between the starts of reported events for
 the same camera. These are separate from the operator console's event-list filter.
+
+## Detection model
+
+By default, `edge/src/inference.py` loads the aerial/CCTV fine-tuned single-class (`person`)
+weights at `edge/src/models/yolo26m_aerial.pt` (`1280 px`, FP16 on CUDA / FP32 on CPU). Set
+`EDGE_MODEL_PATH` to override the checkpoint (for example, `models/yolo26m.pt` for the stock
+COCO baseline). Full dataset, training, and benchmark details are documented in
+`edge/docs/YOLO_FINE_TUNING.md`.
