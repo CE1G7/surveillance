@@ -1,11 +1,11 @@
-FROM python:3.12
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/*
+# Default targets the Jetson (JetPack 6 / L4T r36.x): ships CUDA torch, TensorRT, OpenCV and ultralytics.
+# x86 dev machines override this with ultralytics/ultralytics:latest (see docker-compose.dev.yml).
+ARG BASE_IMAGE=ultralytics/ultralytics:latest-jetson-jetpack6
+FROM ${BASE_IMAGE}
 
 WORKDIR /usr/src/app
 
+# ultralytics/numpy/opencv are already installed in the base image, so pip leaves them (and its CUDA torch) alone
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 

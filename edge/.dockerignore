@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 tests/
 src/runs/
+src/models/*.engine
+src/models/*.onnx
+src/models/*_model/
