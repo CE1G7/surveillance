@@ -11,6 +11,9 @@ services:
       EDGE_API_KEY: 12345678
       EDGE_ENGINE: ${EDGE_ENGINE:-pytorch}   # pytorch | engine (TensorRT) | onnx | openvino ...
       EDGE_DEVICE: ${EDGE_DEVICE:-}          # empty = GPU 0 if CUDA, else cpu
+      FRAME_LOG_DIR: /usr/src/app/frame_logs   # TP-2 frame log
+    volumes:
+      - ./frame_logs:/usr/src/app/frame_logs
     depends_on:
       - api                      # start after the api, so its hostname resolves
 

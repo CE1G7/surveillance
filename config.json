@@ -1,0 +1,87 @@
+{
+  "version": 17,
+  "cameras": [
+    {
+      "id": 1,
+      "name": "Fence camera",
+      "kind": "fixed",
+      "area_id": 1,
+      "enabled": true,
+      "rtsp_url": "rtsp://192.168.0.198:554/stream",
+      "stream_path": "camera-1",
+      "zones": [
+        {
+          "id": "fence01",
+          "name": "Fence line",
+          "polygon": [
+            [
+              0.37134,
+              0.01711
+            ],
+            [
+              0.89028,
+              0.36657
+            ],
+            [
+              0.80903,
+              0.93269
+            ],
+            [
+              0.23636,
+              1
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Drone",
+      "kind": "drone",
+      "area_id": 1,
+      "enabled": true,
+      "rtsp_url": null,
+      "stream_path": "camera-2",
+      "zones": [
+        {
+          "id": "a0702756fae8471798ed5e0d86f5a577",
+          "name": "Zone 1",
+          "polygon": [
+            [
+              0.00155,
+              0.4815
+            ],
+            [
+              0.99655,
+              0.57479
+            ],
+            [
+              0.99797,
+              0.9983
+            ],
+            [
+              0.00727,
+              0.9983
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "dihcam",
+      "kind": "fixed",
+      "area_id": 2,
+      "enabled": false,
+      "rtsp_url": "rtsp://demo:demo@192.168.1.20:554/stream1",
+      "stream_path": "camera-3",
+      "zones": []
+    }
+  ],
+  "detection": {
+    "confidence_threshold": 0.9,
+    "cooldown_seconds": 20,
+    "min_frames": 2
+  },
+  "retention_days": 90
+}

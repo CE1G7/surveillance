@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -19,6 +20,7 @@ MAX_FRAMES_WITHOUT_PERSON = 20
 MAX_STALE_TIMEOUTS = 10
 DEFAULT_CONFIG = AppliedConfig()
 IOU_THRESHOLD = 0.05
+FRAME_LOG_DIR = os.environ.get("FRAME_LOG_DIR")  # TP-2: one CSV line per analysed frame
 
 class Worker:
     def __init__(self, eventmanager: EventManager, camera: Camera,
@@ -79,6 +81,9 @@ class Worker:
                 continue
             self.stale_count = 0
             self.process(frame)
+            if FRAME_LOG_DIR:
+                with open(f"{FRAME_LOG_DIR}/camera_{self.camera.id}.csv", "a") as log_file:
+                    log_file.write(f"{time.time():.3f},{self.camera.id},{frame.id}\n")
 
     def process(self, frame: Frame):
         config = self.get_config() if self.get_config is not None else DEFAULT_CONFIG
