@@ -30,6 +30,8 @@ def ffmpeg_exe() -> str:
 
 
 def list_media(folder: Path) -> list[Path]:
+    if folder.is_file():
+        return [folder]
     paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXTS | VIDEO_EXTS)
     if not paths:
         raise SystemExit(f"No images or videos found in {folder}")
@@ -84,20 +86,23 @@ def start_ffmpeg(url: str, width: int, height: int, fps: int) -> subprocess.Pope
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
         "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
         "-pix_fmt", "yuv420p", "-g", str(fps),
-        "-f", "flv", url,
+        *(["-f", "rtsp", "-rtsp_transport", "tcp"] if url.startswith("rtsp") else ["-f", "flv"]), url,
     ]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("folder", type=Path, help="folder containing images and/or videos")
+    parser.add_argument("folder", type=Path, help="video file, or folder containing images and/or videos")
     parser.add_argument("--url", default="rtmp://localhost:1935/live/stream")
     parser.add_argument("--seconds", type=float, default=2.0, help="time each image is shown")
     parser.add_argument("--fps", type=int, default=10)
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--loop", action="store_true", help="repeat the folder forever")
+    parser.add_argument("--entry", type=float, action="append", default=[],
+                        help="seconds into each clip where a person enters the zone (repeatable)")
+    parser.add_argument("--log", type=Path, help="CSV file for clip start and entry wall-clock times")
     args = parser.parse_args()
 
     media = list_media(args.folder)
@@ -114,8 +119,12 @@ def main():
                 frames = video_frames(path, args.width, args.height, args.fps)
             else:
                 frames = image_frames(path, args.width, args.height, frames_per_image)
-            for data in frames:
+            entry_frames = {round(e * args.fps) for e in args.entry}
+            for i, data in enumerate(frames):
                 proc.stdin.write(data)
+                if args.log and (i == 0 or i in entry_frames):
+                    with open(args.log, "a") as log:
+                        log.write(f"{time.time():.3f},{'clip_start' if i == 0 else 'entry'},{path.name}\n")
                 # Pace output in real time so the server receives a live stream.
                 next_frame += frame_interval
                 time.sleep(max(0.0, next_frame - time.monotonic()))
