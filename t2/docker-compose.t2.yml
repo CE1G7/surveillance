@@ -1,0 +1,23 @@
+services:
+  edge:
+    image: ghcr.io/ce1g7/edge:latest
+    build:
+      context: edge/
+      args:
+        BASE_IMAGE: ultralytics/ultralytics:latest-jetson-jetpack6
+    runtime: nvidia
+    ipc: host
+    ports:
+      - "1935:1935"
+    environment:
+      API_URL: ${API_URL:?set API_URL to the API, e.g. http://192.168.1.10:8000}
+      EDGE_API_KEY: ${EDGE_API_KEY:?set EDGE_API_KEY}
+      EDGE_MODEL_PATH: /models/${EDGE_MODEL:-yolo26m_aerial.pt}
+      EDGE_ENGINE: ${EDGE_ENGINE:-engine}
+      EDGE_DEVICE: ${EDGE_DEVICE:-}
+      FRAME_LOG_DIR: /usr/src/app/frame_logs
+    volumes:
+      - ./models:/models
+      - ./edge/src:/usr/src/app/src
+      - ./frame_logs:/usr/src/app/frame_logs
+    restart: unless-stopped
