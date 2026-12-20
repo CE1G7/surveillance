@@ -55,3 +55,25 @@ further chapter, which is why the allocation table compiles as **Table 9.1** and
 the discussion and conclusion render as chapters 10 and 11. `implementation.tex` has
 been enabled throughout and is chapter 7; the testing chapter proper is chapter 8.
 This is a source defect, not a renumbering of the report.
+
+## F-5: five cross-references in the report resolve to nothing
+
+Found while verifying that the TP-5 addition compiles. Each renders as `??` in the
+PDF. None is in text I wrote.
+
+| Reference | File | Note |
+|---|---|---|
+| `\ref{themode}` | `sections/testing.tex`, TP-1 shared conditions | No label `themode` exists anywhere in the report. The passage it appears to mean, the description of normal and drone-priority mode in `sections/system-requirements.tex`, carries no label at all, so there is no correct target to point at. Someone has to decide what the sentence should cite and label it |
+| `\ref{lst:backend-admin}` | `sections/implementation.tex` | |
+| `\ref{lst:backend-insert}` | `sections/implementation.tex` | |
+| `\ref{lst:backend-upload}` | `sections/implementation.tex` | |
+| `\ref{lst:within-roi}` | `sections/implementation.tex` | The four listing labels do not exist. The report loads no `listings` package, so these code listings were never created |
+
+Not corrected here. Guessing at what `themode` was meant to cite would put words in
+the author's sentence, and the four listing labels need the listings themselves, which
+is a decision about chapter 7 rather than a typo.
+
+Checked at the same time and sound: every `\includegraphics` target resolves to a file
+on disk, including the `figures/qr02_latency_fixed.png` introduced on 20 December,
+there are no duplicate labels anywhere in the report, and `sections/testing.tex`
+carries exactly one `\chapter`.
