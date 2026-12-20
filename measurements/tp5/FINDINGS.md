@@ -77,3 +77,47 @@ Checked at the same time and sound: every `\includegraphics` target resolves to 
 on disk, including the `figures/qr02_latency_fixed.png` introduced on 20 December,
 there are no duplicate labels anywhere in the report, and `sections/testing.tex`
 carries exactly one `\chapter`.
+
+---
+
+## F-6 — VT-11.2's pass criterion cannot be failed
+
+Severity: low for the system, material for the chapter.
+
+VT-11.2 requires that the replayed segment "spans the detection time of the selected
+event". Nothing in the stored data lets that be checked. The `Event` row carries
+`detected_at`, `clip_path` and `clip_size_bytes`, and no field recording the time of
+the clip's first frame, so the clip's own timeline cannot be aligned with the
+detection time through the API.
+
+The code settles the question instead: `framebuffer.get_clip` starts the segment at
+`detections[0]`, and `EventManager` sets `detected_at` to that same frame's timestamp.
+The clip therefore begins at the detection time by construction. No playable clip this
+pipeline produces could fail the criterion, so the case as written is not falsifiable
+and the Demonstration adds nothing to what Inspection already establishes.
+
+This is a defect in the verification design rather than in the system. Making it
+falsifiable needs either a stored clip start timestamp or a burnt-in frame timestamp
+the recording can be read against, which is a change to FR-11's verification design
+and belongs to whoever owns the requirement.
+
+Recorded while executing VT-11.2 on 20 December. See `15-fr11-replay-expected.md`,
+where the objection was raised before the run, and `16-fr11-replay-observed.md`.
+
+---
+
+## F-7 — `has_clip` reports a flag, not a readable file
+
+Severity: low; relevant to how FR-11's filter is described.
+
+`EventRepository.list_page` implements `has_clip` as `clip_path is not null`. It does
+not check that a file stands behind the path. In the database under test, 158 rows
+carry a `clip_path` and only 12 resolve to a file, so `has_clip=true` returned 146 rows
+whose clip cannot be played.
+
+In this run that gap is an artefact of the FR-11 fixture, which writes path strings
+without files, so it is not evidence of a production defect. It does mean the filter
+answers "an event that was expected to have a clip" rather than "an event whose clip
+can be replayed". No requirement states which of the two is meant, so this is recorded
+as an observation for the requirement's author.
+

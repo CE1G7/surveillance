@@ -65,3 +65,44 @@ result.
 4. **`GET /api/v1/events/stream` reads as 0 in the matrix.** The harness used a
    blocking request against a server-sent-event endpoint. Not a server fault; that
    endpoint is unverified rather than failing, and needs a streaming client.
+
+---
+
+## FR-11, executed 20 December after the rest of TP-5
+
+FR-11 was left unexecuted in the first two sessions. The reason was a precondition,
+not only time: VT-11.1 requires at least two hundred events and the database held 12,
+with no bulk-seed path in the codebase. Running it on 12 events would have produced a
+result that looked like a pass while testing almost nothing.
+
+`harness/seed_fr11.py` was written for this and inserted 220 deterministic events
+across six days, three cameras and two areas, bringing the table to 232. Its ground
+truth is in `fr11-ground-truth.json`. The fixture is still in place; `--clean` removes
+it.
+
+| Case | Method | Expected fixed in | Verdict | Deciding numbers |
+|---|---|---|---|---|
+| VT-11.1 | Test, system | `13-fr11-expected.md` | **PASS** | 20 filter combinations, 0 set differences against an independent oracle; every reported total equal to the oracle count; page union at `limit=7` equal to the wide read in all 20, 0 duplicate identifiers; 28 events at a confidence equal to the threshold, all returned; 36 of 36 events on the selected end date returned |
+| VT-11.2 | Demonstration, system | `15-fr11-replay-expected.md` | **PASS**, with a qualification | segment played to completion, 1.8 s, `ended` true, no media error, three persons visible inside painted detection boxes; the "spans the detection time" criterion is satisfied by inference from source, not by measurement, see F-6 |
+
+The oracle for VT-11.1 reads the whole table with one raw `SELECT` and applies the
+filter predicates in Python. It deliberately does not call `EventRepository`, which is
+the code under test; comparing that with itself could only agree.
+
+**FR-11 is verified** at the level these two cases reach, subject to F-6.
+
+### A wrong prediction, recorded
+
+`13-fr11-expected.md` predicted that combination 16 would fail, on the reasoning that
+the dashboard sends the end date unchanged and the backend's `to` bound is exclusive,
+so the selected day would be dropped. **The prediction was wrong.** It rested on
+`frontend/src/api/events.ts`, which is a thin pass-through, while the actual caller
+`frontend/src/hooks/useEventSearch.ts` advances the date by one day before sending it.
+The compensation was present one layer above the file that was read.
+
+The prediction is left in place in the expected file with a correction beneath it,
+because fixing expectations before a run is pointless if they are rewritten
+afterwards. The run drives both forms and reports them separately: the request the
+dashboard forms, which decides the criterion, and the bare date, which is recorded as
+backend bound behaviour and is not a defect.
+
