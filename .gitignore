@@ -227,3 +227,6 @@ runs/
 
 
 media_data/
+
+# TP-5: uvicorn stdout holds signed media URLs and a bearer token, keep it local
+measurements/tp5/logs/

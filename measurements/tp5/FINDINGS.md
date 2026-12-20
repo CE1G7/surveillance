@@ -1,0 +1,57 @@
+# TP-5 findings
+
+Numbered so the chapter can cite them. Each says what was observed, how it was
+established, and which requirement it bears on.
+
+## F-1: the media path uses a different authorisation model from the rest of the API
+
+`GET /api/v1/media/clips/{clip_id}` and `GET /api/v1/media/snapshots/{snapshot_id}`
+declare **no security scheme** in the `openapi.json` served by the build under test.
+Both nevertheless answered **401** to the area-scoped operator presenting a valid
+bearer token, for a clip belonging to another area and for an identifier that does
+not exist alike. They are guarded by a signed media URL rather than by the session,
+so holding a valid dashboard session is not by itself an entitlement to media.
+
+For VT-S03.2 this is the required outcome and the statuses are indistinguishable, so
+the case passes. The observation is separate: two endpoints that serve surveillance
+footage sit outside the role and area machinery that every other protected endpoint
+goes through, and the interface description does not advertise any guard on them at
+all. A reader of `openapi.json` would conclude they are public.
+
+The claim that the guard is a signed URL is read from the code and from the 401, and
+was **not** verified by forging or replaying a URL. That test does not exist yet.
+
+This belongs under **SEC-04**, protection of stored surveillance data, not under
+SEC-03. SEC-04 has no case in the chapter that reaches the media path, so the gap is
+in coverage rather than in the build. A case would need to establish at least: what
+signs the URL, what the token covers, how long it lives, and whether a URL issued for
+one area's clip can be replayed for another's.
+
+## F-2: an access token outlives the logout that revoked its session
+
+Recorded in full in `12-sec07-observed.md`. Logout returned 204 and the refresh token
+was refused afterwards with 401, but the access token issued before the logout still
+served a protected resource, returning 200. Predicted before the run from
+`api/app/deps.py`, where `get_current_user` consults no revocation list. The window is
+bounded by `ACCESS_TOKEN_MINUTES`. Bears on **SEC-07**.
+
+## F-3: no audit record is written for a denied access
+
+Recorded in full in `08-sec09-observed.md`. Neither the 403 from an admin-only
+endpoint nor the 404 from a foreign area produced any audit entry, and the action
+vocabulary the build serves holds no name for a denial. Every `audit.record` call in
+`api/app` was located and none sits in an authorisation-failure path:
+`require_admin`, `ensure_area_access` and `get_current_user` raise and write nothing.
+
+VT-S09 names denied access as one of five classes that must be recorded, so this is
+the single reason the case fails. The other four classes are recorded with actor,
+time and action, and the sensitive-content scan returned zero on all six patterns.
+Bears on **SEC-09**.
+
+## F-4: the duplicate chapter heading in the report source
+
+`sections/testing.tex` carries two `\chapter{Testing}` commands. The second opens a
+further chapter, which is why the allocation table compiles as **Table 9.1** and why
+the discussion and conclusion render as chapters 10 and 11. `implementation.tex` has
+been enabled throughout and is chapter 7; the testing chapter proper is chapter 8.
+This is a source defect, not a renumbering of the report.
